@@ -94,6 +94,7 @@ export class InMemoryNotesDatabase {
 	private readonly scopes = new Map<string, Map<string, Note>>();
 	private commitGate: CommitGate | undefined;
 	private nextCommitError: Error | undefined;
+	private nextListError: string | undefined;
 
 	seed(workspaceId: string, notes: readonly Note[]): void {
 		this.scopes.set(workspaceId, new Map(notes.map((note) => [note.id, note])));
@@ -115,6 +116,16 @@ export class InMemoryNotesDatabase {
 
 	failNextCommit(message: string): void {
 		this.nextCommitError = new Error(message);
+	}
+
+	failNextList(message: string): void {
+		this.nextListError = message;
+	}
+
+	takeListFailure(): string | undefined {
+		const message = this.nextListError;
+		this.nextListError = undefined;
+		return message;
 	}
 
 	async add(workspaceId: string, note: Note): Promise<void> {
@@ -480,6 +491,10 @@ function createNotesManager(database: InMemoryNotesDatabase, persistence: InMemo
 			query: notesListQueryValidator,
 			output: notesPageValidator,
 			handler({ params, ctx }) {
+				const failure = database.takeListFailure();
+				if (failure) {
+					return ctx.error(ctx.syncError('internal', failure));
+				}
 				return ctx.ok({
 					items: database.list(params.workspaceId)
 				});

@@ -134,10 +134,10 @@ describe('failed realtime registration', () => {
 		}
 	});
 
-	function createRetryStore() {
+	function createRetryStore(cache = noopCache) {
 		let connects = 0;
 		configureSync({
-			cache: { adapter: noopCache },
+			cache: { adapter: cache },
 			fetch: async (input) => {
 				const path = pathOf(input);
 				if (path.endsWith('/stream')) {
@@ -150,12 +150,6 @@ describe('failed realtime registration', () => {
 					return connects === 1
 						? new Response('unavailable', { status: 503 })
 						: Response.json({ isOk: true, isError: false, value: { scope: 'notes:workspace-1' } });
-				}
-				if (path.endsWith('/add')) {
-					return Response.json(
-						{ isOk: false, isError: true, error: { code: 'conflict', message: 'Note exists.' } },
-						{ status: 409 }
-					);
 				}
 				return Response.json({ isOk: true, isError: false, value: { items: [] } });
 			},
@@ -188,15 +182,19 @@ describe('failed realtime registration', () => {
 
 	it('keeps a later error when the failed registration succeeds on the retry', async () => {
 		vi.useFakeTimers();
-		const { store, connects } = createRetryStore();
+		const { store, connects } = createRetryStore({
+			...noopCache,
+			async set() {
+				throw new Error('Cache unavailable.');
+			}
+		});
 		try {
 			await store.hydrate();
-			await vi.advanceTimersByTimeAsync(0);
-			await store.add({ input: { id: 'n1' } });
-			expect(store.error()).toMatchObject({ code: 'conflict' });
+			await vi.advanceTimersByTimeAsync(300);
+			expect(store.error()).toMatchObject({ message: 'Cache unavailable.' });
 			await vi.advanceTimersByTimeAsync(1300);
 			expect(connects()).toBe(2);
-			expect(store.error()).toMatchObject({ code: 'conflict' });
+			expect(store.error()).toMatchObject({ message: 'Cache unavailable.' });
 		} finally {
 			store.dispose();
 		}

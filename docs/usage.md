@@ -1486,6 +1486,7 @@ Rules:
 - Pending commands are memory-only. Reloading during an in-flight write drops the optimistic overlay, shows the last cached authoritative data, and lets hydrate/realtime settle from the server.
 - Rejected writes remove failed pending patches.
 - Same-session rollback removes the failed pending patch and replays remaining pending patches over the in-memory authoritative base.
+- A write's failure is returned only in that write's result. `error()` reports the store's read, cache and realtime registration state, so a write neither sets nor clears it.
 
 Error recovery shape:
 

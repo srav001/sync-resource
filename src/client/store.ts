@@ -778,7 +778,6 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 				return err('disposed', 'Store is disposed.');
 			}
 
-			this.clearError();
 			const mutationId = this.runtime.createId('mutation');
 			const command = createPendingCommand(method, args, mutationId, this.identity);
 			this.pendingCommands.set(mutationId, command);
@@ -817,7 +816,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			this.scheduleCachedRuntimeStateSave();
 			return ok(result.value.value);
 		} catch (cause) {
-			return err(this.recordError(toStoreSyncError(cause)));
+			return err(toStoreSyncError(cause));
 		}
 	}
 
@@ -1012,8 +1011,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			cause: originalError.cause,
 			recovery: { restored: true, source: 'memory' }
 		});
-		this.lastError = recoveredError;
-		this.emit('data', 'items', 'pages', 'pending', 'error');
+		this.emit('data', 'items', 'pages', 'pending');
 		this.scheduleCachedRuntimeStateSave();
 		return recoveredError;
 	}

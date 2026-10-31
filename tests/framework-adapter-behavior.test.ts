@@ -155,6 +155,10 @@ async function exerciseReactiveAdapter(
 	try {
 		expect(harness.items()).toEqual([]);
 		expect(harness.listItems()).toEqual([]);
+		system.database.failNextList('database unavailable');
+		expect((await harness.hydrate()).status).toBe('error');
+		expectView(harness, '', false, 'database unavailable');
+
 		const hydration = harness.hydrate();
 		expect(harness.hydrating()).toBe(true);
 		expect((await hydration).status).toBe('ok');
@@ -182,7 +186,7 @@ async function exerciseReactiveAdapter(
 
 		system.database.failNextCommit('database unavailable');
 		expect((await harness.mutate('note-1', 'Temporary')).status).toBe('error');
-		expectView(harness, 'note-1:Initial,note-2:Optimistic,note-3:Realtime', false, 'database unavailable');
+		expectView(harness, 'note-1:Initial,note-2:Optimistic,note-3:Realtime', false, 'none');
 
 		harness.disposeOwner();
 		expect(harness.disposed()).toBe(true);
