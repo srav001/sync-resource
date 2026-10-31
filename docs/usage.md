@@ -435,7 +435,8 @@ manager({
 });
 ```
 
-A handler must not call a write on its own manager with the same key; that call waits for the handler and never runs.
+A handler holding a key must never wait for work that writes the same key: a call to its own manager, or a job, lock
+or service that writes through it before answering. That write waits for the handler and neither ever finishes.
 Same-key writes wait for each other's whole handler, so keep slow work that does not decide the commit out of handlers.
 
 Manager `stream` options:
