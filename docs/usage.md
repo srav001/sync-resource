@@ -1517,7 +1517,7 @@ Rules:
 - Pending commands are memory-only. Reloading during an in-flight write drops the optimistic overlay, shows the last cached authoritative data, and lets hydrate/realtime settle from the server.
 - Rejected writes remove failed pending patches.
 - Same-session rollback removes the failed pending patch and replays remaining pending patches over the in-memory authoritative base.
-- A write's failure is returned only in that write's result; a write neither sets nor clears `error()`. `error()` is the most recent unresolved failure of the store's reads, cache, or realtime registration, and each clears when that source next succeeds.
+- A write's failure is returned only in that write's result; a write neither sets nor clears `error()`. `error()` is the most recent unresolved failure of the store's reads, cache, or realtime registration, and each clears when that source next succeeds. Only reads for the current view count: a `store.list(query)` handle's reads, and reads for a view replaced while they ran, report only in their own result.
 
 Error recovery shape:
 

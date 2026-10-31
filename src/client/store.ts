@@ -443,18 +443,17 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		}
 		try {
 			const item = await this.globalCache.adapter.get<CachedOptimisticState>(this.cacheKey);
-			this.clearError('cache');
 			// Data applied during the read is newer, and its own save may already have replaced this entry.
-			if (!item || this.disposed || this.pendingCommands.size > 0 || this.hasData) {
+			if (this.disposed || this.pendingCommands.size > 0 || this.hasData) {
 				return ok(undefined);
 			}
-			if (item.expiry > 0 && item.expiry < this.runtime.now()) {
+			if (item && item.expiry > 0 && item.expiry < this.runtime.now()) {
 				await this.globalCache.adapter.del(this.cacheKey);
-				return ok(undefined);
+			} else if (item) {
+				restoreOptimisticState(this.state, item.value, this.identity);
+				this.emit('data', 'items', 'listMeta', 'pages');
 			}
-
-			restoreOptimisticState(this.state, item.value, this.identity);
-			this.emit('data', 'items', 'listMeta', 'pages');
+			this.clearError('cache');
 			return ok(undefined);
 		} catch (cause) {
 			return err(this.recordError('cache', toStoreSyncError(cause)));
@@ -598,18 +597,22 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	private async get<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'get'>, SyncError>> {
-		return this.singleflightRead<OutputOf<TManager, 'get'>>(`get:${stableStringify(query)}`, async (settleRead) => {
-			const result = await this.request<OutputOf<TManager, 'get'>>('get', 'GET', undefined, query);
-			if (result.isErr()) {
-				return result;
+		return this.singleflightRead<OutputOf<TManager, 'get'>>(
+			`get:${stableStringify(query)}`,
+			() => true,
+			async (settleRead) => {
+				const result = await this.request<OutputOf<TManager, 'get'>>('get', 'GET', undefined, query);
+				if (result.isErr()) {
+					return result;
+				}
+				this.hasData = true;
+				setBaseData(this.state, result.value.value, this.identity, this.pendingCommands.values());
+				settleRead(result.value.envelope);
+				this.emit('data');
+				this.scheduleCachedRuntimeStateSave();
+				return ok(result.value.value);
 			}
-			this.hasData = true;
-			setBaseData(this.state, result.value.value, this.identity, this.pendingCommands.values());
-			settleRead(result.value.envelope);
-			this.emit('data');
-			this.scheduleCachedRuntimeStateSave();
-			return ok(result.value.value);
-		});
+		);
 	}
 
 	private async refresh<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'list'>, SyncError>> {
@@ -630,14 +633,17 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		if (activate) {
 			this.activeQuery = viewQuery;
 		}
+		const viewKey = stableStringify(viewQuery);
+		const isActiveView = () => stableStringify(this.activeQuery) === viewKey;
 		return this.singleflightRead<OutputOf<TManager, 'list'>>(
 			`page:${stableStringify(requestQuery)}`,
+			isActiveView,
 			async (settleRead) => {
 				const result = await this.request<OutputOf<TManager, 'list'>>('list', 'GET', undefined, requestQuery);
 				if (result.isErr()) {
 					return result;
 				}
-				if (activate && stableStringify(this.activeQuery) !== stableStringify(viewQuery)) {
+				if (activate && !isActiveView()) {
 					return ok(result.value.value);
 				}
 				this.hasData = true;
@@ -703,8 +709,11 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		}
 	}
 
+	// The read error belongs to the current view: reads for another query family, or for a view replaced while they ran,
+	// report only to their caller.
 	private async singleflightRead<TValue>(
 		key: string,
+		isCurrentView: () => boolean,
 		run: (settleRead: (envelope: SyncEnvelope | undefined) => void) => Promise<SyncResult<TValue, SyncError>>
 	): Promise<SyncResult<TValue, SyncError>> {
 		const existing = this.inflightReads.get(key);
@@ -719,9 +728,12 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		const task = run((envelope) => this.settleRead(liveStart, envelope))
 			.catch((cause) => err(toStoreSyncError(cause)))
 			.then((result) => {
+				if (this.disposed || !isCurrentView()) {
+					return result;
+				}
 				if (result.isOk()) {
 					this.clearError('read');
-				} else if (!this.disposed && result.error.code !== 'aborted') {
+				} else {
 					this.recordError('read', result.error);
 				}
 				return result;
@@ -797,11 +809,6 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			}
 
 			this.pendingCommands.set(mutationId, ackPendingCommand(command));
-
-			if (isBatchOutput(result.value.value)) {
-				// Batched writes still finalize through envelopes; rebuild from base plus pending instead of restoring a full snapshot.
-				refreshData(this.state, this.identity, this.pendingCommands.values());
-			}
 
 			const envelope = result.value.envelope
 				? this.writeResponseEnvelope(result.value.envelope, mutationId)
@@ -1071,7 +1078,8 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	private clearError(source: 'cache' | 'read' | 'registration'): void {
-		if (this.errors.delete(source)) {
+		const visible = this.currentError();
+		if (this.errors.delete(source) && this.currentError() !== visible) {
 			this.emit('error');
 		}
 	}
@@ -1310,10 +1318,6 @@ function mergeCursor<TQuery>(query: TQuery, cursor: string | undefined) {
 		...query,
 		cursor
 	};
-}
-
-function isBatchOutput(value: unknown): value is { readonly items: readonly unknown[] } {
-	return isRecord(value) && Array.isArray(value.items);
 }
 
 function combineAbortSignals(storeSignal: AbortSignal, callerSignal: AbortSignal | undefined) {
