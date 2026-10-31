@@ -421,7 +421,7 @@ function applyPatch<TCurrent, TPatch>(current: TCurrent, patch: TPatch) {
 	}
 	const setValue = patch.$set;
 	if (isRecord(setValue)) {
-		// Patch application copies only the root and mutates touched paths; pending overlays avoid full rollback snapshots.
+		// Patch application copies the root and each record along a touched path; untouched branches stay shared.
 		for (const [key, value] of Object.entries(setValue)) {
 			setPathMutable(base, key, value);
 		}
@@ -449,11 +449,7 @@ function setPathMutable<TValue>(target: ValueRecord, path: string, value: TValue
 			return;
 		}
 		const current = Object.getOwnPropertyDescriptor(cursor, key)?.value;
-		if (isRecord(current)) {
-			cursor = current;
-			continue;
-		}
-		const next = {};
+		const next = isRecord(current) ? { ...current } : {};
 		Object.defineProperty(cursor, key, { configurable: true, enumerable: true, value: next, writable: true });
 		cursor = next;
 	}
@@ -471,10 +467,12 @@ function unsetPathMutable(target: ValueRecord, path: string): void {
 		if (!key) {
 			return;
 		}
-		const next = Object.getOwnPropertyDescriptor(cursor, key)?.value;
-		if (!isRecord(next)) {
+		const current = Object.getOwnPropertyDescriptor(cursor, key)?.value;
+		if (!isRecord(current)) {
 			return;
 		}
+		const next = { ...current };
+		Object.defineProperty(cursor, key, { configurable: true, enumerable: true, value: next, writable: true });
 		cursor = next;
 	}
 	const last = parts[parts.length - 1];
