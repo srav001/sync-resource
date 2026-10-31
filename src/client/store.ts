@@ -296,7 +296,6 @@ export function createStore<TManager extends ManagerTypeShape>(
 interface RealtimeSubscription {
 	readonly controller: AbortController;
 	registration?: Promise<SyncResult<void, SyncError>>;
-	failure?: SyncError;
 	unsubscribe?: () => void;
 }
 
@@ -350,7 +349,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private refreshing = false;
 	private disposed = false;
 	private repairRequested = false;
-	private lastError: SyncError | null = null;
+	private readonly errors = new Map<'cache' | 'read' | 'registration', SyncError>();
 	private activeQuery: unknown;
 	private readonly hasDefaultListQuery: boolean;
 	private readonly batch: StoreBatch;
@@ -389,7 +388,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			on,
 			snapshot: () => this.snapshot(),
 			pending: () => this.pendingValue(),
-			error: () => this.lastError,
+			error: () => this.currentError(),
 			isHydrating: () => this.hydrating,
 			isRefreshing: () => this.refreshing,
 			isPending: () => this.pendingCommands.size > 0,
@@ -432,7 +431,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			hydrating: this.hydrating,
 			refreshing: this.refreshing,
 			disposed: this.disposed,
-			error: this.lastError
+			error: this.currentError()
 		};
 	}
 
@@ -442,6 +441,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		}
 		try {
 			const item = await this.globalCache.adapter.get<CachedOptimisticState>(this.cacheKey);
+			this.clearError('cache');
 			// Data applied during the read is newer, and its own save may already have replaced this entry.
 			if (!item || this.disposed || this.pendingCommands.size > 0 || this.hasData) {
 				return ok(undefined);
@@ -455,7 +455,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			this.emit('data', 'items', 'listMeta', 'pages');
 			return ok(undefined);
 		} catch (cause) {
-			return err(this.recordError(toStoreSyncError(cause)));
+			return err(this.recordError('cache', toStoreSyncError(cause)));
 		}
 	}
 
@@ -539,21 +539,14 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	private startHydrate(onAuthoritativeReadStart?: () => void): Promise<SyncResult<void, SyncError>> {
-		this.clearError();
 		this.hydrated = false;
 		const task = this.hydrateOnce(onAuthoritativeReadStart)
-			.catch((cause) => err(toStoreSyncError(cause)))
+			.catch((cause) => err(this.recordError('read', toStoreSyncError(cause))))
 			.then((result) => {
 				if (this.disposed) {
 					return err('disposed', 'Store is disposed.');
 				}
-				if (result.isErr()) {
-					if (this.lastError !== result.error) {
-						this.recordError(result.error);
-					}
-					return result;
-				}
-				this.hydrated = true;
+				this.hydrated = result.isOk();
 				return result;
 			})
 			.finally(() => {
@@ -569,7 +562,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		try {
 			return await this.ensureRealtime();
 		} catch (cause) {
-			return err(this.recordError(toStoreSyncError(cause)));
+			return err(this.recordError('registration', toStoreSyncError(cause)));
 		}
 	}
 
@@ -722,7 +715,15 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.readsInFlight += 1;
 		const releaseRegistrations = this.runtime.transport.holdRegistrations?.();
 		const task = run((envelope) => this.settleRead(liveStart, envelope))
-			.catch((cause) => err(this.recordError(toStoreSyncError(cause))))
+			.catch((cause) => err(toStoreSyncError(cause)))
+			.then((result) => {
+				if (result.isOk()) {
+					this.clearError('read');
+				} else if (!this.disposed && result.error.code !== 'aborted') {
+					this.recordError('read', result.error);
+				}
+				return result;
+			})
 			.finally(() => {
 				releaseRegistrations?.();
 				this.readsInFlight -= 1;
@@ -756,14 +757,14 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 				this.refreshing = false;
 				this.emit('refreshing');
 				if (result.isErr()) {
-					return err(this.recordError(result.error));
+					return result;
 				}
 				this.repairRequested = false;
 				return ok(undefined);
 			} catch (cause) {
 				this.refreshing = false;
 				this.emit('refreshing');
-				return err(this.recordError(toStoreSyncError(cause)));
+				return err(this.recordError('read', toStoreSyncError(cause)));
 			}
 		});
 	}
@@ -792,9 +793,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 
 			this.pendingCommands.set(mutationId, ackPendingCommand(command));
 
-			const isBatch = isBatchOutput(result.value.value);
-			let rebuiltVisible = isBatch;
-			if (isBatch) {
+			if (isBatchOutput(result.value.value)) {
 				// Batched writes still finalize through envelopes; rebuild from base plus pending instead of restoring a full snapshot.
 				refreshData(this.state, this.identity, this.pendingCommands.values());
 			}
@@ -807,11 +806,8 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			} else {
 				this.pendingCommands.delete(mutationId);
 				refreshData(this.state, this.identity, this.pendingCommands.values());
-				rebuiltVisible = true;
 			}
-			const events = envelope
-				? this.eventsForEnvelope(envelope)
-				: this.writeSettledEvents(method, rebuiltVisible);
+			const events = envelope ? this.eventsForEnvelope(envelope) : this.writeOptimisticEvents(method);
 			this.emit(...events);
 			this.scheduleCachedRuntimeStateSave();
 			return ok(result.value.value);
@@ -896,11 +892,12 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			return err('disposed', 'Store is disposed.');
 		}
 		if (result.isOk()) {
+			this.clearError('registration');
 			return ok(undefined);
 		}
 		if (result.error.code !== 'aborted') {
 			realtime.registration = undefined;
-			realtime.failure = this.recordError(result.error);
+			this.recordError('registration', result.error);
 		}
 		return result;
 	}
@@ -919,9 +916,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 
 	// The transport retries a failed registration in the background; its success clears only that failure.
 	private readonly handleRegistered = (): void => {
-		if (this.realtime?.failure && this.lastError === this.realtime.failure) {
-			this.clearError();
-		}
+		this.clearError('registration');
 	};
 
 	private readonly handleLiveEnvelope = (envelope: SyncEnvelope): void => {
@@ -1012,7 +1007,6 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			recovery: { restored: true, source: 'memory' }
 		});
 		this.emit('data', 'items', 'pages', 'pending');
-		this.scheduleCachedRuntimeStateSave();
 		return recoveredError;
 	}
 
@@ -1025,7 +1019,9 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			return;
 		}
 		this.cacheSaveTimer = setTimeout(() => {
-			this.runScheduledCachedRuntimeStateSave().catch((cause) => this.recordError(toStoreSyncError(cause)));
+			this.runScheduledCachedRuntimeStateSave().catch((cause) =>
+				this.recordError('cache', toStoreSyncError(cause))
+			);
 		}, CACHE_SAVE_DELAY_MS);
 	}
 
@@ -1039,6 +1035,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.cacheSaveInFlight = true;
 		try {
 			await this.saveCachedState();
+			this.clearError('cache');
 		} finally {
 			this.cacheSaveInFlight = false;
 			if (this.cacheSaveRequested && !this.disposed) {
@@ -1049,7 +1046,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 
 	private flushScheduledCachedRuntimeStateSave(): void {
 		this.cacheSaveRequested = true;
-		this.runScheduledCachedRuntimeStateSave().catch((cause) => this.recordError(toStoreSyncError(cause)));
+		this.runScheduledCachedRuntimeStateSave().catch((cause) => this.recordError('cache', toStoreSyncError(cause)));
 	}
 
 	private async saveCachedState(): Promise<void> {
@@ -1060,18 +1057,22 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		});
 	}
 
-	private recordError(errorValue: SyncError): SyncError {
-		this.lastError = errorValue;
+	// Each source owns one slot; the store error is the most recently recorded unresolved failure.
+	private recordError(source: 'cache' | 'read' | 'registration', errorValue: SyncError): SyncError {
+		this.errors.delete(source);
+		this.errors.set(source, errorValue);
 		this.emit('error');
 		return errorValue;
 	}
 
-	private clearError(): void {
-		if (!this.lastError) {
-			return;
+	private clearError(source: 'cache' | 'read' | 'registration'): void {
+		if (this.errors.delete(source)) {
+			this.emit('error');
 		}
-		this.lastError = null;
-		this.emit('error');
+	}
+
+	private currentError(): SyncError | null {
+		return [...this.errors.values()].at(-1) ?? null;
 	}
 
 	private beginHydration(): void {
@@ -1100,13 +1101,6 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			return ['items', 'pending'];
 		}
 		return ['data', 'items', 'pending'];
-	}
-
-	private writeSettledEvents(method: 'add' | 'mutate' | 'delete', rebuiltVisible: boolean): readonly StoreEventKey[] {
-		if (!rebuiltVisible) {
-			return ['pending'];
-		}
-		return this.writeOptimisticEvents(method);
 	}
 
 	private eventsForEnvelope(envelope: SyncEnvelope): readonly StoreEventKey[] {
@@ -1195,7 +1189,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			case 'disposed':
 				return this.disposed;
 			case 'error':
-				return this.lastError;
+				return this.currentError();
 		}
 	}
 
