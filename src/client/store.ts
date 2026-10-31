@@ -300,7 +300,7 @@ interface RealtimeSubscription {
 	unsubscribe?: () => void;
 }
 
-class ClientStoreCore<TManager extends ManagerTypeShape> {
+export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private readonly config: StoreConfig<TManager>;
 	private readonly runtime: SyncRuntime;
 	private readonly globalCache = getSyncCacheOptions();
@@ -800,9 +800,14 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			this.emit(...this.writeOptimisticEvents(method));
 
 			// A write to an item with an earlier unanswered write is sent after that answer, so the server receives them in order.
-			const result = await runInOrder(this.unansweredWrites, command.targetIds, () =>
-				this.request<TOutput>(method, 'POST', args, undefined, mutationId, options?.signal)
-			);
+			const writeAbort = combineAbortSignals(this.abort.signal, options?.signal);
+			const result = await runInOrder(
+				this.unansweredWrites,
+				command.targetIds,
+				writeAbort.signal,
+				() => this.request<TOutput>(method, 'POST', args, undefined, mutationId, writeAbort.signal),
+				() => err('aborted', 'Sync request was aborted.')
+			).finally(() => writeAbort.dispose());
 			if (result.isErr()) {
 				this.pendingCommands.delete(mutationId);
 				return err(this.rollback(result.error));

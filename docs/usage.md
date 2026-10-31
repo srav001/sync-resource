@@ -417,7 +417,9 @@ keeps the older value.
 Any resource whose items update in place needs `orderKeys`, which returns the keys of the items a write changes. Writes
 (`add`, `mutate`, `delete`) that share a key run one at a time, from handler through source commit, mutation record and
 publication, so their publish order is their commit order. A write with several keys waits for the earlier writes on
-each of them. Writes with no shared key, writes that return no keys, and reads stay concurrent. `args` is the write's
+each of them, and a batch waits on the keys of all its writes. A write aborted while it waits settles as `aborted`
+without running, and later writes still wait for the ones it was waiting on. Writes with no shared key, writes that return
+no keys, and reads stay concurrent. `args` is the write's
 raw `{ query?, input? }`; keys are per manager.
 
 ```ts
@@ -1506,7 +1508,7 @@ Rules:
   write that changed nothing.
 - Client `mutate` writes with known target ids apply optimistic patches to only those visible items before re-positioning them in sorted collections.
 - Optimistic `mutate` is patch-based: the client applies the write `input` to the visible target item before the server responds.
-- A write whose target ids overlap an earlier write that has no response yet is sent after that response, so the server receives one item's writes in the order they were made; its optimistic patch still applies at once. Writes to other items, and writes with no known target, are sent at once. With the manager's `orderKeys`, an item's writes then commit and publish in that order too.
+- A write whose target ids overlap an earlier write that has no response yet is sent after that response, so the server receives one item's writes in the order they were made; its optimistic patch still applies at once, and aborting it before it is sent settles it as `aborted` and rolls it back. Writes to other items, and writes with no known target, are sent at once. With the manager's `orderKeys`, an item's writes then commit and publish in that order too.
 - If a mutation is expressed as a domain command such as `{ action: 'use' }`, the client cannot infer the UI patch from that command. Include the expected optimistic `$set` / `$unset` fields in `input`, or do not expect automatic optimistic UI.
 - External side effects, such as sending an Ask message or starting a backend operation, can run separately. The canonical synced state change should still go through `store.mutate()` immediately when the UI should update immediately.
 - A direct successful write response with an envelope is authoritative for that local mutation and must clear that mutation's pending state immediately.

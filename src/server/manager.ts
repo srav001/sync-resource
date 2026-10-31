@@ -9,7 +9,7 @@ import {
 	type SyncHttpResult,
 	type SyncSignal
 } from '../shared/index.ts';
-import { runInOrder } from '../shared/order.ts';
+import { runInOrder, waitUnlessAborted } from '../shared/order.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { stableStringify } from '../shared/stableJson.ts';
 import { callHook } from './hook.ts';
@@ -372,7 +372,7 @@ export function manager<TKey extends string, TResource extends ResourceLike, TCo
 		}
 		let entry = busSubscriptions.get(scope);
 		if (entry?.closing) {
-			await waitForInFlight(entry.closing, signal);
+			await waitUnlessAborted(entry.closing, signal);
 			return signal.aborted ? undefined : acquireBusSubscription(managerOptions, scope, signal);
 		}
 		if (!entry) {
@@ -395,7 +395,7 @@ export function manager<TKey extends string, TResource extends ResourceLike, TCo
 			busSubscriptions.set(scope, entry);
 		}
 		entry.owners += 1;
-		const unsubscribe = await waitForInFlight(entry.ready, signal);
+		const unsubscribe = await waitUnlessAborted(entry.ready, signal);
 		if (!unsubscribe || signal.aborted) {
 			releaseBusOwner(scope, entry);
 			return undefined;
@@ -754,8 +754,16 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 
 	try {
 		const executeResource = resource[method]!;
-		const orderKeys = (isWriteMethodKind(method) && options.orderKeys?.(params, args as ManagerWriteArgs)) || [];
-		const execute = () => runInOrder(options.orderedWrites, orderKeys, executeResourceAndPersist);
+		const writes: readonly ManagerWriteArgs[] = isWriteMethodKind(method)
+			? Array.isArray(args)
+				? args
+				: [args ?? {}]
+			: [];
+		const orderKeys = writes.flatMap((write) => options.orderKeys?.(params, write) ?? []);
+		const execute = () =>
+			runInOrder(options.orderedWrites, orderKeys, execution.signal, executeResourceAndPersist, () =>
+				fail(syncError('aborted', 'Sync operation was aborted.'))
+			);
 
 		const mutationIdentity =
 			isWriteMethodKind(method) && effectiveCallOptions?.mutationId
@@ -801,7 +809,7 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 					);
 				}
 
-				const inFlightResult = await waitForInFlight(inFlight.promise, execution.signal);
+				const inFlightResult = await waitUnlessAborted(inFlight.promise, execution.signal);
 				if (!inFlightResult) {
 					return fail(syncError('aborted', 'Sync operation was aborted.'));
 				}
@@ -1489,18 +1497,6 @@ function operationExecution(options: OperationOptions | undefined): OperationExe
 		signal: options?.signal ?? unboundedExecution.signal,
 		environment: options?.environment
 	};
-}
-
-function waitForInFlight<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-	if (signal.aborted) {
-		return Promise.resolve(undefined);
-	}
-	let onAbort!: () => void;
-	const aborted = new Promise<undefined>((resolve) => {
-		onAbort = () => resolve(undefined);
-		signal.addEventListener('abort', onAbort, { once: true });
-	});
-	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener('abort', onAbort));
 }
 
 function hasPruneScope(

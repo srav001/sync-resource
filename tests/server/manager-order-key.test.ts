@@ -68,9 +68,10 @@ function gatedNotes(key: string, orderKeys?: (args: { readonly query?: unknown }
 		realtimeBus: bus
 	});
 	const bound = notes.bind({ workspaceId: 'w1' });
-	const write = (id: string, value: number) => bound.mutate({ query: { id }, input: { value } });
+	const write = (id: string, value: number, signal?: AbortSignal) =>
+		bound.mutate({ query: { id }, input: { value } }, { signal });
 	const release = (label: string) => gate(label).resolve();
-	return { committed, published, write, release };
+	return { committed, published, write, release, bound };
 }
 
 const byId = (args: { readonly query?: unknown }) => (args.query as { id: string }).id.split(',');
@@ -140,6 +141,45 @@ describe('manager orderKeys', () => {
 		await Promise.all([both, onA]);
 		expect(notes.committed).toEqual(['a,b:1', 'c:3', 'a:2']);
 		expect(notes.published).toEqual(['c:3', 'a,b:1', 'a:2']);
+	});
+
+	it('orders a batch by the keys of all its writes', async () => {
+		const notes = gatedNotes('batch', byId);
+		const first = notes.write('n1', 1);
+		const batch = notes.bound.mutate([
+			{ query: { id: 'n1' }, input: { value: 2 } },
+			{ query: { id: 'n2' }, input: { value: 3 } }
+		]);
+		await settle();
+		expect(notes.committed).toEqual(['n1:1']);
+
+		for (const label of ['n2:3', 'n1:2', 'n1:1']) {
+			notes.release(label);
+		}
+		await Promise.all([first, batch]);
+		expect(notes.committed).toEqual(['n1:1', 'n1:2', 'n2:3']);
+		expect(notes.published).toEqual(['n1:1', 'n1:2', 'n2:3']);
+	});
+
+	it('settles a write aborted while it waits without running it, and keeps later writes behind the earlier one', async () => {
+		const notes = gatedNotes('aborted', byId);
+		const first = notes.write('n1', 1);
+		const controller = new AbortController();
+		const queued = notes.write('n1', 2, controller.signal);
+		await settle();
+		controller.abort();
+		const result = await queued;
+		expect(result.isErr() && result.error.code).toBe('aborted');
+
+		const later = notes.write('n1', 3);
+		notes.release('n1:3');
+		await settle();
+		expect(notes.committed).toEqual(['n1:1']);
+
+		notes.release('n1:1');
+		await Promise.all([first, later]);
+		expect(notes.committed).toEqual(['n1:1', 'n1:3']);
+		expect(notes.published).toEqual(['n1:1', 'n1:3']);
 	});
 
 	it('runs the next write after a failed one', async () => {

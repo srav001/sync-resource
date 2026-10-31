@@ -2,12 +2,12 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import {
 	configureSync,
-	createStore,
 	resetSyncConfiguration,
 	type ManagerTypeShape,
 	type MethodType,
 	type SyncEnvelope
 } from '../../src/client/core.ts';
+import { ClientStoreCore } from '../../src/client/store.ts';
 import { nextMacrotask, waitFor } from '../fixtures/async.ts';
 import { ManualTransport, noopCache } from '../fixtures/clientRuntime.ts';
 import { syncErrorResponse, syncResponse } from '../fixtures/responses.ts';
@@ -60,14 +60,19 @@ async function createNotesStore() {
 			return response.promise;
 		}
 	});
-	const store = createStore<NotesManager>({
-		key: 'write-send-order',
-		params: { workspaceId: 'workspace-1' },
-		getUrl: () => 'http://sync.test/notes',
-		query: () => undefined
-	});
+	const core = new ClientStoreCore<NotesManager>(
+		{
+			key: 'write-send-order',
+			params: { workspaceId: 'workspace-1' },
+			getUrl: () => 'http://sync.test/notes',
+			query: () => undefined
+		},
+		undefined,
+		(run) => run()
+	);
+	const store = core.api();
 	await store.hydrate();
-	return { store, sent };
+	return { store, sent, core };
 }
 
 function succeed(write: SentWrite | undefined) {
@@ -119,6 +124,48 @@ describe('write send order', () => {
 		expect((await second).isErr()).toBe(true);
 		expect(store.pending()).toHaveLength(0);
 		expect(store.items()).toEqual(base);
+		store.dispose();
+	});
+
+	it('rolls back a queued write aborted before it is sent', async () => {
+		const { store, sent } = await createNotesStore();
+		const first = store.mutate({ query: { id: 'note-1' }, input: { title: 'First' } });
+		const controller = new AbortController();
+		const second = store.mutate(
+			{ query: { id: 'note-1' }, input: { title: 'Second' } },
+			{ signal: controller.signal }
+		);
+		await nextMacrotask();
+		controller.abort();
+		const result = await second;
+		expect(result.isErr() && result.error.code).toBe('aborted');
+		expect(store.items()[0]).toEqual({ id: 'note-1', title: 'First' });
+
+		succeed(sent[0]);
+		expect((await first).isOk()).toBe(true);
+		await nextMacrotask();
+		expect(titles(sent)).toEqual(['First']);
+		store.dispose();
+	});
+
+	it('keeps no send chain after 10,000 writes', async () => {
+		const { store, sent, core } = await createNotesStore();
+		for (let wave = 0; wave < 100; wave += 1) {
+			const writes = Array.from({ length: 100 }, (_, index) =>
+				store.mutate({
+					query: { id: `note-${String(index)}` },
+					input: { title: `${String(wave)}-${String(index)}` }
+				})
+			);
+			await nextMacrotask();
+			for (const write of sent.slice(wave * 100)) {
+				succeed(write);
+			}
+			await Promise.all(writes);
+		}
+		await nextMacrotask();
+		expect(sent).toHaveLength(10_000);
+		expect((core as unknown as { unansweredWrites: Map<string, unknown> }).unansweredWrites.size).toBe(0);
 		store.dispose();
 	});
 
