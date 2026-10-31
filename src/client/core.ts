@@ -33,6 +33,7 @@ export {
 	type ResetManifest,
 	type SyncEnvelope,
 	type SyncErrorCode,
+	type SyncErrorOrigin,
 	type SyncErrorOptions,
 	type SyncErrorRecovery,
 	type SyncHttpError,

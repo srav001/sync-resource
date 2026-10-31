@@ -1,5 +1,12 @@
 import { isRecord, type ValueRecord } from '../shared/guards.ts';
-import { isSyncError, syncError, type SyncEnvelope, type SyncError, type SyncHttpOk } from '../shared/index.ts';
+import {
+	isSyncError,
+	syncError,
+	type SyncEnvelope,
+	type SyncError,
+	type SyncErrorOrigin,
+	type SyncHttpOk
+} from '../shared/index.ts';
 import { runInOrder } from '../shared/order.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { stableStringify } from '../shared/stableJson.ts';
@@ -351,7 +358,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private refreshing = false;
 	private disposed = false;
 	private repairRequested = false;
-	private readonly errors = new Map<'cache' | 'read' | 'registration', SyncError>();
+	private readonly errors = new Map<SyncErrorOrigin, SyncError>();
 	private activeQuery: unknown;
 	private dataQuery: unknown;
 	private readonly hasDefaultListQuery: boolean;
@@ -828,7 +835,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			).finally(() => writeAbort.dispose());
 			if (result.isErr()) {
 				this.pendingCommands.delete(mutationId);
-				return err(this.rollback(result.error));
+				return err(this.failWrite(this.rollback(result.error), 'data', 'items', 'pages', 'pending'));
 			}
 
 			this.pendingCommands.set(mutationId, ackPendingCommand(command));
@@ -843,12 +850,21 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 				refreshData(this.state, this.identity, this.pendingCommands.values());
 			}
 			const events = envelope ? this.eventsForEnvelope(envelope) : this.writeOptimisticEvents(method);
-			this.emit(...events);
+			this.emit(...events, ...(this.updateError('write') ? (['error'] as const) : []));
 			this.scheduleCachedRuntimeStateSave();
 			return ok(result.value.value);
 		} catch (cause) {
-			return err(toStoreSyncError(cause));
+			return err(this.failWrite(toStoreSyncError(cause)));
 		}
+	}
+
+	// The write's settled state and its error publish in one notification. An aborted write was cancelled by its caller
+	// or the store's disposal, so it is not a failure.
+	private failWrite(errorValue: SyncError, ...events: readonly StoreEventKey[]): SyncError {
+		const failure = withOrigin(errorValue, 'write');
+		const errorChanged = failure.code !== 'aborted' && this.updateError('write', failure);
+		this.emit(...events, ...(errorChanged ? (['error'] as const) : []));
+		return failure;
 	}
 
 	private async request<TValue, TBody = unknown, TQuery = unknown>(
@@ -1029,9 +1045,9 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		const recoveredError = syncError(originalError.code, originalError.message, {
 			details: originalError.details,
 			cause: originalError.cause,
-			recovery: { restored: true, source: 'memory' }
+			recovery: { restored: true, source: 'memory' },
+			origin: 'write'
 		});
-		this.emit('data', 'items', 'pages', 'pending');
 		return recoveredError;
 	}
 
@@ -1082,23 +1098,35 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		});
 	}
 
-	// Each source owns one slot; the store error is the most recently recorded unresolved failure.
-	private recordError(source: 'cache' | 'read' | 'registration', errorValue: SyncError): SyncError {
-		this.errors.delete(source);
-		this.errors.set(source, errorValue);
-		this.emit('error');
-		return errorValue;
+	// Each origin owns one slot. The store error is the most recent unresolved read, cache or registration failure, which
+	// leaves the data in doubt; only without one is it the last failed write.
+	private recordError(origin: SyncErrorOrigin, errorValue: SyncError): SyncError {
+		const recorded = withOrigin(errorValue, origin);
+		if (this.updateError(origin, recorded)) {
+			this.emit('error');
+		}
+		return recorded;
 	}
 
-	private clearError(source: 'cache' | 'read' | 'registration'): void {
-		const visible = this.currentError();
-		if (this.errors.delete(source) && this.currentError() !== visible) {
+	private clearError(origin: SyncErrorOrigin): void {
+		if (this.updateError(origin)) {
 			this.emit('error');
 		}
 	}
 
+	// Returns whether the visible error changed.
+	private updateError(origin: SyncErrorOrigin, errorValue?: SyncError): boolean {
+		const visible = this.currentError();
+		this.errors.delete(origin);
+		if (errorValue) {
+			this.errors.set(origin, errorValue);
+		}
+		return this.currentError() !== visible;
+	}
+
 	private currentError(): SyncError | null {
-		return [...this.errors.values()].at(-1) ?? null;
+		const unresolved = [...this.errors.values()];
+		return unresolved.filter((error) => error.origin !== 'write').at(-1) ?? this.errors.get('write') ?? null;
 	}
 
 	private beginHydration(): void {
@@ -1357,4 +1385,15 @@ function combineAbortSignals(storeSignal: AbortSignal, callerSignal: AbortSignal
 			callerSignal.removeEventListener('abort', abort);
 		}
 	};
+}
+
+function withOrigin(errorValue: SyncError, origin: SyncErrorOrigin): SyncError {
+	return errorValue.origin === origin
+		? errorValue
+		: syncError(errorValue.code, errorValue.message, {
+				details: errorValue.details,
+				cause: errorValue.cause,
+				recovery: errorValue.recovery,
+				origin
+			});
 }

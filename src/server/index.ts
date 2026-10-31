@@ -20,6 +20,7 @@ export {
 	type SyncChange,
 	type SyncEnvelope,
 	type SyncErrorCode,
+	type SyncErrorOrigin,
 	type SyncErrorOptions,
 	type SyncErrorRecovery,
 	type SyncHttpError,

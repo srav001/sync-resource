@@ -1520,7 +1520,7 @@ Rules:
 - Pending commands are memory-only. Reloading during an in-flight write drops the optimistic overlay, shows the last cached authoritative data, and lets hydrate/realtime settle from the server.
 - Rejected writes remove failed pending patches.
 - Same-session rollback removes the failed pending patch and replays remaining pending patches over the in-memory authoritative base.
-- A write's failure is returned only in that write's result; a write neither sets nor clears `error()`. `error()` is the most recent unresolved failure of the store's reads, cache, or realtime registration, and each clears when that source next succeeds. Only reads of the current view count, whichever handle ran them: reads of another list query, and reads of a list or `get` query replaced while they ran, report only in their own result. A replaced `get` also leaves `data()` unchanged.
+- `error()` is the most recent unresolved failure of the store's reads, cache, or realtime registration, which leave its data in doubt; without one, it is the last failed write, which its result also returns. Each clears when its source next succeeds: a failed write when a later write succeeds, and a write never clears a read, cache or registration failure. A write its caller or the store's disposal aborted is not a failure. `error().origin` names the source (`'read' | 'cache' | 'registration' | 'write'`), so a view that reports write failures elsewhere can skip `'write'`. Only reads of the current view count, whichever handle ran them: reads of another list query, and reads of a list or `get` query replaced while they ran, report only in their own result. A replaced `get` also leaves `data()` unchanged.
 
 Error recovery shape:
 
@@ -1550,6 +1550,7 @@ class SyncError extends Error {
 	readonly details?: unknown;
 	readonly cause?: unknown;
 	readonly recovery?: SyncErrorRecovery;
+	readonly origin?: 'read' | 'cache' | 'registration' | 'write';
 }
 ```
 

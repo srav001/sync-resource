@@ -17,6 +17,7 @@ export const syncErrorCodes = [
 
 export type SyncErrorCode = (typeof syncErrorCodes)[number];
 export type SyncRecoverySource = 'memory' | 'idb' | 'server';
+export type SyncErrorOrigin = 'read' | 'cache' | 'registration' | 'write';
 
 export type SyncErrorRecovery =
 	| { readonly restored: true; readonly source: SyncRecoverySource }
@@ -33,6 +34,7 @@ export interface SyncErrorOptions {
 	readonly details?: unknown;
 	readonly cause?: unknown;
 	readonly recovery?: SyncErrorRecovery;
+	readonly origin?: SyncErrorOrigin;
 }
 
 export class SyncError extends Error implements SyncProtocolError {
@@ -40,6 +42,7 @@ export class SyncError extends Error implements SyncProtocolError {
 	readonly details?: unknown;
 	readonly cause?: unknown;
 	readonly recovery?: SyncErrorRecovery;
+	readonly origin?: SyncErrorOrigin;
 
 	constructor(code: SyncErrorCode, message: string, options?: SyncErrorOptions) {
 		super(message);
@@ -48,6 +51,7 @@ export class SyncError extends Error implements SyncProtocolError {
 		this.details = options?.details;
 		this.cause = options?.cause;
 		this.recovery = options?.recovery;
+		this.origin = options?.origin;
 	}
 
 	toJSON(): SyncProtocolError {

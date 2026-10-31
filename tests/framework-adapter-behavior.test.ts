@@ -186,7 +186,7 @@ async function exerciseReactiveAdapter(
 
 		system.database.failNextCommit('database unavailable');
 		expect((await harness.mutate('note-1', 'Temporary')).status).toBe('error');
-		expectView(harness, 'note-1:Initial,note-2:Optimistic,note-3:Realtime', false, 'none');
+		expectView(harness, 'note-1:Initial,note-2:Optimistic,note-3:Realtime', false, 'database unavailable');
 
 		harness.disposeOwner();
 		expect(harness.disposed()).toBe(true);

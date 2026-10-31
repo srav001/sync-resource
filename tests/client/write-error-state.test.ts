@@ -45,23 +45,57 @@ function createNotesStore(responses: { read: () => Response; write: () => Respon
 }
 
 describe('write failures and the store error', () => {
-	it('returns a failed write in its result without setting the store error', async () => {
+	it('records a failed write as the store error until a later write succeeds', async () => {
+		const writes = [syncErrorResponse('rename failed')];
 		const store = createNotesStore({
 			read: () => syncResponse({ items: [note] }),
-			write: () => syncErrorResponse('rename failed')
+			write: () => writes.shift() ?? syncResponse({ ...note, title: 'Renamed' })
 		});
 		await store.hydrate();
+		const states: string[] = [];
+		const stop = store.subscribe((snapshot) =>
+			states.push(`${snapshot.pending.length}|${snapshot.error?.origin ?? 'none'}`)
+		);
 
 		const write = await store.mutate({ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } });
+		stop();
+		expect(states).toEqual(['0|none', '1|none', '0|write']);
 		expect(write.isErr() && write.error.recovery).toEqual({ restored: true, source: 'memory' });
 		expect(store.items()).toEqual([note]);
+		expect(store.error()).toBe(write.isErr() ? write.error : undefined);
+		expect(store.error()?.origin).toBe('write');
+
+		expect((await store.mutate({ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } })).isOk()).toBe(
+			true
+		);
 		expect(store.error()).toBeNull();
 		store.dispose();
 	});
 
-	it('keeps a read failure through a failed write without an error event', async () => {
+	it('does not record a write its caller aborted', async () => {
+		const caller = new AbortController();
 		const store = createNotesStore({
-			read: () => syncErrorResponse('read failed'),
+			read: () => syncResponse({ items: [note] }),
+			write: () => {
+				caller.abort();
+				return syncResponse({ ...note, title: 'Renamed' });
+			}
+		});
+		await store.hydrate();
+
+		const write = await store.mutate(
+			{ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } },
+			{ signal: caller.signal }
+		);
+		expect(write.isErr() && write.error.code).toBe('aborted');
+		expect(store.error()).toBeNull();
+		store.dispose();
+	});
+
+	it('keeps a read failure through a failed write without an error event, then shows the write', async () => {
+		const reads = [syncErrorResponse('read failed')];
+		const store = createNotesStore({
+			read: () => reads.shift() ?? syncResponse({ items: [note] }),
 			write: () => syncErrorResponse('rename failed')
 		});
 		expect((await store.hydrate()).isErr()).toBe(true);
@@ -71,11 +105,15 @@ describe('write failures and the store error', () => {
 			errorEvents += 1;
 		});
 
-		expect((await store.mutate({ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } })).isErr()).toBe(
-			true
-		);
+		const write = await store.mutate({ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } });
+		expect(write.isErr()).toBe(true);
 		expect(store.error()).toBe(readError);
+		expect(store.error()?.origin).toBe('read');
 		expect(errorEvents).toBe(0);
+
+		expect((await store.refresh()).isOk()).toBe(true);
+		expect(store.error()).toBe(write.isErr() ? write.error : undefined);
+		expect(errorEvents).toBe(1);
 		stop();
 		store.dispose();
 	});
