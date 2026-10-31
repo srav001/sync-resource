@@ -453,7 +453,9 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		try {
 			const item = await this.globalCache.adapter.get<CachedOptimisticState>(this.cacheKey);
 			// Data applied during the read is newer, and its own save may already have replaced this entry.
+			// A skipped read is not kept: a pending write that later fails leaves the cache to restore.
 			if (this.disposed || this.pendingCommands.size > 0 || this.hasData) {
+				this.cacheRead = undefined;
 				return ok(undefined);
 			}
 			if (item && item.expiry > 0 && item.expiry < this.runtime.now()) {
@@ -687,9 +689,10 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private async hydrateOnce(onAuthoritativeReadStart?: () => void): Promise<SyncResult<void, SyncError>> {
 		this.beginHydration();
 		try {
-			// A failed shared read (usually the constructor's) gets one fresh read before hydration reports it.
-			let restoreResult = await this.restore();
-			if (restoreResult.isErr()) {
+			// Hydration joins the shared read unless newer data exists, and reads afresh only when that read failed or none is kept.
+			const shared = this.hasData ? undefined : this.cacheRead;
+			let restoreResult = shared ? await shared : undefined;
+			if (!restoreResult?.isOk()) {
 				restoreResult = await this.restore();
 			}
 			if (restoreResult.isErr()) {
