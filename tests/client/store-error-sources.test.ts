@@ -35,6 +35,14 @@ interface ProfileManager extends ManagerTypeShape {
 	};
 }
 
+interface LocalizedProfileManager extends ManagerTypeShape {
+	readonly key: 'store-error-sources-localized';
+	readonly params: { readonly workspaceId: string };
+	readonly methods: {
+		readonly get: MethodType<{ readonly locale: string }, never, Note>;
+	};
+}
+
 const note = (bucket: string): Note => ({ id: `note-${bucket}`, bucket, title: bucket });
 
 afterEach(() => {
@@ -140,6 +148,53 @@ describe('store error sources', () => {
 		expect(store.error()?.message).toBe('get failed');
 
 		expect((await store.get()).isOk()).toBe(true);
+		expect(store.error()).toBeNull();
+		store.dispose();
+	});
+
+	it('keeps data and the error on the latest get query when an older get answers late', async () => {
+		const late: Record<string, Deferred<Response>> = { en: new Deferred(), de: new Deferred() };
+		const requested: string[] = [];
+		configureSync({
+			cache: { adapter: noopCache },
+			transport: new ManualTransport(),
+			fetch: async (input) => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				const { locale } = JSON.parse(url.searchParams.get('query') ?? '{}') as { locale: string };
+				requested.push(locale);
+				return late[locale]?.promise ?? syncResponse(note(locale));
+			}
+		});
+		const store = createStore<LocalizedProfileManager>({
+			key: 'store-error-sources-localized',
+			params: { workspaceId: 'workspace-1' },
+			getUrl: () => 'http://sync.test/profile'
+		});
+		const english = store.get({ query: { locale: 'en' } });
+		expect((await store.get({ query: { locale: 'fr' } })).isOk()).toBe(true);
+		late.en!.resolve(syncResponse(note('en')));
+		expect((await english).isOk()).toBe(true);
+		expect(store.data()?.bucket).toBe('fr');
+
+		const german = store.get({ query: { locale: 'de' } });
+		expect((await store.get({ query: { locale: 'fr' } })).isOk()).toBe(true);
+		late.de!.resolve(syncErrorResponse('de failed'));
+		expect((await german).isErr()).toBe(true);
+		expect([store.data()?.bucket, store.error()]).toEqual(['fr', null]);
+
+		expect((await store.hydrate()).isOk()).toBe(true);
+		expect(requested.at(-1)).toBe('fr');
+		store.dispose();
+	});
+
+	it('counts reads of the current list query through a list handle', async () => {
+		const reads = [syncErrorResponse('a failed')];
+		const store = createNotesStore(
+			() => ({ bucket: 'a' }),
+			(requested) => reads.shift() ?? syncResponse({ items: [note(requested)] })
+		);
+		expect((await store.refresh()).isErr()).toBe(true);
+		expect((await store.list({ bucket: 'a' }).refresh()).isOk()).toBe(true);
 		expect(store.error()).toBeNull();
 		store.dispose();
 	});
