@@ -37,6 +37,7 @@ export {
 	type BoundManager,
 	type Manager,
 	type ManagerTypeFromResource,
+	type ManagerWriteArgs,
 	type ManagerWriteMethod
 } from './manager.ts';
 export { err, ok, SyncErr, SyncOk, type SyncResult } from '../shared/result.ts';

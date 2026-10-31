@@ -63,13 +63,14 @@ describe('optimistic rebase and mutation identity', () => {
 
 		const first = store.mutate({ query: { id: 'note-1' }, input: { title: 'First' } });
 		const second = store.mutate({ query: { id: 'note-1' }, input: { title: 'Second' } });
-		await waitFor(() => writes.length === 2);
+		await waitFor(() => writes.length === 1);
 		expect(store.items()).toEqual([{ id: 'note-1', title: 'Second' }]);
 
 		writes[0]?.response.resolve(syncErrorResponse('first write failed'));
 		expect((await first).isErr()).toBe(true);
 		expect(store.pending()).toHaveLength(1);
 		expect(store.items()).toEqual([{ id: 'note-1', title: 'Second' }]);
+		await waitFor(() => writes.length === 2);
 
 		writes[1]?.response.resolve(
 			syncResponse(

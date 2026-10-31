@@ -12,7 +12,12 @@ import {
 } from '../shared/index.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { httpSharedSyncConnect } from './connectBatch.ts';
-import { manager as plainManager, type CreateManagerOptions, type Manager as PlainManager } from './manager.ts';
+import {
+	manager as plainManager,
+	type CreateManagerOptions,
+	type Manager as PlainManager,
+	type ManagerWriteArgs
+} from './manager.ts';
 import {
 	resource as plainResource,
 	executionForCommit,
@@ -374,6 +379,7 @@ export interface CreateEffectManagerOptions<TKey extends string, TResource, TCon
 	scope(params: ResourceParams<TResource>): ScopeValue;
 	readonly maxPayloadBytes?: number;
 	readonly replayLimit?: number;
+	orderKeys?(this: void, params: ResourceParams<TResource>, args: ManagerWriteArgs): readonly string[];
 	readonly outbox?: EffectManagerOutbox<R>;
 	readonly persistence?: EffectManagerPersistence<R>;
 	readonly realtimeBus?: EffectManagerRealtimeBus<R>;

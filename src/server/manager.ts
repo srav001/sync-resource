@@ -9,6 +9,7 @@ import {
 	type SyncHttpResult,
 	type SyncSignal
 } from '../shared/index.ts';
+import { runInOrder } from '../shared/order.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { stableStringify } from '../shared/stableJson.ts';
 import { callHook } from './hook.ts';
@@ -102,6 +103,11 @@ export interface Manager<TKey extends string, TResource, TContext = undefined, T
 	bind(params: TParams, context?: TContext): BoundManager<TKey, TResource>;
 }
 
+export interface ManagerWriteArgs {
+	readonly query?: unknown;
+	readonly input?: unknown;
+}
+
 export interface CreateManagerOptions<TKey extends string, TParams extends object, TResource, TContext> {
 	readonly key: TKey;
 	readonly resource: TResource;
@@ -109,6 +115,7 @@ export interface CreateManagerOptions<TKey extends string, TParams extends objec
 	scope(params: TParams): ScopeValue;
 	readonly maxPayloadBytes?: number;
 	readonly replayLimit?: number;
+	orderKeys?(params: TParams, args: ManagerWriteArgs): readonly string[];
 	readonly outbox?: ManagerOutbox;
 	readonly persistence?: ManagerSyncPersistence;
 	readonly realtimeBus?: ManagerRealtimeBus;
@@ -184,6 +191,7 @@ interface RuntimeManagerOptions<TContext, TParams extends object> extends Omit<
 > {
 	readonly persistence: ManagerSyncPersistence;
 	readonly inFlightMutations: Map<string, InFlightManagerMutation>;
+	readonly orderedWrites: Map<string, Promise<unknown>>;
 }
 
 export function manager<TKey extends string, TResource extends ResourceLike, TContext = undefined>(
@@ -197,7 +205,8 @@ export function manager<TKey extends string, TResource extends ResourceLike, TCo
 	const managerOptions = {
 		...options,
 		persistence,
-		inFlightMutations
+		inFlightMutations,
+		orderedWrites: new Map<string, Promise<unknown>>()
 	};
 	let cursorIndex = 0;
 	const busSubscriptions = new Map<string, BusSubscriptionEntry>();
@@ -745,6 +754,8 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 
 	try {
 		const executeResource = resource[method]!;
+		const orderKeys = (isWriteMethodKind(method) && options.orderKeys?.(params, args as ManagerWriteArgs)) || [];
+		const execute = () => runInOrder(options.orderedWrites, orderKeys, executeResourceAndPersist);
 
 		const mutationIdentity =
 			isWriteMethodKind(method) && effectiveCallOptions?.mutationId
@@ -802,7 +813,7 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 				return inFlightResult;
 			}
 
-			const promise = executeResourceAndPersist();
+			const promise = execute();
 			options.inFlightMutations.set(inFlightKey, {
 				method,
 				argsHash: mutationIdentity.argsHash,
@@ -817,7 +828,7 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 			}
 		}
 
-		return executeResourceAndPersist();
+		return execute();
 
 		async function executeResourceAndPersist(): Promise<SyncResult<ManagerExecutionSuccess, SyncError>> {
 			// Captured before the read so replay from it covers every commit that lands while the read runs.

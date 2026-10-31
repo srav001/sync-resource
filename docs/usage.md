@@ -405,6 +405,36 @@ Manager rules:
 - `resource` does not define or know the sync key.
 - Manager type exports are type-only frontend API surfaces.
 - Manager direct calls use `bind(params, context?)`.
+- `orderKeys(params, args)` serializes writes that share a key; see Write Ordering below.
+
+### Write Ordering
+
+The manager publishes a write's envelope after its handler returns, and clients apply item values in arrival order.
+Overlapping writes to the same item therefore publish in the order their handlers return, which differs from their
+commit order whenever a handler awaits anything after committing or two commits return in reverse order. A client then
+keeps the older value.
+
+Any resource whose items update in place needs `orderKeys`, which returns the keys of the items a write changes. Writes
+(`add`, `mutate`, `delete`) that share a key run one at a time, from handler through source commit, mutation record and
+publication, so their publish order is their commit order. A write with several keys waits for the earlier writes on
+each of them. Writes with no shared key, writes that return no keys, and reads stay concurrent. `args` is the write's
+raw `{ query?, input? }`; keys are per manager.
+
+```ts
+manager({
+	key: 'tasks',
+	resource: tasksResource,
+	authorize,
+	scope: (params) => params.projectId,
+	orderKeys: (_params, args) => {
+		const input = args.input as { taskId?: string; orderedTaskIds?: string[] };
+		return input.orderedTaskIds ?? (input.taskId ? [input.taskId] : []);
+	}
+});
+```
+
+A handler must not call a write on its own manager with the same key; that call waits for the handler and never runs.
+Same-key writes wait for each other's whole handler, so keep slow work that does not decide the commit out of handlers.
 
 Manager `stream` options:
 
@@ -1476,6 +1506,7 @@ Rules:
   write that changed nothing.
 - Client `mutate` writes with known target ids apply optimistic patches to only those visible items before re-positioning them in sorted collections.
 - Optimistic `mutate` is patch-based: the client applies the write `input` to the visible target item before the server responds.
+- A write whose target ids overlap an earlier write that has no response yet is sent after that response, so the server receives one item's writes in the order they were made; its optimistic patch still applies at once. Writes to other items, and writes with no known target, are sent at once. With the manager's `orderKeys`, an item's writes then commit and publish in that order too.
 - If a mutation is expressed as a domain command such as `{ action: 'use' }`, the client cannot infer the UI patch from that command. Include the expected optimistic `$set` / `$unset` fields in `input`, or do not expect automatic optimistic UI.
 - External side effects, such as sending an Ask message or starting a backend operation, can run separately. The canonical synced state change should still go through `store.mutate()` immediately when the UI should update immediately.
 - A direct successful write response with an envelope is authoritative for that local mutation and must clear that mutation's pending state immediately.
@@ -1780,6 +1811,7 @@ When adding a synced domain:
 - Opening one stream per store/manager/scope.
 - Mounting the stream route but not the batch connect route.
 - Treating HTTP ACK as finality.
+- Updating items in place without `orderKeys`, so overlapping writes can publish out of commit order.
 - Clearing pending state without authoritative envelope/reset coverage.
 - Persisting optimistic pending overlays or pending metadata in IndexedDB.
 - Writing broad cross-partition database queries inside `list`.

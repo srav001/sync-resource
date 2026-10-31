@@ -1,5 +1,6 @@
 import { isRecord, type ValueRecord } from '../shared/guards.ts';
 import { isSyncError, syncError, type SyncEnvelope, type SyncError, type SyncHttpOk } from '../shared/index.ts';
+import { runInOrder } from '../shared/order.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { stableStringify } from '../shared/stableJson.ts';
 import {
@@ -312,6 +313,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		CollectionMeta<TManager>
 	>();
 	private readonly pendingCommands = new Map<string, InternalPendingCommand>();
+	private readonly unansweredWrites = new Map<string, Promise<unknown>>();
 	private readonly repairScheduler: RepairScheduler = createRepairScheduler();
 	private readonly subscribers = new Set<StoreSubscriber<TManager>>();
 	private readonly eventSubscribers: Record<StoreEventKey, Set<StoreEventCallback<never>>> = {
@@ -784,7 +786,10 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 			refreshData(this.state, this.identity, this.pendingCommands.values());
 			this.emit(...this.writeOptimisticEvents(method));
 
-			const result = await this.request<TOutput>(method, 'POST', args, undefined, mutationId, options?.signal);
+			// A write to an item with an earlier unanswered write is sent after that answer, so the server receives them in order.
+			const result = await runInOrder(this.unansweredWrites, command.targetIds, () =>
+				this.request<TOutput>(method, 'POST', args, undefined, mutationId, options?.signal)
+			);
 			if (result.isErr()) {
 				this.pendingCommands.delete(mutationId);
 				return err(this.rollback(result.error));
