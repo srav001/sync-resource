@@ -343,7 +343,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private cacheSaveRequested = false;
 	private readonly scopeCacheKey: string;
 	private readonly cacheKey: string;
-	private bootstrap: Promise<SyncResult<void, SyncError>> | undefined;
+	private cacheRead: Promise<SyncResult<void, SyncError>> | undefined;
 	private activeHydrationCount = 0;
 	private hydrating = false;
 	private refreshing = false;
@@ -369,7 +369,7 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.scopeCacheKey = `sync-resource:${config.key}:${stableStringify(config.params)}`;
 		this.cacheKey = `${this.scopeCacheKey}:view:v2`;
 		// Construction must stay network-free; the cache read gives instant UI.
-		this.bootstrap = this.restore();
+		void this.restore();
 	}
 
 	api(): StoreRuntimeApi<TManager> & ClientStore<TManager> {
@@ -436,10 +436,20 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 		};
 	}
 
-	async restore(): Promise<SyncResult<void, SyncError>> {
+	restore(): Promise<SyncResult<void, SyncError>> {
 		if (this.hasData) {
-			return ok(undefined);
+			return Promise.resolve(ok(undefined));
 		}
+		// Every caller shares one cache read; only a failed read is retried.
+		return (this.cacheRead ??= this.readCache().then((result) => {
+			if (result.isErr()) {
+				this.cacheRead = undefined;
+			}
+			return result;
+		}));
+	}
+
+	private async readCache(): Promise<SyncResult<void, SyncError>> {
 		try {
 			const item = await this.globalCache.adapter.get<CachedOptimisticState>(this.cacheKey);
 			// Data applied during the read is newer, and its own save may already have replaced this entry.
@@ -677,11 +687,9 @@ class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private async hydrateOnce(onAuthoritativeReadStart?: () => void): Promise<SyncResult<void, SyncError>> {
 		this.beginHydration();
 		try {
-			// The first hydrate reuses the constructor's cache read unless it failed or a read already applied.
-			const bootstrap = this.bootstrap;
-			this.bootstrap = undefined;
-			let restoreResult = bootstrap && !this.hasData ? await bootstrap : undefined;
-			if (!restoreResult?.isOk()) {
+			// A failed shared read (usually the constructor's) gets one fresh read before hydration reports it.
+			let restoreResult = await this.restore();
+			if (restoreResult.isErr()) {
 				restoreResult = await this.restore();
 			}
 			if (restoreResult.isErr()) {

@@ -87,6 +87,28 @@ describe('client hydration and cache', () => {
 		}
 	});
 
+	it('shares one cache read between construction, restore and hydrate', async () => {
+		const system = createSyncTestSystem();
+		const lateCache = new Deferred();
+		const get = system.cache.get.bind(system.cache);
+		vi.spyOn(system.cache, 'get').mockImplementationOnce(async (key) => {
+			await lateCache.promise;
+			return get(key);
+		});
+		const store = system.createStore();
+		try {
+			const restores = [store.restore(), store.restore()];
+			lateCache.resolve();
+			expect((await Promise.all(restores)).every((result) => result.isOk())).toBe(true);
+			expect((await store.restore()).isOk()).toBe(true);
+			expect((await store.hydrate()).isOk()).toBe(true);
+			expect(system.cache.reads).toEqual([cacheKey]);
+		} finally {
+			store.dispose();
+			await system.transport.close();
+		}
+	});
+
 	it('refetches instead of restoring a snapshot saved in an earlier format', async () => {
 		const system = createSyncTestSystem();
 		system.database.seed('workspace-1', [{ id: 'note-1', title: 'Fresh' }]);

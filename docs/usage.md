@@ -1438,7 +1438,7 @@ Rules:
   retryable. `isHydrating()` stays true through cache restore and the authoritative read.
 - Reconnect catch-up forces a new authoritative hydration even after public hydration succeeded. Explicit `refresh()`
   and repair/reset reads also remain independent of the public hydration success.
-- `restore()` only loads authoritative cache. In-memory pending commands are preserved, but pending commands are not restored from IndexedDB.
+- `restore()` only loads authoritative cache, once per store: every call shares the constructor's read, and only a failed read runs again. In-memory pending commands are preserved, but pending commands are not restored from IndexedDB.
 - `connect()` attaches realtime from the current cached cursor without forcing a server refresh.
 - IndexedDB stores only last-success authoritative state. Optimistic pending commands stay memory-only.
 - A snapshot holds `baseData`, the loaded `baseItems` once, and per query family (at most 8) its ids, page records (cursors, completeness,
