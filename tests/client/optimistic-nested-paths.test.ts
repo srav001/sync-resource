@@ -124,12 +124,13 @@ describe('optimistic nested paths', () => {
 
 		const rename = store.mutate({ query: { id: 'agent-1' }, input: { $set: { 'character.name': 'Renamed' } } });
 		const retone = store.mutate({ query: { id: 'agent-1' }, input: { $set: { 'character.tone': 'warm' } } });
-		await waitFor(() => writes.length === 2);
+		await waitFor(() => writes.length === 1);
 		expect(store.items()[0]?.character).toEqual({ name: 'Renamed', tone: 'warm' });
 
 		writes[0]?.resolve(syncErrorResponse('rename failed'));
 		expect((await rename).isErr()).toBe(true);
 		expect(store.items()[0]?.character).toEqual({ name: 'Base', tone: 'warm' });
+		await waitFor(() => writes.length === 2);
 
 		writes[1]?.resolve(syncErrorResponse('tone failed'));
 		expect((await retone).isErr()).toBe(true);
