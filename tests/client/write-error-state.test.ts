@@ -59,6 +59,51 @@ describe('write failures and the store error', () => {
 		store.dispose();
 	});
 
+	it('keeps a read failure through a failed write without an error event', async () => {
+		const store = createNotesStore({
+			read: () => syncErrorResponse('read failed'),
+			write: () => syncErrorResponse('rename failed')
+		});
+		expect((await store.hydrate()).isErr()).toBe(true);
+		const readError = store.error();
+		let errorEvents = 0;
+		const stop = store.on.error(() => {
+			errorEvents += 1;
+		});
+
+		expect((await store.mutate({ query: { id: 'note-1' }, input: { $set: { title: 'Renamed' } } })).isErr()).toBe(
+			true
+		);
+		expect(store.error()).toBe(readError);
+		expect(errorEvents).toBe(0);
+		stop();
+		store.dispose();
+	});
+
+	it('records a failed refresh and clears it when a later read succeeds', async () => {
+		const reads = [
+			syncErrorResponse('first read failed'),
+			syncResponse({ items: [note] }),
+			syncErrorResponse('refresh failed')
+		];
+		const store = createNotesStore({
+			read: () => reads.shift() ?? syncResponse({ items: [note] }),
+			write: () => syncResponse(note)
+		});
+		expect((await store.hydrate()).isErr()).toBe(true);
+		expect(store.error()?.message).toBe('first read failed');
+
+		expect((await store.refresh()).isOk()).toBe(true);
+		expect(store.error()).toBeNull();
+
+		expect((await store.refresh()).isErr()).toBe(true);
+		expect(store.error()?.message).toBe('refresh failed');
+
+		expect((await store.refresh()).isOk()).toBe(true);
+		expect(store.error()).toBeNull();
+		store.dispose();
+	});
+
 	it('keeps a read failure as the store error through a successful write', async () => {
 		const store = createNotesStore({
 			read: () => syncErrorResponse('read failed'),
