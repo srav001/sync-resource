@@ -353,6 +353,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private repairRequested = false;
 	private readonly errors = new Map<'cache' | 'read' | 'registration', SyncError>();
 	private activeQuery: unknown;
+	private dataQuery: unknown;
 	private readonly hasDefaultListQuery: boolean;
 	private readonly batch: StoreBatch;
 
@@ -597,13 +598,19 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	private async get<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'get'>, SyncError>> {
+		this.dataQuery = query;
+		const queryKey = stableStringify(query);
+		const isCurrentQuery = () => stableStringify(this.dataQuery) === queryKey;
 		return this.singleflightRead<OutputOf<TManager, 'get'>>(
-			`get:${stableStringify(query)}`,
-			() => true,
+			`get:${queryKey}`,
+			isCurrentQuery,
 			async (settleRead) => {
 				const result = await this.request<OutputOf<TManager, 'get'>>('get', 'GET', undefined, query);
 				if (result.isErr()) {
 					return result;
+				}
+				if (!isCurrentQuery()) {
+					return ok(result.value.value);
 				}
 				this.hasData = true;
 				setBaseData(this.state, result.value.value, this.identity, this.pendingCommands.values());
@@ -696,7 +703,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			const result =
 				this.hasDefaultListQuery || this.activeQuery !== undefined
 					? await this.refresh(this.activeQuery)
-					: await this.get();
+					: await this.get(this.dataQuery);
 			if (result.isErr()) {
 				return result;
 			}
@@ -767,7 +774,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 				const result =
 					activePageMetas(this.state).length > 0 || this.activeQuery !== undefined || this.hasDefaultListQuery
 						? await this.refresh(this.activeQuery)
-						: await this.get();
+						: await this.get(this.dataQuery);
 				this.refreshing = false;
 				this.emit('refreshing');
 				if (result.isErr()) {
@@ -819,7 +826,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 				? this.writeResponseEnvelope(result.value.envelope, mutationId)
 				: undefined;
 			if (envelope) {
-				this.applyStateEnvelope(envelope);
+				this.applyEnvelope(envelope);
 			} else {
 				this.pendingCommands.delete(mutationId);
 				refreshData(this.state, this.identity, this.pendingCommands.values());
@@ -979,16 +986,6 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		if (needsRepair(activePageMetas(this.state), envelope.reset)) {
 			this.repairRequested = true;
 			this.repair();
-		}
-	}
-
-	private applyStateEnvelope(envelope: SyncEnvelope): void {
-		if (envelope.changes.length > 0) {
-			this.applyEnvelope(envelope);
-			return;
-		}
-		if (envelope.sourceMutationId) {
-			this.pendingCommands.delete(envelope.sourceMutationId);
 		}
 	}
 
