@@ -35,6 +35,15 @@ interface ProfileManager extends ManagerTypeShape {
 	};
 }
 
+interface EditableNoteManager extends ManagerTypeShape {
+	readonly key: 'store-error-sources-editable';
+	readonly params: { readonly workspaceId: string };
+	readonly methods: {
+		readonly get: MethodType<never, never, Note>;
+		readonly mutate: MethodType<{ readonly id: string }, { readonly $set: { readonly title: string } }, Note>;
+	};
+}
+
 interface LocalizedProfileManager extends ManagerTypeShape {
 	readonly key: 'store-error-sources-localized';
 	readonly params: { readonly workspaceId: string };
@@ -184,6 +193,45 @@ describe('store error sources', () => {
 
 		expect((await store.hydrate()).isOk()).toBe(true);
 		expect(requested.at(-1)).toBe('fr');
+		store.dispose();
+	});
+
+	it('reads the cache again after a read skipped for a pending write that then fails', async () => {
+		const firstRead = new Deferred<undefined>();
+		const write = new Deferred<Response>();
+		let reads = 0;
+		configureSync({
+			cache: {
+				adapter: {
+					...noopCache,
+					async get<TValue>() {
+						reads += 1;
+						if (reads === 1) {
+							await firstRead.promise;
+						}
+						return {
+							value: { baseData: note('cached'), baseItems: [], families: [] },
+							expiry: 0
+						} as TValue;
+					}
+				}
+			},
+			transport: new ManualTransport(),
+			fetch: async () => write.promise
+		});
+		const store = createStore<EditableNoteManager>({
+			key: 'store-error-sources-editable',
+			params: { workspaceId: 'workspace-1' },
+			getUrl: () => 'http://sync.test/note'
+		});
+		const rename = store.mutate({ query: { id: 'note-cached' }, input: { $set: { title: 'Renamed' } } });
+		firstRead.resolve(undefined);
+		expect((await store.restore()).isOk()).toBe(true);
+
+		write.resolve(syncErrorResponse('write failed'));
+		expect((await rename).isErr()).toBe(true);
+		expect((await store.restore()).isOk()).toBe(true);
+		expect([reads, store.data()?.title]).toEqual([2, 'cached']);
 		store.dispose();
 	});
 
