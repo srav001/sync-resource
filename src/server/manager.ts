@@ -1,5 +1,6 @@
 import { isCallable, isRecord, readString } from '../shared/guards.ts';
 import {
+	isSyncPosition,
 	normalizeSyncError,
 	syncError,
 	type CostMetric,
@@ -7,6 +8,7 @@ import {
 	type SyncEnvelope,
 	type SyncError,
 	type SyncHttpResult,
+	type SyncPosition,
 	type SyncSignal
 } from '../shared/index.ts';
 import { runInOrder, waitUnlessAborted } from '../shared/order.ts';
@@ -48,13 +50,16 @@ import type {
 	OperationOptions,
 	ResourceCommitContext,
 	ResourceHandlerOk,
+	ScopeHead,
 	ScopeValue,
 	SyncBatchOutput
 } from './types.ts';
 
 // Body decoding never uses streaming state, so one decoder safely avoids per-request allocation.
 const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 const MAX_MEMORY_MUTATION_RECORDS = 10_000;
+const MAX_MEMORY_OUTBOX_SCOPES = 4096;
 const MEMORY_MUTATION_RECORD_TTL_MS = 60 * 60_000;
 const unboundedExecution: OperationExecution = { signal: new AbortController().signal };
 
@@ -161,7 +166,7 @@ type BoundRuntimeMethod = <TArgs>(args: TArgs, options?: OperationOptions) => Pr
 
 interface ManagerExecutionSuccess {
 	readonly output: unknown;
-	readonly raw: ResourceHandlerOk<unknown> | SyncBatchOutput<ResourceHandlerOk<unknown>>;
+	readonly metrics: readonly CostMetric[];
 	readonly envelope?: SyncEnvelope;
 }
 
@@ -172,10 +177,13 @@ interface MutationIdentity {
 	readonly argsHash: string;
 }
 
+// One write shared by every caller that sent this mutation id: it keeps its turn while any caller still waits.
 interface InFlightManagerMutation {
 	readonly method: string;
-	readonly argsHash: string;
+	readonly args: string;
 	readonly promise: Promise<SyncResult<ManagerExecutionSuccess, SyncError>>;
+	readonly abort: AbortController;
+	callers: number;
 }
 
 interface BusSubscriptionEntry {
@@ -192,6 +200,7 @@ interface RuntimeManagerOptions<TContext, TParams extends object> extends Omit<
 	readonly persistence: ManagerSyncPersistence;
 	readonly inFlightMutations: Map<string, InFlightManagerMutation>;
 	readonly orderedWrites: Map<string, Promise<unknown>>;
+	readonly scopeTails: Map<string, Promise<unknown>>;
 }
 
 export function manager<TKey extends string, TResource extends ResourceLike, TContext = undefined>(
@@ -206,7 +215,8 @@ export function manager<TKey extends string, TResource extends ResourceLike, TCo
 		...options,
 		persistence,
 		inFlightMutations,
-		orderedWrites: new Map<string, Promise<unknown>>()
+		orderedWrites: new Map<string, Promise<unknown>>(),
+		scopeTails: new Map<string, Promise<unknown>>()
 	};
 	let cursorIndex = 0;
 	const busSubscriptions = new Map<string, BusSubscriptionEntry>();
@@ -455,87 +465,119 @@ export function manager<TKey extends string, TResource extends ResourceLike, TCo
 }
 
 // Envelope n of a scope sits in slot n % capacity, so the newest `capacity` envelopes stay without shifting any array.
+// `head` is the checkpoint every append moves, also when nothing is retained; `start` is the checkpoint the retained
+// window follows: the origin of a new scope, or the head at the last idle prune. Positions are absolute within `epoch`.
 interface ScopeLog {
 	readonly ring: SyncEnvelope[];
-	next: number;
-	// Idle pruning dropped the scope's oldest envelopes, so its origin cursor can no longer be replayed.
-	readonly trimmed: boolean;
+	head: ScopeHead;
+	start: ScopeHead;
+}
+
+function newOriginCheckpoint(): ScopeHead {
+	const generation = crypto.randomUUID();
+	return { cursor: `origin:${generation}`, pos: [generation, 0] };
 }
 
 export class MemoryManagerOutbox implements ManagerSyncPersistence {
-	// Names the start of a scope's history in this outbox instance, so a read of an empty scope still gets a replay cursor.
-	private readonly origin = `origin:${createCursorSeed()}`;
+	// The checkpoint an unknown scope starts from. Its generation names the sequence numbering of the scopes created
+	// under it. Dropping a scope that began under this generation replaces the checkpoint, so that origin never again
+	// names a start.
+	private origin = newOriginCheckpoint();
+	// Ordered by last append, so the first scope is the least recently written.
 	private readonly scopes = new Map<string, ScopeLog>();
 	private readonly mutations = new MemoryMutationRecordStore();
 	private readonly maxEnvelopesPerScope: number;
 
 	constructor(maxEnvelopesPerScope = 1000) {
+		if (!Number.isSafeInteger(maxEnvelopesPerScope) || maxEnvelopesPerScope < 0) {
+			throw new RangeError('maxEnvelopesPerScope must be a nonnegative safe integer.');
+		}
 		this.maxEnvelopesPerScope = maxEnvelopesPerScope;
 	}
 
-	append(envelope: SyncEnvelope): void {
-		if (this.maxEnvelopesPerScope === 0) {
-			return;
-		}
-		let log = this.scopes.get(envelope.scope);
-		if (!log) {
-			log = { ring: [], next: 0, trimmed: false };
-			this.scopes.set(envelope.scope, log);
-		}
-		log.ring[log.next % this.maxEnvelopesPerScope] = envelope;
-		log.next += 1;
+	append(envelope: SyncEnvelope): SyncPosition {
+		return this.appendStamped(envelope).pos;
+	}
+
+	// An unknown scope reports the origin and epoch a new scope would start with.
+	head(scope: string): ScopeHead {
+		return this.scopes.get(scope)?.head ?? this.origin;
 	}
 
 	latestCursor(scope: string): string {
-		const log = this.scopes.get(scope);
-		return log ? (log.ring[(log.next - 1) % this.maxEnvelopesPerScope]?.cursor ?? this.origin) : this.origin;
+		return this.head(scope).cursor;
 	}
 
+	// A cursor is found when it is the head, the start while nothing it precedes was evicted, or a retained envelope.
 	readAfter(scope: string, cursor: string, limit: number): ManagerOutboxRead {
-		const log = this.scopes.get(scope) ?? { ring: [], next: 0, trimmed: false };
-		const retainedEnvelopeCount = Math.min(log.next, this.maxEnvelopesPerScope);
-		const start = this.replayStart(log, cursor);
-		if (start === undefined) {
+		const log = this.scopes.get(scope);
+		if (!log) {
+			// An unknown scope holds no envelopes, so its only findable cursor is the origin checkpoint.
+			return { envelopes: [], cursorFound: cursor === this.origin.cursor, retainedEnvelopeCount: 0 };
+		}
+		const { ring, head, start } = log;
+		const headSeq = head.pos[1];
+		const startSeq = start.pos[1];
+		const retainedFrom = Math.max(startSeq, headSeq - this.maxEnvelopesPerScope);
+		const retainedEnvelopeCount = headSeq - retainedFrom;
+		let after = cursor === start.cursor && retainedFrom === startSeq ? startSeq : undefined;
+		for (let seq = retainedFrom + 1; after === undefined && seq <= headSeq; seq += 1) {
+			after = ring[seq % this.maxEnvelopesPerScope]?.cursor === cursor ? seq : undefined;
+		}
+		after ??= cursor === head.cursor ? headSeq : undefined;
+		if (after === undefined) {
 			return { envelopes: [], cursorFound: false, retainedEnvelopeCount };
 		}
 		const envelopes: SyncEnvelope[] = [];
-		for (let sequence = start; sequence < log.next && envelopes.length < limit; sequence += 1) {
-			envelopes.push(log.ring[sequence % this.maxEnvelopesPerScope] as SyncEnvelope);
+		for (let seq = after + 1; seq <= headSeq && envelopes.length < limit; seq += 1) {
+			envelopes.push(ring[seq % this.maxEnvelopesPerScope] as SyncEnvelope);
 		}
 		return { envelopes, cursorFound: true, retainedEnvelopeCount };
 	}
 
-	private replayStart(log: ScopeLog, cursor: string): number | undefined {
-		// The origin is replayable until trimming may have dropped the scope's first envelope.
-		if (cursor === this.origin) {
-			return log.trimmed || log.next >= this.maxEnvelopesPerScope ? undefined : 0;
+	private appendStamped(envelope: SyncEnvelope): SyncEnvelope & { readonly pos: SyncPosition } {
+		const log = this.scopes.get(envelope.scope) ?? this.emptyLog();
+		this.scopes.delete(envelope.scope);
+		this.scopes.set(envelope.scope, log);
+		const pos: SyncPosition = [log.head.pos[0], log.head.pos[1] + 1];
+		const stamped = { ...envelope, pos };
+		if (this.maxEnvelopesPerScope > 0) {
+			log.ring[pos[1] % this.maxEnvelopesPerScope] = stamped;
 		}
-		for (let sequence = Math.max(0, log.next - this.maxEnvelopesPerScope); sequence < log.next; sequence += 1) {
-			if (log.ring[sequence % this.maxEnvelopesPerScope]?.cursor === cursor) {
-				return sequence + 1;
+		log.head = { cursor: envelope.cursor, pos };
+		if (this.scopes.size > MAX_MEMORY_OUTBOX_SCOPES) {
+			const oldest = this.scopes.entries().next();
+			if (!oldest.done) {
+				const [leastRecentScope, dropped] = oldest.value;
+				this.scopes.delete(leastRecentScope);
+				if (dropped.head.pos[0] === this.origin.pos[0]) {
+					this.origin = newOriginCheckpoint();
+				}
 			}
 		}
-		return undefined;
+		return stamped;
+	}
+
+	private emptyLog(): ScopeLog {
+		return { ring: [], head: this.origin, start: this.origin };
 	}
 
 	readMutation(scope: string, mutationId: string): ManagerMutationRecord | undefined {
 		return this.mutations.read(scope, mutationId);
 	}
 
-	recordMutation(record: ManagerMutationRecord): void {
-		if (record.envelope) {
-			this.append(record.envelope);
-		}
-		this.mutations.record(record);
+	recordMutation(record: ManagerMutationRecord): SyncPosition | undefined {
+		const stamped = record.envelope && this.appendStamped(record.envelope);
+		this.mutations.record(stamped ? { ...record, envelope: stamped } : record);
+		return stamped?.pos;
 	}
 
-	// An idle scope keeps only its newest envelope, so a client exactly current still replays nothing and any older cursor resets.
+	// An idle scope keeps only its head: a client exactly at it replays nothing, and an older cursor resets.
 	pruneScope(scope: string): void {
 		this.mutations.pruneScope(scope);
 		const log = this.scopes.get(scope);
-		if (log && log.next > 1) {
-			const newest = log.ring[(log.next - 1) % this.maxEnvelopesPerScope] as SyncEnvelope;
-			this.scopes.set(scope, { ring: [newest], next: 1, trimmed: true });
+		if (log) {
+			this.scopes.set(scope, { ring: [], head: log.head, start: log.head });
 		}
 	}
 }
@@ -551,6 +593,10 @@ class MemoryMutationRecordStore {
 	}
 
 	record(record: ManagerMutationRecord): void {
+		// A generated id carries no arguments hash and is never looked up, so its record is not kept.
+		if (record.argsHash === '') {
+			return;
+		}
 		const key = mutationKey(record.scope, record.mutationId);
 		if (!this.records.has(key)) {
 			this.recordKeys.push(key);
@@ -638,9 +684,12 @@ export class MemoryManagerRealtimeBus implements ManagerRealtimeBus {
 class OutboxBackedManagerPersistence implements ManagerSyncPersistence {
 	private readonly mutations = new MemoryMutationRecordStore();
 	private readonly outbox: ManagerOutbox;
+	// Present only when the outbox names heads: its presence tells a read to claim exact positions.
+	readonly head: ManagerOutbox['head'];
 
 	constructor(outbox: ManagerOutbox) {
 		this.outbox = outbox;
+		this.head = outbox.head?.bind(outbox);
 	}
 
 	readAfter(
@@ -660,11 +709,13 @@ class OutboxBackedManagerPersistence implements ManagerSyncPersistence {
 		return this.mutations.read(scope, mutationId);
 	}
 
-	async recordMutation(record: ManagerMutationRecord, execution?: OperationExecution): Promise<void> {
-		if (record.envelope) {
-			await this.outbox.append(record.envelope, execution);
-		}
-		this.mutations.record(record);
+	async recordMutation(record: ManagerMutationRecord, execution?: OperationExecution): Promise<SyncPosition | void> {
+		const envelope = record.envelope;
+		// An outbox written before positions existed may return any value from its append.
+		const assigned = envelope && (await this.outbox.append(envelope, execution));
+		const pos = isSyncPosition(assigned) ? assigned : undefined;
+		this.mutations.record(envelope && pos ? { ...record, envelope: { ...envelope, pos } } : record);
+		return pos;
 	}
 
 	pruneScope(scope: string): void {
@@ -695,6 +746,28 @@ function isManagerSyncPersistence(value: ManagerOutbox | undefined): value is Ma
 
 function mutationKey(scope: string, mutationId: string): string {
 	return `${scope}:${mutationId}`;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(text));
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// What a read knows of its scope's replay position before its handler runs: the head when the persistence assigns
+// positions, else only its latest cursor. The value reflects every envelope up to that position and may reflect later ones.
+type CapturedHead = ScopeHead | { readonly cursor: string; readonly pos?: undefined } | undefined;
+
+async function captureHead(
+	persistence: ManagerSyncPersistence,
+	scope: string,
+	execution: OperationExecution
+): Promise<CapturedHead> {
+	const head = await persistence.head?.(scope, execution);
+	if (head) {
+		return head;
+	}
+	const cursor = await persistence.latestCursor?.(scope, execution);
+	return cursor === undefined ? undefined : { cursor };
 }
 
 function createCursorSeed(): string {
@@ -759,92 +832,119 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 				? args
 				: [args ?? {}]
 			: [];
-		const orderKeys = writes.flatMap((write) => options.orderKeys?.(params, write) ?? []);
-		const execute = () =>
-			runInOrder(options.orderedWrites, orderKeys, execution.signal, executeResourceAndPersist, () =>
-				fail(syncError('aborted', 'Sync operation was aborted.'))
+		// Application keys and mutation ids share one chain map, so each kind has its own prefix and no key of one kind can
+		// equal a key of the other.
+		const orderKeys = writes.flatMap((write) =>
+			(options.orderKeys?.(params, write) ?? []).map((key) => `key:${key}`)
+		);
+		// Only a caller-supplied id is looked up, so only its arguments are serialized.
+		const suppliedId = isWriteMethodKind(method) ? callOptions?.mutationId : undefined;
+		const id = isWriteMethodKind(method) ? effectiveCallOptions?.mutationId : undefined;
+		const stableArgs = suppliedId ? stableStringify(args) : '';
+		const abortWrite = () => fail(syncError('aborted', 'Sync operation was aborted.'));
+		const runWrite = async (
+			writeExecution: OperationExecution
+		): Promise<SyncResult<ManagerExecutionSuccess, SyncError>> => {
+			// A generated id has no stored record, so only a caller-supplied id is checked.
+			if (!suppliedId) {
+				return executeResourceAndPersist(id ? { id, argsHash: '' } : undefined, writeExecution);
+			}
+			const mutationIdentity = { id: suppliedId, argsHash: await sha256Hex(stableArgs) };
+			const existing = await options.persistence.readMutation(scope, suppliedId, writeExecution);
+			if (!existing) {
+				return executeResourceAndPersist(mutationIdentity, writeExecution);
+			}
+			// 2.2.0 stored the stable JSON of the arguments itself; such a record still answers its retry.
+			if (
+				existing.method !== method ||
+				(existing.argsHash !== mutationIdentity.argsHash && existing.argsHash !== stableArgs)
+			) {
+				return fail(
+					syncError('conflict', 'Mutation id was already used with different arguments.', {
+						details: { mutationId: suppliedId, method }
+					})
+				);
+			}
+
+			const metrics = existing.metrics ?? [];
+			await callHook(() => options.telemetry?.success?.(telemetryContext, metrics));
+			return ok({ output: existing.output, metrics, envelope: existing.envelope });
+		};
+		// Takes its turn as soon as the call is authorized, so writes that share a key run in call order.
+		// A failure inside the turn, such as a failed lookup, is answered here once, for every caller of the write.
+		const runInTurn = (writeExecution: OperationExecution, keys: readonly string[]) =>
+			runInOrder(
+				options.orderedWrites,
+				keys,
+				() =>
+					runWrite(writeExecution).catch((cause) =>
+						writeExecution.signal.aborted ? abortWrite() : fail(normalizeSyncError(cause))
+					),
+				{ signal: writeExecution.signal, aborted: abortWrite }
 			);
 
-		const mutationIdentity =
-			isWriteMethodKind(method) && effectiveCallOptions?.mutationId
-				? {
-						id: effectiveCallOptions.mutationId,
-						argsHash: callOptions?.mutationId ? stableStringify(args) : ''
-					}
-				: undefined;
-
-		// A generated id cannot have a stored or in-flight record, so only a caller-supplied id is hashed and checked.
-		if (mutationIdentity && callOptions?.mutationId) {
-			const existing = await options.persistence.readMutation(scope, mutationIdentity.id, execution);
-			if (existing) {
-				if (existing.method !== method || existing.argsHash !== mutationIdentity.argsHash) {
-					return fail(
-						syncError('conflict', 'Mutation id was already used with different arguments.', {
-							details: { mutationId: mutationIdentity.id, method }
-						})
-					);
-				}
-
-				await callHook(() => options.telemetry?.success?.(telemetryContext, existing.metrics ?? []));
-				return ok({
-					output: existing.output,
-					raw: {
-						output: existing.output,
-						changes: existing.envelope?.changes,
-						syncCursor: existing.envelope?.cursor,
-						metrics: existing.metrics
-					},
-					envelope: existing.envelope
-				});
-			}
-
-			const inFlightKey = mutationKey(scope, mutationIdentity.id);
-			const inFlight = options.inFlightMutations.get(inFlightKey);
-			if (inFlight) {
-				if (inFlight.method !== method || inFlight.argsHash !== mutationIdentity.argsHash) {
-					return fail(
-						syncError('conflict', 'Mutation id is already in flight with different arguments.', {
-							details: { mutationId: mutationIdentity.id, method }
-						})
-					);
-				}
-
-				const inFlightResult = await waitUnlessAborted(inFlight.promise, execution.signal);
-				if (!inFlightResult) {
-					return fail(syncError('aborted', 'Sync operation was aborted.'));
-				}
-				if (inFlightResult.isOk()) {
-					await callHook(() =>
-						options.telemetry?.success?.(telemetryContext, collectMetrics(inFlightResult.value.raw))
-					);
-				}
-				return inFlightResult;
-			}
-
-			const promise = execute();
-			options.inFlightMutations.set(inFlightKey, {
-				method,
-				argsHash: mutationIdentity.argsHash,
-				promise
-			});
-			try {
-				return await promise;
-			} finally {
-				if (options.inFlightMutations.get(inFlightKey)?.promise === promise) {
-					options.inFlightMutations.delete(inFlightKey);
-				}
-			}
+		if (!suppliedId) {
+			return await runInTurn(execution, orderKeys);
 		}
 
-		return execute();
+		if (execution.signal.aborted) {
+			return abortWrite();
+		}
+		const inFlightKey = mutationKey(scope, suppliedId);
+		const current = options.inFlightMutations.get(inFlightKey);
+		// A cancelled write keeps its turn on the id's key until it settles, so a retry runs after it.
+		const live = current?.abort.signal.aborted ? undefined : current;
+		if (live && (live.method !== method || live.args !== stableArgs)) {
+			return fail(
+				syncError('conflict', 'Mutation id is already in flight with different arguments.', {
+					details: { mutationId: suppliedId, method }
+				})
+			);
+		}
+		let attempt = live;
+		if (!attempt) {
+			// Registered in the same tick as the turn is reserved, so no other call can slip between the two. The id's key
+			// puts every attempt of one id behind all earlier attempts of it, which an aborted retry cannot skip.
+			const abort = new AbortController();
+			const idKey = `mutation:${inFlightKey}`;
+			const promise = runInTurn({ ...execution, signal: abort.signal }, [...orderKeys, idKey]).finally(() => {
+				// A retry of a cancelled write may already hold the entry.
+				if (options.inFlightMutations.get(inFlightKey) === attempt) {
+					options.inFlightMutations.delete(inFlightKey);
+				}
+			});
+			attempt = { method, args: stableArgs, promise, abort, callers: 0 };
+			options.inFlightMutations.set(inFlightKey, attempt);
+		}
 
-		async function executeResourceAndPersist(): Promise<SyncResult<ManagerExecutionSuccess, SyncError>> {
-			// Captured before the read so replay from it covers every commit that lands while the read runs.
-			const readCursor = isWriteMethodKind(method)
+		attempt.callers += 1;
+		let result = await waitUnlessAborted(attempt.promise, execution.signal);
+		if (!result) {
+			attempt.callers -= 1;
+			if (attempt.callers > 0) {
+				return abortWrite();
+			}
+			// The last caller left: the write is cancelled. Its id stays reserved, and this caller still answers with how
+			// the write ended, since a commit already underway must finish.
+			attempt.abort.abort();
+			result = await attempt.promise;
+		}
+		if (live && result.isOk()) {
+			await callHook(() => options.telemetry?.success?.(telemetryContext, result.value.metrics));
+		}
+		return result;
+
+		async function executeResourceAndPersist(
+			mutationIdentity: MutationIdentity | undefined,
+			writeExecution: OperationExecution
+		): Promise<SyncResult<ManagerExecutionSuccess, SyncError>> {
+			const head = isWriteMethodKind(method)
 				? undefined
-				: await options.persistence.latestCursor?.(scope, execution);
-			const resourceArgs = mergeParams(params, args);
-			const result = await executeResource(resourceArgs, withDeferredSourceCommit(method, effectiveCallOptions));
+				: await captureHead(options.persistence, scope, writeExecution);
+			const result = await executeResource(
+				mergeParams(params, args),
+				withDeferredSourceCommit(method, { ...effectiveCallOptions, signal: writeExecution.signal })
+			);
 			if (result.isErr()) {
 				return fail(result.error);
 			}
@@ -858,7 +958,7 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 				effectiveCallOptions,
 				result.value,
 				nextCursor,
-				readCursor
+				head
 			);
 			const mutationRecord = mutationIdentity
 				? buildMutationRecord({
@@ -870,30 +970,46 @@ async function executeManagerResourceMethod<TContext, TParams extends object, TA
 						metrics: collectMetrics(result.value)
 					})
 				: undefined;
-			const commitResult = await commitDeferredSourceWrite(result.value, { mutationRecord, envelope }, execution);
+			const commitResult = await commitDeferredSourceWrite(
+				result.value,
+				{ mutationRecord, envelope },
+				writeExecution
+			);
 			if (commitResult.isErr()) {
 				return fail(commitResult.error);
 			}
 			const raw = commitResult.value.value;
 			const metrics = collectMetrics(raw);
-			if (mutationRecord && !commitResult.value.syncPersisted) {
-				await options.persistence.recordMutation({ ...mutationRecord, metrics }, execution);
-			}
-			if (envelope && isWriteMethodKind(method)) {
-				publish(envelope);
-			}
-
+			// One tail per scope: the append and the publish of a scope's envelopes happen in the same order.
+			// Only this tail is serialized, never the resource handler or the source commit.
+			const stamped = isWriteMethodKind(method)
+				? await runInOrder(options.scopeTails, [scope], async () => {
+						const { sync } = commitResult.value;
+						// The source write is committed: finality must finish even if every caller has aborted.
+						const assigned =
+							sync.tag === 'recorded'
+								? sync.pos
+								: mutationRecord &&
+									(await options.persistence.recordMutation(
+										{ ...mutationRecord, metrics },
+										{ ...writeExecution, signal: unboundedExecution.signal }
+									));
+						// A persistence written before positions existed may return any value from its append.
+						const positioned =
+							envelope && isSyncPosition(assigned) ? { ...envelope, pos: assigned } : envelope;
+						if (positioned) {
+							publish(positioned);
+						}
+						return positioned;
+					})
+				: envelope;
 			const signalEnvelope = buildSignalEnvelope(options.key, scope, raw, nextCursor);
 			if (signalEnvelope) {
 				publish(signalEnvelope);
 			}
 
 			await callHook(() => options.telemetry?.success?.(telemetryContext, metrics));
-			return ok({
-				output,
-				raw,
-				envelope
-			});
+			return ok({ output, metrics, envelope: stamped });
 		}
 	} catch (cause) {
 		return fail(
@@ -1275,20 +1391,26 @@ function buildEnvelope<TArgs>(
 	options: OperationOptions | undefined,
 	value: ResourceHandlerOk<unknown> | SyncBatchOutput<ResourceHandlerOk<unknown>>,
 	nextCursor: () => string,
-	readCursor: string | undefined
+	captured: CapturedHead
 ): SyncEnvelope | undefined {
 	const changes = collectChanges(method, args, value);
-	if (changes.length === 0) {
-		// A read envelope only carries its replay cursor; the page itself travels in the response value.
-		const cursor = method === 'list' ? listReadCursor(value, readCursor) : readCursor;
-		return cursor ? { managerKey, scope, cursor, changes } : undefined;
-	}
-
-	const replayCursor = getSyncCursor(value) ?? getChangesSyncCursor(changes) ?? readCursor;
-	if (!replayCursor && !isWriteMethodKind(method)) {
+	const isWrite = isWriteMethodKind(method);
+	// A write that changes no state has nothing to replay, whatever cursor its resource supplies.
+	if (isWrite && changes.length === 0) {
 		return undefined;
 	}
-	const cursor = replayCursor ?? nextCursor();
+	// A cursor the resource supplies always wins over the head captured before a read, which wins over a generated one.
+	const replayCursor = resourceCursor(method, value, changes) ?? captured?.cursor;
+	const cursor = replayCursor ?? (isWrite ? nextCursor() : undefined);
+	if (!cursor) {
+		return undefined;
+	}
+	// The captured position names the captured head only.
+	const position = captured?.pos && captured.cursor === cursor ? { pos: captured.pos } : undefined;
+	// A read envelope only carries its replay cursor; the page itself travels in the response value.
+	if (changes.length === 0) {
+		return { managerKey, scope, cursor, changes, ...position };
+	}
 	const metrics = collectMetrics(value);
 	return {
 		managerKey,
@@ -1298,7 +1420,8 @@ function buildEnvelope<TArgs>(
 		sourceClientId: readStringField(options?.meta, 'clientId'),
 		changes: replayCursor ? withPageSyncCursor(changes, replayCursor) : changes,
 		reset: getResetManifest(changes),
-		metrics: metrics.length > 0 ? metrics : undefined
+		metrics: metrics.length > 0 ? metrics : undefined,
+		...position
 	};
 }
 
@@ -1405,11 +1528,14 @@ function readStringField<TValue>(value: TValue, key: string): string | undefined
 	return isRecord(value) ? readString(value[key]) : undefined;
 }
 
-function listReadCursor(
+// The cursor the resource supplied: at call level, in the output of a list, or on a page of its changes.
+function resourceCursor(
+	method: string,
 	value: ResourceHandlerOk<unknown> | SyncBatchOutput<ResourceHandlerOk<unknown>>,
-	readCursor: string | undefined
+	changes: readonly SyncChange[]
 ): string | undefined {
-	return getSyncCursor(value) ?? (readStringField(unwrapResourceValue(value), 'syncCursor') || readCursor);
+	const outputCursor = method === 'list' ? readStringField(unwrapResourceValue(value), 'syncCursor') : undefined;
+	return getSyncCursor(value) || outputCursor || getChangesSyncCursor(changes) || undefined;
 }
 
 function getSyncCursor(

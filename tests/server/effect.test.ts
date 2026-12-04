@@ -686,6 +686,89 @@ describe('Effect server entrypoint', () => {
 		expect(body.envelope?.cursor).toBe('latest:effect-read-cursor:w1');
 	});
 
+	it('prefers the head of an outbox or persistence to its latest cursor and carries the head position on a read', async () => {
+		const notes = resource(paramsSchema, (method) => ({
+			list: method.list({
+				output: { parse: (value: unknown) => value as { readonly items: readonly Note[] } },
+				handler: () => Effect.succeed({ items: [{ id: 'n1', title: 'one' }] })
+			})
+		}));
+		const reads = {
+			readAfter: () => Effect.succeed({ cursorFound: true, envelopes: [], retainedEnvelopeCount: 0 }),
+			latestCursor: () => Effect.succeed('latest:c1'),
+			head: () => Effect.succeed({ cursor: 'head:c3', pos: ['epoch', 3] as const })
+		};
+		const storage = {
+			outbox: { ...reads, append: () => Effect.void },
+			persistence: { ...reads, readMutation: () => Effect.succeed(undefined), recordMutation: () => Effect.void }
+		};
+		for (const kind of ['outbox', 'persistence'] as const) {
+			const notesManager = await Effect.runPromise(
+				manager({
+					key: `effect-read-head-${kind}`,
+					resource: notes,
+					authorize: () => Effect.succeed(true),
+					scope: (params) => params.workspaceId,
+					[kind]: storage[kind]
+				})
+			);
+			const response = await notesManager.http.list({
+				request: new Request('https://sync.test/list'),
+				params: { workspaceId: 'w1' }
+			});
+			const body = (await response.json()) as { readonly envelope?: SyncEnvelope };
+			expect(body.envelope).toMatchObject({ cursor: 'head:c3', pos: ['epoch', 3], changes: [] });
+		}
+	});
+
+	it('answers a write with the position its Effect outbox or persistence assigned', async () => {
+		const notes = resource(paramsSchema, (method) => ({
+			add: method.add({
+				input: noteSchema,
+				output: noteSchema,
+				handler: ({ input }) =>
+					Effect.succeed({
+						output: input,
+						changes: [{ type: 'itemAdded' as const, id: input.id, value: input }]
+					})
+			})
+		}));
+		const reads = {
+			readAfter: () => Effect.succeed({ cursorFound: true, envelopes: [], retainedEnvelopeCount: 0 })
+		};
+		const storage = {
+			outbox: { ...reads, append: () => Effect.succeed(['epoch', 1] as const) },
+			persistence: {
+				...reads,
+				readMutation: () => Effect.succeed(undefined),
+				recordMutation: () => Effect.succeed(['epoch', 2] as const)
+			}
+		};
+		for (const [kind, expected] of [
+			['outbox', 1],
+			['persistence', 2]
+		] as const) {
+			const notesManager = await Effect.runPromise(
+				manager({
+					key: `effect-write-position-${kind}`,
+					resource: notes,
+					authorize: () => Effect.succeed(true),
+					scope: (params) => params.workspaceId,
+					[kind]: storage[kind]
+				})
+			);
+			const response = await notesManager.http.add({
+				request: new Request('https://sync.test/add', {
+					method: 'POST',
+					body: JSON.stringify({ input: { id: 'n1', title: 'one' } })
+				}),
+				params: { workspaceId: 'w1' }
+			});
+			const body = (await response.json()) as { readonly envelope?: SyncEnvelope };
+			expect(body.envelope?.pos).toEqual(['epoch', expected]);
+		}
+	});
+
 	it('forwards the outbox latest cursor to list reads only when the outbox implements it', async () => {
 		const notes = resource(paramsSchema, (method) => ({
 			list: method.list({
@@ -768,7 +851,10 @@ describe('Effect server entrypoint', () => {
 				authorize: () => Effect.succeed(true),
 				scope: (params) => params.workspaceId,
 				outbox: {
-					append: () => Effect.sync(() => events.push('append')),
+					append: () =>
+						Effect.sync(() => {
+							events.push('append');
+						}),
 					readAfter: () =>
 						Effect.sync(() => {
 							events.push('readAfter');

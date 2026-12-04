@@ -1,5 +1,6 @@
 export {
 	isSyncEnvelope,
+	isSyncPosition,
 	isSyncError,
 	isSyncHttpResult,
 	normalizeSyncError,
@@ -24,10 +25,12 @@ export {
 	type SyncHttpError,
 	type SyncHttpOk,
 	type SyncHttpResult,
+	type SyncPosition,
 	type SyncProtocolError,
 	type SyncRecoverySource,
 	type SyncResetReason,
-	type SyncSignal
+	type SyncSignal,
+	type TextAppend
 } from './protocol.ts';
 export {
 	normalizeValidator,

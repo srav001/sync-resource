@@ -38,6 +38,7 @@ export {
 	type SyncErrorRecovery,
 	type SyncHttpError,
 	type SyncHttpOk,
+	type SyncPosition,
 	type SyncHttpResult,
 	type SyncRecoverySource,
 	type SyncSignal

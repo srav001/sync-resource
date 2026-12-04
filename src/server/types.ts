@@ -5,6 +5,7 @@ import type {
 	SyncError,
 	SyncErrorCode,
 	SyncErrorOptions,
+	SyncPosition,
 	SyncSignal
 } from '../shared/index.ts';
 import type { SyncErr, SyncOk, SyncResult } from '../shared/result.ts';
@@ -58,6 +59,8 @@ export interface ResourceCommitContext {
 export interface ResourceCommitResult {
 	readonly metrics?: readonly CostMetric[];
 	readonly syncPersisted?: boolean;
+	/** With `syncPersisted`: the position the adapter assigned to the envelope it stored in its own transaction. */
+	readonly syncPosition?: SyncPosition;
 }
 
 export interface ResourceCommit {
@@ -115,8 +118,24 @@ export interface SyncBatchOutput<TValue> {
 	readonly sourceCommit?: ResourceCommit;
 }
 
+/** A scope's newest cursor and its position, read in one step. */
+export interface ScopeHead {
+	readonly cursor: string;
+	readonly pos: SyncPosition;
+}
+
 export interface ManagerOutbox {
-	append(envelope: SyncEnvelope, execution?: OperationExecution): Awaitable<void>;
+	/**
+	 * Returns the position the log assigned to the appended envelope, or nothing when it assigns none. A log that
+	 * returns a position stores the envelope with that same `pos`, so a replay of it carries the position the live and
+	 * HTTP copies carry. Positions of one scope rise by one per append within an epoch.
+	 */
+	append(envelope: SyncEnvelope, execution?: OperationExecution): Awaitable<SyncPosition | void>;
+	/**
+	 * Replays the envelopes after `cursor`. `cursorFound` is true for the cursor `head` and `latestCursor` return, with
+	 * no envelopes while nothing was appended since, and for the cursor of any retained envelope. It is false for a
+	 * cursor the log cannot continue from, which resets the subscriber.
+	 */
 	readAfter(
 		scope: string,
 		cursor: string,
@@ -124,6 +143,11 @@ export interface ManagerOutbox {
 		execution?: OperationExecution
 	): Awaitable<ManagerOutboxRead>;
 	latestCursor?(scope: string, execution?: OperationExecution): Awaitable<string | undefined>;
+	/**
+	 * The newest cursor of a scope and its position, read in one step. The cursor and the position name the same
+	 * envelope, and `readAfter` accepts the cursor, also when the log retains no envelopes.
+	 */
+	head?(scope: string, execution?: OperationExecution): Awaitable<ScopeHead | undefined>;
 }
 
 export interface ManagerOutboxRead {
@@ -162,7 +186,12 @@ export interface ManagerSyncPersistence extends Omit<ManagerOutbox, 'append'> {
 		mutationId: string,
 		execution?: OperationExecution
 	): Awaitable<ManagerMutationRecord | undefined>;
-	recordMutation(record: ManagerMutationRecord, execution?: OperationExecution): Awaitable<void>;
+	/**
+	 * Stores the record and appends its envelope as `ManagerOutbox.append` does, then returns the position assigned to
+	 * the envelope, or nothing when it assigns none. The stored envelope carries that position, so the retry of the
+	 * mutation answers with the position of the first answer.
+	 */
+	recordMutation(record: ManagerMutationRecord, execution?: OperationExecution): Awaitable<SyncPosition | void>;
 }
 
 export interface ManagerHttpHandlerArgs<TContext, TParams> {

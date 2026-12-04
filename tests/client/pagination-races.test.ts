@@ -130,7 +130,7 @@ describe('pagination and query-family races', () => {
 		store.dispose();
 	});
 
-	it('does not let a slower stale query replace the newer active query', async () => {
+	it('installs a slower stale query into its own family without replacing the newer active query', async () => {
 		const openResponse = new Deferred<Response>();
 		let activeStatus: 'open' | 'closed' = 'open';
 		configureSync({
@@ -176,7 +176,10 @@ describe('pagination and query-family races', () => {
 		expect(store.list({ status: 'closed', limit: 2 }).items()).toEqual([
 			{ id: 'closed-1', title: 'Closed', status: 'closed' }
 		]);
-		expect(store.list({ status: 'open', limit: 2 }).items()).toEqual([]);
+		// The late read still installs into its own family; it does not become the view the store shows.
+		expect(store.list({ status: 'open', limit: 2 }).items()).toEqual([
+			{ id: 'open-1', title: 'Open', status: 'open' }
+		]);
 		store.dispose();
 	});
 

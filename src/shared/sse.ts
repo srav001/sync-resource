@@ -1,4 +1,4 @@
-import { isFiniteNumber, isRecord, isString } from './guards.ts';
+import { isRecord, isString } from './guards.ts';
 import { isSyncEnvelope, type SyncEnvelope } from './protocol.ts';
 
 const textEncoder = new TextEncoder();
@@ -6,8 +6,15 @@ const textEncoder = new TextEncoder();
 export const MAX_SSE_FRAME_BYTES = 256 * 1024;
 export const MAX_CHUNKED_SYNC_BYTES = 1024 * 1024;
 
-// A chunk of at most 64K JSON characters encodes to at most 3 bytes each, which stays under MAX_SSE_FRAME_BYTES.
+// The encoder cuts an envelope into pieces of at most 64K UTF-16 units. Each takes at most 3 bytes per unit (192 KiB),
+// plus the escape of a surrogate half cut at a piece's edge and a fixed handful of bytes of frame metadata, so every
+// chunk frame stays under MAX_SSE_FRAME_BYTES whatever the envelope holds.
 const SYNC_CHUNK_CHARS = 64 * 1024;
+// The most chunks a set may have: the bound on the envelope's bytes divided into the encoder's pieces. The decoder
+// accepts any set within it, whatever the size of its pieces.
+export const MAX_SYNC_CHUNKS = Math.ceil(MAX_CHUNKED_SYNC_BYTES / SYNC_CHUNK_CHARS);
+// A chunk set is identified by a short counter: a client only compares ids inside one stream.
+let nextChunkSetId = 0;
 const SYNC_FRAME_OVERHEAD_BYTES = 'event: sync\ndata: \n\n'.length;
 
 export interface ParsedSseEvent {
@@ -33,18 +40,23 @@ export function parseSyncEnvelopeChunkJson(value: string): SyncEnvelopeChunk | u
 	}
 }
 
+function integerBetween(value: unknown, min: number, max: number): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+// A chunk has a string id, nonempty data and integer fields within the accepted bounds: at most MAX_SYNC_CHUNKS pieces
+// declaring at most MAX_CHUNKED_SYNC_BYTES bytes in all. Whether the frames agree with each other is up to whoever
+// assembles them.
 function isSyncEnvelopeChunk<TValue>(value: TValue): value is TValue & SyncEnvelopeChunk {
 	return (
 		isRecord(value) &&
 		value.type === 'sync-chunk' &&
 		isString(value.id) &&
-		isFiniteNumber(value.index) &&
-		Number.isInteger(value.index) &&
-		isFiniteNumber(value.total) &&
-		Number.isInteger(value.total) &&
-		isFiniteNumber(value.totalBytes) &&
-		Number.isInteger(value.totalBytes) &&
-		isString(value.data)
+		isString(value.data) &&
+		value.data !== '' &&
+		integerBetween(value.total, 1, MAX_SYNC_CHUNKS) &&
+		integerBetween(value.index, 0, value.total - 1) &&
+		integerBetween(value.totalBytes, 1, MAX_CHUNKED_SYNC_BYTES)
 	);
 }
 
@@ -58,15 +70,16 @@ export function encodeSyncEnvelopeSseFrames(
 ): readonly Uint8Array[] | undefined {
 	const serialized = JSON.stringify(envelope);
 	const fullFrame = encodeSseFrameJson('sync', serialized);
-	if (fullFrame.byteLength > maxEnvelopeBytes) {
+	const totalBytes = fullFrame.byteLength - SYNC_FRAME_OVERHEAD_BYTES;
+	// The logical limit is the envelope's own size; framing does not count against it.
+	if (totalBytes > maxEnvelopeBytes) {
 		return undefined;
 	}
 	if (fullFrame.byteLength <= MAX_SSE_FRAME_BYTES) {
 		return [fullFrame];
 	}
 
-	const id = `${envelope.managerKey}:${envelope.scope}:${envelope.cursor}`;
-	const totalBytes = fullFrame.byteLength - SYNC_FRAME_OVERHEAD_BYTES;
+	const id = String(nextChunkSetId++);
 	const total = Math.ceil(serialized.length / SYNC_CHUNK_CHARS);
 	return Array.from({ length: total }, (_, index) =>
 		encodeSseFrame('sync-chunk', {

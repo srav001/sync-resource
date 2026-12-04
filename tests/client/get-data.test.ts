@@ -42,6 +42,14 @@ interface MutableGetManager extends ManagerTypeShape {
 	};
 }
 
+interface NullableGetManager extends ManagerTypeShape {
+	readonly key: 'nullable-get-data';
+	readonly params: { readonly workspaceId: string };
+	readonly methods: {
+		readonly get: MethodType<never, never, Profile | null>;
+	};
+}
+
 afterEach(() => {
 	resetSyncConfiguration();
 });
@@ -71,6 +79,50 @@ describe('client get and data', () => {
 		expect(observedData).toEqual([{ id: 'profile-1', name: 'Initial' }]);
 		expect(new URL(requests[0]!.url).pathname).toBe('/profiles/get');
 		expect(new URL(requests[0]!.url).searchParams.has('query')).toBe(false);
+		store.dispose();
+	});
+
+	it('keeps null as the value of a get whose endpoint answered null, and still reads again when the row is re-added', async () => {
+		const transport = new ManualTransport();
+		let requests = 0;
+		configureSync({
+			cache: { adapter: noopCache },
+			transport,
+			fetch: async () => {
+				requests += 1;
+				return syncResponse(requests === 2 ? null : { id: 'profile-1', name: 'Initial' });
+			}
+		});
+		const store = createStore<NullableGetManager>({
+			key: 'nullable-get-data',
+			params: { workspaceId: 'workspace-1' },
+			getUrl: () => 'http://sync.test/profiles'
+		});
+		const observed: (Profile | null | undefined)[] = [];
+		store.on.data((data) => observed.push(data));
+		await store.connect();
+		await store.get();
+		const added = (cursor: string): SyncEnvelope => ({
+			managerKey: 'nullable-get-data',
+			scope: 'workspace-1',
+			cursor,
+			changes: [{ type: 'itemAdded', id: 'profile-1', value: { id: 'profile-1', name: 'Again' } }]
+		});
+		transport.emit({
+			managerKey: 'nullable-get-data',
+			scope: 'workspace-1',
+			cursor: 'c1',
+			changes: [{ type: 'itemDeleted', id: 'profile-1' }]
+		});
+
+		const empty = await store.get();
+		expect(empty.isOk() && empty.value).toBeNull();
+		expect(store.data()).toBeNull();
+		expect(observed.at(-1)).toBeNull();
+
+		transport.emit(added('c2'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(requests).toBe(3);
 		store.dispose();
 	});
 
@@ -112,10 +164,8 @@ describe('client get and data', () => {
 		const result = await store.hydrate();
 		expect(result.isOk()).toBe(true);
 		expect(store.data()).toEqual({ id: 'profile-1', name: 'Hydrated' });
+		expect(transport.options?.connectUrl).toBe('http://sync.test/profiles/connect');
 		expect(transport.options?.getCursor?.()).toBe('cursor-7');
-		expect(new URL(transport.options?.connectUrl ?? '', 'http://sync.test').searchParams.get('after')).toBe(
-			'cursor-7'
-		);
 		store.dispose();
 	});
 

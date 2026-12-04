@@ -4,8 +4,7 @@ import { type ManagerOutboxRead } from '../../src/server/index.ts';
 import {
 	publishSharedStreamEnvelope,
 	registerSharedStreamManager,
-	resetSharedStreamForTests,
-	sharedStreamSentCursorCount
+	resetSharedStreamForTests
 } from '../../src/server/streamMultiplexer.ts';
 import { nextMacrotask } from '../fixtures/async.ts';
 import {
@@ -97,15 +96,14 @@ describe('shared stream replay ordering', () => {
 });
 
 describe('shared stream sent-cursor window', () => {
-	it('holds no cursor for live envelopes however many are sent', async () => {
+	it('sends a live envelope again when it repeats, since only replayed cursors are remembered', async () => {
 		registerSharedStreamManager({ key: 'notes' });
 		const reader = await openStream('t4');
 		registerStreamSubscription('t4', outboxReading());
-		for (let index = 0; index < 50; index += 1) {
-			publishSharedStreamEnvelope(streamEnvelope(`c${index}`));
-		}
-		expect(await readCursorsUntil(reader, 'c49')).toHaveLength(50);
-		expect(sharedStreamSentCursorCount('t4')).toBe(0);
+		publishSharedStreamEnvelope(streamEnvelope('c0'));
+		publishSharedStreamEnvelope(streamEnvelope('c0'));
+		publishSharedStreamEnvelope(streamEnvelope('sentinel'));
+		expect(await readCursorsUntil(reader, 'sentinel')).toEqual(['c0', 'c0', 'sentinel']);
 	});
 
 	it('records replayed cursors only, which still drop a later live copy', async () => {
@@ -123,6 +121,5 @@ describe('shared stream sent-cursor window', () => {
 		publishSharedStreamEnvelope(streamEnvelope('c2'));
 		publishSharedStreamEnvelope(streamEnvelope('c3'));
 		expect(await readCursorsUntil(reader, 'c3')).toEqual(['c3']);
-		expect(sharedStreamSentCursorCount('t5')).toBe(2);
 	});
 });

@@ -28,6 +28,8 @@ import {
 import { openSharedStream } from './sharedStream.ts';
 
 export const SYNC_TEST_NOW = 1_700_000_000_000;
+// The cache key of the store `createSyncTestSystem().createStore()` returns.
+export const NOTES_CACHE_KEY = 'sync-resource:notes:{"workspaceId":"workspace-1"}:view:v2:{"limit":20}';
 
 export interface Note {
 	readonly id: string;

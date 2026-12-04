@@ -108,6 +108,12 @@ export interface ItemUpdatedChange<TValue = unknown, TPatch = unknown> {
 	readonly value?: TValue;
 }
 
+// A patch `$append` entry: the string at the path had length `at` (UTF-16 code units) before `text` was appended.
+export interface TextAppend {
+	readonly at: number;
+	readonly text: string;
+}
+
 export interface ItemDeletedChange<TTombstone = unknown> {
 	readonly type: 'itemDeleted';
 	readonly id: string;
@@ -126,10 +132,16 @@ export interface SyncSignal<TPayload = unknown> {
 	readonly payload: TPayload;
 }
 
+// Where a committed state envelope sits in its scope's log: the log's epoch and the envelope's contiguous sequence
+// number within it (the first envelope of an epoch is 1, an empty scope's head is 0). Positions compare only within
+// one manager key, scope and epoch.
+export type SyncPosition = readonly [epoch: string, seq: number];
+
 export interface SyncEnvelope {
 	readonly managerKey: string;
 	readonly scope: string;
 	readonly cursor: string;
+	readonly pos?: SyncPosition;
 	readonly sourceMutationId?: string;
 	readonly sourceClientId?: string;
 	readonly changes: readonly SyncChange[];
@@ -315,6 +327,7 @@ export function isSyncEnvelope(value: unknown): value is SyncEnvelope {
 		!isString(value.cursor) ||
 		!isOptionalString(value.sourceMutationId) ||
 		!isOptionalString(value.sourceClientId) ||
+		(value.pos !== undefined && !isSyncPosition(value.pos)) ||
 		!Array.isArray(value.changes) ||
 		!value.changes.every(isSyncChange)
 	) {
@@ -330,6 +343,14 @@ export function isSyncEnvelope(value: unknown): value is SyncEnvelope {
 		return false;
 	}
 	return true;
+}
+
+export function isSyncPosition(value: unknown): value is SyncPosition {
+	if (!Array.isArray(value) || value.length !== 2 || !isString(value[0])) {
+		return false;
+	}
+	const seq: unknown = value[1];
+	return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0;
 }
 
 export const MAX_BATCH_CONNECTS = 64;

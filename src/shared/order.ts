@@ -1,29 +1,43 @@
 // Calls that share a key run one at a time, in call order. A call waits only on calls registered before it, so several
-// keys cannot deadlock. A call aborted while it waits settles at once without running, and later calls still wait for
-// the calls it was waiting on.
+// keys cannot deadlock. A call given a cancellation whose signal aborts while it waits settles at once through `aborted`
+// without running, and later calls still wait for the calls it was waiting on. Without one a call always runs.
+export interface OrderCancellation<T> {
+	readonly signal: AbortSignal;
+	readonly aborted: () => T | Promise<T>;
+}
+
 export function runInOrder<T>(
 	chains: Map<string, Promise<unknown>>,
 	keys: readonly string[],
-	signal: AbortSignal,
 	run: () => Promise<T>,
-	aborted: () => T | Promise<T>
+	cancellation?: OrderCancellation<T>
 ): Promise<T> {
+	if (keys.length === 0) {
+		return run();
+	}
 	const previous = keys.flatMap((key) => chains.get(key) ?? []);
 	const ready = previous.length > 0 ? Promise.all(previous) : undefined;
-	const result = ready
-		? waitUnlessAborted(ready, signal).then((value) => (value === undefined ? aborted() : run()))
-		: run();
+	const result = !ready
+		? run()
+		: cancellation
+			? waitUnlessAborted(ready, cancellation.signal).then((value) =>
+					value === undefined ? cancellation.aborted() : run()
+				)
+			: ready.then(run);
 	const tail = Promise.allSettled([ready, result]);
 	for (const key of keys) {
 		chains.set(key, tail);
 	}
-	void tail.then(() => {
-		for (const key of keys) {
-			if (chains.get(key) === tail) {
-				chains.delete(key);
+	tail.then(
+		() => {
+			for (const key of keys) {
+				if (chains.get(key) === tail) {
+					chains.delete(key);
+				}
 			}
-		}
-	});
+		},
+		() => {}
+	);
 	return result;
 }
 

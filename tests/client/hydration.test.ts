@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { resetSyncConfiguration } from '../../src/client/core.ts';
 import { resetSharedStreamForTests } from '../../src/server/streamMultiplexer.ts';
 import { nextMacrotask, waitFor } from '../fixtures/async.ts';
-import { createSyncTestSystem, Deferred, SYNC_TEST_NOW } from '../fixtures/syncSystem.ts';
+import { createSyncTestSystem, Deferred, NOTES_CACHE_KEY, SYNC_TEST_NOW } from '../fixtures/syncSystem.ts';
 
 beforeEach(() => {
 	resetSyncConfiguration();
@@ -15,9 +15,8 @@ afterEach(() => {
 	resetSharedStreamForTests();
 });
 
-const cacheKey = 'sync-resource:notes:{"workspaceId":"workspace-1"}:view:v2';
 const cacheNote = (system: ReturnType<typeof createSyncTestSystem>, title: string) =>
-	system.cache.set(cacheKey, {
+	system.cache.set(NOTES_CACHE_KEY, {
 		value: { baseItems: [{ id: 'note-1', title }], families: [] },
 		expiry: SYNC_TEST_NOW + 60_000
 	});
@@ -30,8 +29,7 @@ const recordTitles = (store: ReturnType<ReturnType<typeof createSyncTestSystem>[
 describe('client hydration and cache', () => {
 	it('deletes an expired authoritative snapshot instead of restoring it', async () => {
 		const system = createSyncTestSystem();
-		const cacheKey = 'sync-resource:notes:{"workspaceId":"workspace-1"}:view:v2';
-		await system.cache.set(cacheKey, {
+		await system.cache.set(NOTES_CACHE_KEY, {
 			value: { baseItems: [{ id: 'expired', title: 'Expired' }], families: [] },
 			expiry: SYNC_TEST_NOW - 1
 		});
@@ -40,8 +38,8 @@ describe('client hydration and cache', () => {
 			const restored = await store.restore();
 			expect(restored.isOk()).toBe(true);
 			expect(store.items()).toEqual([]);
-			expect(system.cache.deletes).toContain(cacheKey);
-			expect(system.cache.peek(cacheKey)).toBeUndefined();
+			expect(system.cache.deletes).toContain(NOTES_CACHE_KEY);
+			expect(system.cache.peek(NOTES_CACHE_KEY)).toBeUndefined();
 		} finally {
 			store.dispose();
 			await system.transport.close();
@@ -50,15 +48,14 @@ describe('client hydration and cache', () => {
 
 	it('keeps construction network-free and restores an authoritative cache snapshot', async () => {
 		const system = createSyncTestSystem();
-		const cacheKey = 'sync-resource:notes:{"workspaceId":"workspace-1"}:view:v2';
-		await system.cache.set(cacheKey, {
+		await system.cache.set(NOTES_CACHE_KEY, {
 			value: { baseItems: [{ id: 'cached', title: 'Cached' }], families: [] },
 			expiry: SYNC_TEST_NOW + 60_000
 		});
 		const store = system.createStore();
 		try {
 			expect(system.fetchRequests).toHaveLength(0);
-			expect(system.cache.reads).toEqual([cacheKey]);
+			expect(system.cache.reads).toEqual([NOTES_CACHE_KEY]);
 			const restored = await store.restore();
 			expect(restored.isOk()).toBe(true);
 			expect(store.items()).toEqual([{ id: 'cached', title: 'Cached' }]);
@@ -102,28 +99,25 @@ describe('client hydration and cache', () => {
 			expect((await Promise.all(restores)).every((result) => result.isOk())).toBe(true);
 			expect((await store.restore()).isOk()).toBe(true);
 			expect((await store.hydrate()).isOk()).toBe(true);
-			expect(system.cache.reads).toEqual([cacheKey]);
+			expect(system.cache.reads).toEqual([NOTES_CACHE_KEY]);
 		} finally {
 			store.dispose();
 			await system.transport.close();
 		}
 	});
 
-	it('refetches instead of restoring a snapshot saved in an earlier format', async () => {
+	it('ignores a snapshot saved under the key that does not name the default query', async () => {
 		const system = createSyncTestSystem();
 		system.database.seed('workspace-1', [{ id: 'note-1', title: 'Fresh' }]);
-		await system.cache.set('sync-resource:notes:{"workspaceId":"workspace-1"}:view', {
-			value: {
-				items: [{ id: 'old', title: 'Old' }],
-				baseItems: [{ id: 'old', title: 'Old' }],
-				families: [{ key: 'q', query: {}, pages: [{ ids: ['old'], complete: true }] }],
-				pages: []
-			},
+		await system.cache.set('sync-resource:notes:{"workspaceId":"workspace-1"}:view:v2', {
+			value: { baseItems: [{ id: 'old', title: 'Old' }], families: [] },
 			expiry: SYNC_TEST_NOW + 60_000
 		});
 		const store = system.createStore();
+		const snapshots = recordTitles(store);
 		try {
 			expect((await store.hydrate()).isOk()).toBe(true);
+			expect(snapshots.flat()).not.toContain('Old');
 			expect(store.items()).toEqual([{ id: 'note-1', title: 'Fresh' }]);
 			expect(store.error()).toBeNull();
 		} finally {

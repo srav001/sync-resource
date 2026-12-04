@@ -1,87 +1,92 @@
-import type { ResetManifest, SyncError } from '../shared/index.ts';
+import { isUnrefableTimer } from '../shared/guards.ts';
+import type { SyncError } from '../shared/index.ts';
 import { err, type SyncResult } from '../shared/result.ts';
-import type { PageState } from './types.ts';
 
 type RepairResult = SyncResult<void, SyncError>;
 
+const FIRST_DELAY_MS = 1_000;
+const MAX_DELAY_MS = 30_000;
+
 export interface RepairScheduler {
-	request(run: () => Promise<RepairResult>): Promise<RepairResult>;
+	// A view may have become stale: start a pass when one is owed, unless one is running or waiting to retry.
+	report(): void;
+	// An explicit repair: join the running pass, else run one now, also while a retry waits.
+	now(): Promise<RepairResult>;
 	dispose(): void;
 }
 
-export function needsRepair(pages: readonly Pick<PageState, 'stale'>[], reset?: ResetManifest): boolean {
-	return reset !== undefined || pages.some((page) => page.stale);
-}
+type SchedulerState =
+	| { readonly tag: 'idle' }
+	| { readonly tag: 'running'; readonly pass: Promise<RepairResult> }
+	| { readonly tag: 'waiting'; readonly timer: ReturnType<typeof setTimeout> }
+	| { readonly tag: 'disposed' };
 
-export function createRepairScheduler(): RepairScheduler {
-	let active: Promise<RepairResult> | undefined;
-	let queued: QueuedRepair | undefined;
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	let disposed = false;
+// The store's debt is what its views and its stream owe, and the scheduler owns when a pass runs:
+// idle -> running -> idle when the pass ends with no debt, running -> waiting -> running while debt remains, so a debt
+// that cannot be repaired is retried on a doubling delay, never once per envelope. A waiting timer that finds no debt
+// runs nothing and returns to idle.
+export function createRepairScheduler(
+	hasDebt: () => boolean,
+	run: () => RepairResult | Promise<RepairResult>
+): RepairScheduler {
+	let state: SchedulerState = { tag: 'idle' };
+	let delay = FIRST_DELAY_MS;
 
-	function startQueued(): void {
-		const next = queued;
-		if (!next || active || disposed) {
-			return;
-		}
-		queued = undefined;
-		const current = Promise.resolve()
-			.then(next.run)
-			.catch((cause) => err('internal', cause instanceof Error ? cause.message : String(cause), { cause }));
-		active = current;
-		current.then(next.resolve);
-		current.finally(() => {
-			if (active === current) {
-				active = undefined;
-			}
-			if (queued && !disposed) {
-				scheduleQueued();
-			}
-		});
+	function startPass(): Promise<RepairResult> {
+		const pass: Promise<RepairResult> = Promise.resolve()
+			.then(() => (state.tag === 'disposed' ? err('disposed', 'Repair scheduler was disposed.') : run()))
+			.catch((cause) => err('internal', cause instanceof Error ? cause.message : String(cause), { cause }))
+			.then((result) => {
+				if (state.tag === 'running') {
+					endPass();
+				}
+				return result;
+			});
+		state = { tag: 'running', pass };
+		return pass;
 	}
 
-	function scheduleQueued(): void {
-		if (timeout || disposed) {
+	function goIdle(): void {
+		state = { tag: 'idle' };
+		delay = FIRST_DELAY_MS;
+	}
+
+	function endPass(): void {
+		if (!hasDebt()) {
+			goIdle();
 			return;
 		}
-		timeout = setTimeout(() => {
-			timeout = undefined;
-			startQueued();
-		}, 0);
+		const timer = setTimeout(() => (hasDebt() ? startPass() : goIdle()), delay * (0.5 + Math.random() / 2));
+		if (isUnrefableTimer(timer)) {
+			timer.unref();
+		}
+		state = { tag: 'waiting', timer };
+		delay = Math.min(delay * 2, MAX_DELAY_MS);
 	}
 
 	return {
-		request(run) {
-			if (disposed) {
+		report() {
+			if (state.tag === 'idle' && hasDebt()) {
+				startPass();
+			}
+		},
+		now() {
+			if (state.tag === 'disposed') {
 				return Promise.resolve(err('disposed', 'Repair scheduler was disposed.'));
 			}
-			if (queued) {
-				return queued.promise;
+			if (state.tag === 'running') {
+				return state.pass;
 			}
-
-			let resolveQueued: QueuedRepair['resolve'] = () => {};
-			const promise = new Promise<RepairResult>((resolve) => {
-				resolveQueued = resolve;
-			});
-			queued = { run, promise, resolve: resolveQueued };
-			if (!active) {
-				scheduleQueued();
+			if (state.tag === 'waiting') {
+				clearTimeout(state.timer);
 			}
-			return promise;
+			return startPass();
 		},
 		dispose() {
-			disposed = true;
-			clearTimeout(timeout);
-			timeout = undefined;
-			queued?.resolve(err('disposed', 'Repair scheduler was disposed.'));
-			active = undefined;
-			queued = undefined;
+			if (state.tag === 'waiting') {
+				clearTimeout(state.timer);
+			}
+			state = { tag: 'disposed' };
 		}
 	};
-}
-
-interface QueuedRepair {
-	readonly run: () => Promise<RepairResult>;
-	readonly promise: Promise<RepairResult>;
-	resolve(this: void, result: RepairResult): void;
 }

@@ -1,11 +1,13 @@
 import { isRecord, type ValueRecord } from '../shared/guards.ts';
 import {
 	isSyncError,
+	isSyncPosition,
 	syncError,
 	type SyncEnvelope,
 	type SyncError,
 	type SyncErrorOrigin,
-	type SyncHttpOk
+	type SyncHttpOk,
+	type SyncPosition
 } from '../shared/index.ts';
 import { runInOrder } from '../shared/order.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
@@ -14,7 +16,6 @@ import {
 	ackPendingCommand,
 	activeItems,
 	activeListMeta,
-	activePageMetas,
 	activePages,
 	applyEnvelope as applyOptimisticEnvelope,
 	applyPageOutput,
@@ -22,23 +23,32 @@ import {
 	createOptimisticState,
 	createPendingCommand,
 	hasQueryFamily,
+	hasStaleView,
 	itemsForQueryFamily,
+	markViewsStale,
+	needsRepair,
 	metaForQueryFamily,
 	pageMetasForQueryFamily,
 	pagesForQueryFamily,
 	pendingSnapshot,
+	queryFamilyKey,
 	readFamily,
 	reconcileFromConfig,
 	refreshData,
+	resetViews,
 	restoreOptimisticState,
 	selectQueryFamily,
 	setBaseData,
+	staleFamilies,
+	windowOf,
 	type CachedOptimisticState,
+	type EnvelopeOutcome,
 	type InternalPendingCommand,
-	type PendingCommand
+	type PendingCommand,
+	type ViewRef
 } from './optimistic.ts';
-import { createRepairScheduler, needsRepair, type RepairScheduler } from './repair.ts';
-import { getSyncCacheOptions, getSyncRuntime, readSyncResponse, urlWithCursor } from './runtime.ts';
+import { createRepairScheduler, type RepairScheduler } from './repair.ts';
+import { getSyncCacheOptions, getSyncRuntime, readSyncResponse } from './runtime.ts';
 import type {
 	CollectionMeta,
 	CollectionItem,
@@ -79,6 +89,35 @@ type StoreEventKey =
 	| 'disposed'
 	| 'error';
 const CACHE_SAVE_DELAY_MS = 250;
+const MAX_HELD_ENVELOPES = 256;
+const MAX_RETAINED_ENVELOPES = 1024;
+const MAX_READ_RERUNS = 2;
+const RESET_EVENTS = ['data', 'items', 'pages', 'pending'] as const;
+
+// How much of the scope's log this store has applied. 'unknown': no position is proven, which a store of a server
+// without positions never leaves. 'at': every envelope up to `seq` of the epoch is applied or covered by a read.
+type Stream =
+	| { readonly tag: 'unknown'; head: SyncPosition | undefined }
+	| {
+			readonly tag: 'at';
+			readonly epoch: string;
+			seq: number;
+			// The seq this state was established at.
+			readonly base: number;
+			// The highest seq known to exist.
+			known: number;
+			// Envelopes beyond seq + 1, waiting for the ones before them.
+			readonly held: Map<number, SyncEnvelope>;
+			// Replay requests since seq last advanced.
+			asks: number;
+	  };
+
+// What a read remembers of the store when it starts.
+interface ReadStart {
+	readonly generation: number;
+	readonly wasUnknown: boolean;
+	readonly liveStart: number;
+}
 
 export interface StoreSnapshot<TManager extends ManagerTypeShape> {
 	readonly data: OutputOf<TManager, 'get'> | undefined;
@@ -320,7 +359,18 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	>();
 	private readonly pendingCommands = new Map<string, InternalPendingCommand>();
 	private readonly unansweredWrites = new Map<string, Promise<unknown>>();
-	private readonly repairScheduler: RepairScheduler = createRepairScheduler();
+	private readonly repairScheduler: RepairScheduler = createRepairScheduler(
+		() => hasStaleView(this.state),
+		() => this.repairPass()
+	);
+	// Recovery of a stream that has fallen behind does not wait for a view read, which may never answer.
+	private readonly streamScheduler: RepairScheduler = createRepairScheduler(
+		() => this.stream.tag === 'at' && this.stream.known > this.stream.seq,
+		() => this.streamPass()
+	);
+	private stream: Stream = { tag: 'unknown', head: undefined };
+	// Changes when reads in flight must not install: after a reset and when retained history is dropped.
+	private generation = 0;
 	private readonly subscribers = new Set<StoreSubscriber<TManager>>();
 	private readonly eventSubscribers: Record<StoreEventKey, Set<StoreEventCallback<never>>> = {
 		data: new Set(),
@@ -336,8 +386,11 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private readonly signalSubscribers = new Map<string, Set<StoreSignalCallback>>();
 	private readonly abort = new AbortController();
 	private readonly inflightReads = new Map<string, Promise<SyncResult<unknown, SyncError>>>();
+	// Page reads whose callers act on the store's own view, so the family they install becomes the one shown.
+	private readonly activatingReads = new Set<string>();
 	private readsInFlight = 0;
-	private liveDuringReads: SyncEnvelope[] = [];
+	// Every envelope applied while a read is in flight, once: a read's answer predates them.
+	private readonly liveDuringReads = new Set<SyncEnvelope>();
 	private inflightHydrate: Promise<SyncResult<void, SyncError>> | undefined;
 	private queuedForcedHydrate: ForcedHydrationQueue | undefined;
 	// The last hydrate succeeded, so a repeat hydrate only resubscribes.
@@ -349,7 +402,8 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private readonly listItemsCache = new Map<string, readonly CollectionItem<TManager>[]>();
 	private cacheSaveTimer: ReturnType<typeof setTimeout> | undefined;
 	private cacheSaveInFlight = false;
-	private cacheSaveRequested = false;
+	// The latest state has not been saved yet.
+	private cacheDirty = false;
 	private readonly scopeCacheKey: string;
 	private readonly cacheKey: string;
 	private cacheRead: Promise<SyncResult<void, SyncError>> | undefined;
@@ -357,7 +411,6 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private hydrating = false;
 	private refreshing = false;
 	private disposed = false;
-	private repairRequested = false;
 	private readonly errors = new Map<SyncErrorOrigin, SyncError>();
 	private activeQuery: unknown;
 	private dataQuery: unknown;
@@ -376,7 +429,10 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.hasDefaultListQuery = defaultQuery !== undefined;
 		this.activeQuery = defaultQuery?.();
 		this.scopeCacheKey = `sync-resource:${config.key}:${stableStringify(config.params)}`;
-		this.cacheKey = `${this.scopeCacheKey}:view:v2`;
+		// Stores that differ only by default query hold different families, so each keeps its own snapshot.
+		this.cacheKey = this.hasDefaultListQuery
+			? `${this.scopeCacheKey}:view:v2:${stableStringify(this.activeQuery)}`
+			: `${this.scopeCacheKey}:view:v2`;
 		// Construction must stay network-free; the cache read gives instant UI.
 		void this.restore();
 	}
@@ -405,7 +461,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			restore: () => this.restore(),
 			hydrate: () => this.hydrate(),
 			connect: () => this.connect(),
-			repair: () => this.repair(),
+			repair: () => this.repairScheduler.now(),
 			subscribe: (callback: StoreSubscriber<TManager>) => this.subscribe(callback),
 			dispose: () => this.dispose(),
 			data: () => this.state.data,
@@ -470,8 +526,16 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			if (item && item.expiry > 0 && item.expiry < this.runtime.now()) {
 				await this.globalCache.adapter.del(this.cacheKey);
 			} else if (item) {
-				restoreOptimisticState(this.state, item.value, this.identity);
-				this.emit('data', 'items', 'listMeta', 'pages');
+				const view = this.hasDefaultListQuery ? { query: this.activeQuery } : undefined;
+				restoreOptimisticState(this.state, item.value, this.identity, view);
+				// A get selected while a read runs keeps its query; otherwise the restored view is the selected one, before
+				// the join can mark it stale.
+				if (this.state.getView === 'clean' && this.readsInFlight === 0) {
+					this.dataQuery = this.state.getQuery;
+				}
+				const position = item.value.position;
+				const joined = isSyncPosition(position) ? this.joinStream(this.enterStream(position)) : [];
+				this.emit('data', 'items', 'listMeta', 'pages', ...joined);
 			}
 			this.clearError('cache');
 			return ok(undefined);
@@ -580,6 +644,8 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	async connect(): Promise<SyncResult<void, SyncError>> {
+		// A restored snapshot can hold stale views, which nothing else reports.
+		this.repairScheduler.report();
 		try {
 			return await this.ensureRealtime();
 		} catch (cause) {
@@ -610,35 +676,43 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.abort.abort();
 		this.endRealtime();
 		this.repairScheduler.dispose();
+		this.streamScheduler.dispose();
 		this.pendingCommands.clear();
 		this.emit('disposed', 'pending', 'hydrating', 'refreshing');
 		this.subscribers.clear();
 		this.clearEventSubscribers();
 	}
 
+	// A get the caller asks for becomes the selected one.
 	private async get<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'get'>, SyncError>> {
 		this.dataQuery = query;
+		return this.readGet(query);
+	}
+
+	// The read installs while its query is the selected one, or while the view still holds that query's stale value,
+	// which is what a repair reads. It never changes the selection, and an install of another query ends its claim. Only
+	// the selected query reports its error.
+	private async readGet<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'get'>, SyncError>> {
 		const queryKey = stableStringify(query);
-		const isCurrentQuery = () => stableStringify(this.dataQuery) === queryKey;
-		return this.singleflightRead<OutputOf<TManager, 'get'>>(
-			`get:${queryKey}`,
-			isCurrentQuery,
-			async (settleRead) => {
-				const result = await this.request<OutputOf<TManager, 'get'>>('get', 'GET', undefined, query);
-				if (result.isErr()) {
-					return result;
+		const isSelected = () => stableStringify(this.dataQuery) === queryKey;
+		const isWanted = () =>
+			isSelected() || (this.state.getView === 'stale' && stableStringify(this.state.getQuery) === queryKey);
+		return this.singleflightRead<OutputOf<TManager, 'get'>>(`get:${queryKey}`, isSelected, async () => {
+			return this.runRead(
+				() => this.request<OutputOf<TManager, 'get'>>('get', 'GET', undefined, query),
+				({ value, envelope }, start) => {
+					if (!isWanted()) {
+						return ok(value);
+					}
+					this.hasData = true;
+					setBaseData(this.state, value, query, this.identity, this.pendingCommands.values());
+					const settled = this.settleRead(start, envelope, false, { view: 'get' });
+					this.scheduleCachedRuntimeStateSave();
+					this.emit('data', ...settled);
+					return ok(value);
 				}
-				if (!isCurrentQuery()) {
-					return ok(result.value.value);
-				}
-				this.hasData = true;
-				setBaseData(this.state, result.value.value, this.identity, this.pendingCommands.values());
-				settleRead(result.value.envelope);
-				this.emit('data');
-				this.scheduleCachedRuntimeStateSave();
-				return ok(result.value.value);
-			}
-		);
+			);
+		});
 	}
 
 	private async refresh<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'list'>, SyncError>> {
@@ -648,38 +722,57 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			selectQueryFamily(this.state, nextQuery);
 			this.emit('items', 'listMeta', 'pages');
 		}
-		return this.requestPage(nextQuery, nextQuery, true);
+		return this.requestPage(nextQuery, undefined, true);
 	}
 
-	private async requestPage<TViewQuery, TRequestQuery>(
-		viewQuery: TViewQuery,
-		requestQuery: TRequestQuery,
+	// The read installs into the family `viewQuery` addresses, whoever shares it. Every caller that acts on the store's
+	// own view records that intent; the family becomes the one the store shows only if it is still the active view as
+	// the read lands.
+	private async requestPage<TQuery>(
+		viewQuery: TQuery,
+		from: string | undefined,
 		activate: boolean
 	): Promise<SyncResult<OutputOf<TManager, 'list'>, SyncError>> {
-		if (activate) {
-			this.activeQuery = viewQuery;
-		}
 		const viewKey = stableStringify(viewQuery);
+		// A continuation shares a flight only with one of the same window: a refresh that offers the same cursor again made
+		// another window.
+		const window = from === undefined ? undefined : windowOf(this.state, viewQuery);
+		const key = `page:${viewKey}:${from ?? ''}:${window ?? ''}`;
 		const isActiveView = () => stableStringify(this.activeQuery) === viewKey;
-		return this.singleflightRead<OutputOf<TManager, 'list'>>(
-			`page:${stableStringify(requestQuery)}`,
-			isActiveView,
-			async (settleRead) => {
-				const result = await this.request<OutputOf<TManager, 'list'>>('list', 'GET', undefined, requestQuery);
-				if (result.isErr()) {
-					return result;
+		if (activate) {
+			this.activatingReads.add(key);
+		}
+		return this.singleflightRead<OutputOf<TManager, 'list'>>(key, isActiveView, async () => {
+			return this.runRead(
+				() => this.request<OutputOf<TManager, 'list'>>('list', 'GET', undefined, mergeCursor(viewQuery, from)),
+				({ value, envelope }, start) => {
+					const activates = this.activatingReads.has(key) && isActiveView();
+					const installed = applyPageOutput(
+						this.state,
+						value,
+						viewQuery,
+						from,
+						this.identity,
+						activates,
+						window
+					);
+					if (installed === 'invalid') {
+						return err('validation', 'The list response holds no items array.');
+					}
+					if (installed === 'obsolete') {
+						return err('conflict', 'The page continues a window that no longer exists.');
+					}
+					this.hasData = true;
+					const settled = this.settleRead(start, envelope, from !== undefined, {
+						view: 'family',
+						key: queryFamilyKey(viewQuery)
+					});
+					this.scheduleCachedRuntimeStateSave();
+					this.emit('items', 'listMeta', 'pages', ...settled);
+					return ok(value);
 				}
-				if (activate && !isActiveView()) {
-					return ok(result.value.value);
-				}
-				this.hasData = true;
-				applyPageOutput(this.state, result.value.value, requestQuery, this.identity, activate);
-				settleRead(result.value.envelope);
-				this.emit('items', 'listMeta', 'pages');
-				this.scheduleCachedRuntimeStateSave();
-				return ok(result.value.value);
-			}
-		);
+			);
+		});
 	}
 
 	private async loadMore<TQuery>(query?: TQuery): Promise<SyncResult<OutputOf<TManager, 'list'>, SyncError>> {
@@ -689,10 +782,8 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			this.activeQuery = viewQuery;
 			selectQueryFamily(this.state, viewQuery);
 		}
-		const pages = activate ? activePageMetas(this.state) : pageMetasForQueryFamily(this.state, viewQuery);
-		const page = pages[pages.length - 1];
-		const requestQuery = mergeCursor(viewQuery, page?.cursorOut);
-		return this.requestPage(viewQuery, requestQuery, activate);
+		const pages = pageMetasForQueryFamily(this.state, viewQuery);
+		return this.requestPage(viewQuery, pages[pages.length - 1]?.cursorOut, activate);
 	}
 
 	private async hydrateOnce(onAuthoritativeReadStart?: () => void): Promise<SyncResult<void, SyncError>> {
@@ -707,6 +798,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			if (restoreResult.isErr()) {
 				return restoreResult;
 			}
+			this.repairScheduler.report();
 			if (onAuthoritativeReadStart) {
 				let olderReads = [...this.inflightReads.values()];
 				while (olderReads.length > 0) {
@@ -718,6 +810,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 				}
 				onAuthoritativeReadStart();
 			}
+			// The view the store itself shows: its list when it has a query, else its get value.
 			const result =
 				this.hasDefaultListQuery || this.activeQuery !== undefined
 					? await this.refresh(this.activeQuery)
@@ -739,7 +832,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	private async singleflightRead<TValue>(
 		key: string,
 		isCurrentView: () => boolean,
-		run: (settleRead: (envelope: SyncEnvelope | undefined) => void) => Promise<SyncResult<TValue, SyncError>>
+		run: () => Promise<SyncResult<TValue, SyncError>>
 	): Promise<SyncResult<TValue, SyncError>> {
 		const existing = this.inflightReads.get(key);
 		if (existing) {
@@ -747,10 +840,9 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			return existing as Promise<SyncResult<TValue, SyncError>>;
 		}
 
-		const liveStart = this.liveDuringReads.length;
 		this.readsInFlight += 1;
 		const releaseRegistrations = this.runtime.transport.holdRegistrations?.();
-		const task = run((envelope) => this.settleRead(liveStart, envelope))
+		const task = run()
 			.catch((cause) => err(toStoreSyncError(cause)))
 			.then((result) => {
 				if (this.disposed || !isCurrentView()) {
@@ -765,47 +857,57 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			})
 			.finally(() => {
 				releaseRegistrations?.();
-				this.readsInFlight -= 1;
-				if (this.readsInFlight === 0) {
-					this.liveDuringReads = [];
-				}
-				if (this.inflightReads.get(key) === task) {
-					this.inflightReads.delete(key);
+				this.inflightReads.delete(key);
+				this.activatingReads.delete(key);
+				// A gap received during the reads did not report, and the reads' replay may have left a view stale.
+				if (--this.readsInFlight === 0) {
+					this.liveDuringReads.clear();
+					this.repairScheduler.report();
 				}
 			});
 		this.inflightReads.set(key, task);
 		return task;
 	}
 
-	private async repair(): Promise<SyncResult<void, SyncError>> {
-		if (this.disposed) {
-			return err('disposed', 'Store is disposed.');
-		}
-		if (!this.repairRequested && !needsRepair(activePageMetas(this.state))) {
+	// Each stale view is read by its own read, whichever view is active, and that read clears its marker. A failed view
+	// does not stop the others and stays stale for the scheduler's next pass. A family is read at its turn, so one
+	// evicted or repaired meanwhile is skipped. The answer is decided after the last listener ran, so a view that went
+	// stale meanwhile is the scheduler's debt, which it retries after a delay.
+	private async repairPass(): Promise<SyncResult<void, SyncError>> {
+		if (!hasStaleView(this.state)) {
 			return ok(undefined);
 		}
-
-		return this.repairScheduler.request(async () => {
-			try {
-				this.refreshing = true;
-				this.emit('refreshing');
-				const result =
-					activePageMetas(this.state).length > 0 || this.activeQuery !== undefined || this.hasDefaultListQuery
-						? await this.refresh(this.activeQuery)
-						: await this.get(this.dataQuery);
-				this.refreshing = false;
-				this.emit('refreshing');
-				if (result.isErr()) {
-					return result;
-				}
-				this.repairRequested = false;
-				return ok(undefined);
-			} catch (cause) {
-				this.refreshing = false;
-				this.emit('refreshing');
-				return err(this.recordError('read', toStoreSyncError(cause)));
+		this.refreshing = true;
+		let first: SyncResult<unknown, SyncError> = ok(undefined);
+		try {
+			this.emit('refreshing');
+			if (!this.disposed && this.state.getView === 'stale') {
+				first = await this.readGet(this.state.getQuery);
 			}
-		});
+			for (const { key } of staleFamilies(this.state)) {
+				if (this.disposed) {
+					break;
+				}
+				const family = this.state.families.get(key);
+				if (family && needsRepair(family.pages)) {
+					const next = await this.requestPage(family.query, undefined, false);
+					if (first.isOk()) {
+						first = next;
+					}
+				}
+			}
+		} catch (cause) {
+			first = err(this.recordError('read', toStoreSyncError(cause)));
+		} finally {
+			this.refreshing = false;
+			this.emit('refreshing');
+		}
+		if (first.isErr()) {
+			return err(first.error);
+		}
+		return hasStaleView(this.state)
+			? err('conflict', 'A view became stale during the repair pass.')
+			: ok(undefined);
 	}
 
 	private async write<TOutput, TArgs>(
@@ -829,29 +931,17 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			const result = await runInOrder(
 				this.unansweredWrites,
 				command.targetIds,
-				writeAbort.signal,
 				() => this.request<TOutput>(method, 'POST', args, undefined, mutationId, writeAbort.signal),
-				() => err('aborted', 'Sync request was aborted.')
+				{ signal: writeAbort.signal, aborted: () => err('aborted', 'Sync request was aborted.') }
 			).finally(() => writeAbort.dispose());
 			if (result.isErr()) {
 				this.pendingCommands.delete(mutationId);
 				return err(this.failWrite(this.rollback(result.error), 'data', 'items', 'pages', 'pending'));
 			}
 
-			this.pendingCommands.set(mutationId, ackPendingCommand(command));
-
-			const envelope = result.value.envelope
-				? this.writeResponseEnvelope(result.value.envelope, mutationId)
-				: undefined;
-			if (envelope) {
-				this.applyEnvelope(envelope);
-			} else {
-				this.pendingCommands.delete(mutationId);
-				refreshData(this.state, this.identity, this.pendingCommands.values());
-			}
-			const events = envelope ? this.eventsForEnvelope(envelope) : this.writeOptimisticEvents(method);
-			this.emit(...events, ...(this.updateError('write') ? (['error'] as const) : []));
+			const events = this.settleResponse(mutationId, result.value.envelope);
 			this.scheduleCachedRuntimeStateSave();
+			this.emit(...events, ...(this.updateError('write') ? (['error'] as const) : []));
 			return ok(result.value.value);
 		} catch (cause) {
 			return err(this.failWrite(toStoreSyncError(cause)));
@@ -922,16 +1012,17 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 
 	private async connectRealtime(realtime: RealtimeSubscription): Promise<SyncResult<void, SyncError>> {
-		const baseUrl = this.config.getUrl(this.config.params).replace(/\/$/, '');
 		const result = await this.runtime.transport.subscribe({
-			connectUrl: urlWithCursor(`${baseUrl}/connect`, this.state.cursor),
+			connectUrl: this.connectUrl(),
 			managerKey: this.config.key,
 			scope: this.scopeCacheKey,
 			signal: realtime.controller.signal,
 			getCursor: () => this.state.cursor,
+			getPosition: () => this.position(),
 			onReconnect: this.handleReconnect,
 			onRegistered: this.handleRegistered,
-			onEnvelope: this.handleLiveEnvelope
+			onEnvelope: this.handleLiveEnvelope,
+			onHead: this.handleHead
 		});
 		if (result.isOk()) {
 			realtime.unsubscribe = result.value;
@@ -951,6 +1042,10 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			this.recordError('registration', result.error);
 		}
 		return result;
+	}
+
+	private connectUrl(): string {
+		return `${this.config.getUrl(this.config.params).replace(/\/$/, '')}/connect`;
 	}
 
 	// The signal also ends a registration the transport is still retrying after a failed connect.
@@ -974,46 +1069,368 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		if (this.disposed) {
 			return;
 		}
-		if (envelope.changes.length > 0) {
-			this.applyEnvelope(envelope);
-			this.scheduleCachedRuntimeStateSave();
-			this.emit(...this.eventsForEnvelope(envelope));
+		// A positioned envelope without changes is still an entry of the log that the position must pass.
+		if (envelope.changes.length > 0 || envelope.reset || envelope.pos) {
+			this.emit(...this.intake(envelope, 'stream'));
 		}
 		this.emitSignals(envelope);
 	};
 
-	// A read response predates every envelope applied since the read started, so those envelopes are re-applied over it.
-	// Otherwise the read defines the cursor, replacing one restored from cache or a reset that the server cannot replay.
-	private settleRead(liveStart: number, readEnvelope: SyncEnvelope | undefined): void {
-		const live = this.liveDuringReads.slice(liveStart);
-		for (const envelope of live) {
-			this.applyEnvelopeState(envelope);
+	private readonly handleHead = (head: SyncPosition): void => {
+		if (this.disposed) {
+			return;
 		}
-		if (live.length === 0) {
-			this.state.cursor = readEnvelope?.cursor;
+		const stream = this.stream;
+		if (stream.tag === 'unknown') {
+			stream.head = head;
+		} else if (stream.epoch === head[0]) {
+			stream.known = Math.max(stream.known, head[1]);
+			this.streamScheduler.report();
+		} else {
+			this.emit(...this.reset());
+		}
+	};
+
+	// Every envelope the store receives, from the stream or as a write's response, enters here. A positioned envelope of
+	// a stream the store holds a position in applies strictly in position order; every other envelope takes the legacy
+	// path: it applies now and is retained while a read is in flight.
+	private intake(envelope: SyncEnvelope, from: 'stream' | 'response'): StoreEventKey[] {
+		const stream = this.stream;
+		const pos = envelope.pos;
+		const events: StoreEventKey[] = [];
+		try {
+			if (!pos) {
+				if (envelope.reset || envelope.changes.some((change) => change.type === 'reset')) {
+					events.push(...this.reset());
+				} else if (from === 'stream' && stream.tag === 'at') {
+					events.push(...this.downgrade());
+				}
+				events.push(...this.apply(envelope, false));
+			} else if (stream.tag === 'unknown') {
+				events.push(...this.apply(envelope, false));
+			} else if (pos[0] !== stream.epoch) {
+				events.push(...this.reset(), ...this.apply(envelope, false));
+			} else if (pos[1] <= stream.seq) {
+				if (from === 'response' && envelope.sourceMutationId !== undefined) {
+					events.push(...this.settleCommand(envelope.sourceMutationId));
+				}
+			} else {
+				// Beyond the position is debt from the moment it is received, so an application that throws leaves it.
+				stream.known = Math.max(stream.known, pos[1]);
+				if (pos[1] === stream.seq + 1) {
+					// The position moves only past an entry that was applied, so one that throws stays the next expected.
+					for (let next: SyncEnvelope | undefined = envelope; next; next = stream.held.get(stream.seq + 1)) {
+						events.push(...this.apply(next, true));
+						stream.seq += 1;
+						stream.held.delete(stream.seq);
+						stream.asks = 0;
+						this.state.cursor = next.cursor;
+					}
+				} else {
+					if (!stream.held.has(pos[1])) {
+						stream.held.set(pos[1], envelope);
+					}
+					if (stream.held.size > MAX_HELD_ENVELOPES) {
+						stream.held.clear();
+					}
+				}
+			}
+		} finally {
+			this.streamScheduler.report();
+		}
+		return events;
+	}
+
+	// A gap or reset marks the views it affects stale and hands them to the scheduler before anything is emitted, so no
+	// listener can lose that debt. A reset reports at once; a gap reports only when no read is in flight, because that
+	// read's settle re-applies the envelopes received since it started, and the last read's end reports a view still
+	// stale then.
+	private apply(envelope: SyncEnvelope, ordered: boolean): StoreEventKey[] {
+		const duringRead = this.readsInFlight > 0;
+		if (duringRead) {
+			this.retain(envelope);
+		}
+		const outcome = this.applyEnvelopeState(envelope, ordered);
+		if (outcome === 'reset' || (outcome === 'gap' && !duringRead)) {
+			this.repairScheduler.report();
+		}
+		this.scheduleCachedRuntimeStateSave();
+		const events = this.eventsForEnvelope(envelope);
+		if (outcome === 'gap') {
+			events.push('pages');
+		}
+		return events;
+	}
+
+	// A read's answer predates every envelope applied since it started, so those are applied again over it. Retained
+	// history is bounded: beyond the bound it is dropped and the reads in flight run again.
+	private retain(envelope: SyncEnvelope): void {
+		this.liveDuringReads.add(envelope);
+		if (this.liveDuringReads.size > MAX_RETAINED_ENVELOPES) {
+			this.liveDuringReads.clear();
+			this.generation += 1;
 		}
 	}
 
-	private applyEnvelope(envelope: SyncEnvelope): void {
-		if (this.readsInFlight > 0) {
-			this.liveDuringReads.push(envelope);
-		}
-		this.applyEnvelopeState(envelope);
-	}
-
-	private applyEnvelopeState(envelope: SyncEnvelope): void {
+	// Every application of an envelope, including a read's re-application, moves the cursor of an unknown stream to its
+	// own. While a position is held the cursor belongs to it, which only the ordered stream moves.
+	private applyEnvelopeState(envelope: SyncEnvelope, ordered: boolean): EnvelopeOutcome {
 		this.hasData = true;
-		applyOptimisticEnvelope(
+		if (this.stream.tag === 'unknown') {
+			this.state.cursor = envelope.cursor;
+		}
+		const outcome = applyOptimisticEnvelope(
 			this.state,
 			this.localPendingEnvelope(envelope),
 			this.identity,
 			this.pendingCommands,
-			this.activeQuery
+			this.activeQuery,
+			ordered || envelope.pos === undefined
 		);
-		if (needsRepair(activePageMetas(this.state), envelope.reset)) {
-			this.repairRequested = true;
-			this.repair();
+		// Without the stream's order a reset cannot wait for the envelopes of the commands it covers.
+		if (outcome === 'reset' && !ordered) {
+			this.settleAcknowledged();
 		}
+		return outcome;
+	}
+
+	// The commands the server acknowledged are covered by the reads a reset makes the views owe. A command without an
+	// answer stays: its response settles it.
+	private settleAcknowledged(): void {
+		for (const [mutationId, command] of this.pendingCommands) {
+			if (command.state === 'acked_waiting_delta') {
+				this.pendingCommands.delete(mutationId);
+			}
+		}
+		refreshData(this.state, this.identity, this.pendingCommands.values());
+	}
+
+	// An envelope or read without a position cannot be ordered, so the position held is no longer a proof. With envelopes
+	// known to be missing every view is read again, the one a read without a position just installed too: that answer
+	// does not prove it covers them. Without, the reads in flight were asked of the stream that ends here and run again.
+	private downgrade(): StoreEventKey[] {
+		const stream = this.stream;
+		if (stream.tag === 'unknown') {
+			return [];
+		}
+		if (stream.known > stream.seq) {
+			return this.reset();
+		}
+		this.generation += 1;
+		this.stream = { tag: 'unknown', head: undefined };
+		return [];
+	}
+
+	// The stream cannot be trusted any further, so every loaded view is read again; reads in flight run again too. Held
+	// envelopes are discarded: the reads cover them.
+	private reset(): StoreEventKey[] {
+		this.generation += 1;
+		this.stream = { tag: 'unknown', head: undefined };
+		this.settleAcknowledged();
+		resetViews(this.state);
+		this.repairScheduler.report();
+		return [...RESET_EVENTS];
+	}
+
+	// Recovery of a stream that has fallen behind: wait for envelopes that arrive out of order, then ask for a replay
+	// twice, then read every view again. A timer that fires after the stream caught up has nothing to recover and must
+	// not spend the grace of the next gap.
+	private streamPass(): SyncResult<void, SyncError> {
+		const stream = this.stream;
+		if (stream.tag === 'at' && stream.known > stream.seq) {
+			if (stream.asks === 0) {
+				stream.asks = 1;
+			} else if (!(stream.asks <= 2 && this.requestReplay(stream))) {
+				this.emit(...this.reset());
+			}
+		}
+		return ok(undefined);
+	}
+
+	// Registers the scope again from the position the store holds, when it has a registration and the transport can. A
+	// replay may answer at once and move the stream, so the attempt is counted before it is made.
+	private requestReplay(recovery?: Extract<Stream, { tag: 'at' }>): boolean {
+		const transport = this.runtime.transport;
+		if (!this.realtime || !transport.requestReplay) {
+			return false;
+		}
+		if (recovery) {
+			recovery.asks += 1;
+		}
+		transport.requestReplay({
+			connectUrl: this.connectUrl(),
+			managerKey: this.config.key,
+			scope: this.scopeCacheKey
+		});
+		return true;
+	}
+
+	// A read's answer is admitted unless a reset or dropped history came in between, or the stream was established
+	// meanwhile by an answer that does not cover this one, or it belongs to another epoch. A refused read runs again,
+	// at most twice. Admission and installation are one synchronous step: what the answer was admitted against is what
+	// it installs into.
+	private async runRead<TValue>(
+		request: () => Promise<SyncResult<SyncHttpOk<TValue>, SyncError>>,
+		install: (read: SyncHttpOk<TValue>, start: ReadStart) => SyncResult<TValue, SyncError>
+	): Promise<SyncResult<TValue, SyncError>> {
+		for (let reruns = 0; ; reruns += 1) {
+			const start: ReadStart = {
+				generation: this.generation,
+				wasUnknown: this.stream.tag === 'unknown',
+				liveStart: this.liveDuringReads.size
+			};
+			const result = await request();
+			if (result.isErr()) {
+				return result;
+			}
+			if (this.admits(start, result.value.envelope?.pos)) {
+				return install(result.value, start);
+			}
+			if (reruns === MAX_READ_RERUNS) {
+				return err('conflict', 'The stream changed while the read ran.');
+			}
+		}
+	}
+
+	private admits(start: ReadStart, pos: SyncPosition | undefined): boolean {
+		const stream = this.stream;
+		if (start.generation !== this.generation) {
+			return false;
+		}
+		if (stream.tag === 'unknown') {
+			return true;
+		}
+		if (start.wasUnknown) {
+			return pos !== undefined && pos[0] === stream.epoch && pos[1] >= stream.base;
+		}
+		if (pos !== undefined && pos[0] !== stream.epoch) {
+			this.emit(...this.reset());
+			return false;
+		}
+		return true;
+	}
+
+	// The answer of an admitted read is installed. It predates every envelope applied since the read started, so those
+	// are applied again over it; with a position that is only the envelopes after it. A first read of an unknown stream
+	// establishes the position its answer holds.
+	private settleRead(
+		start: ReadStart,
+		readEnvelope: SyncEnvelope | undefined,
+		continuation: boolean,
+		view: ViewRef
+	): StoreEventKey[] {
+		const stream = this.stream;
+		const pos = readEnvelope?.pos;
+		const journal = [...this.liveDuringReads];
+		const retained = journal.slice(start.liveStart);
+		const events: StoreEventKey[] = [];
+		if (pos && stream.tag === 'at') {
+			stream.known = Math.max(stream.known, pos[1]);
+			// Everything the ordered stream applied after the answer's position, whenever the store first received it.
+			const ordered = journal
+				.filter(
+					(e) =>
+						e.pos !== undefined && e.pos[0] === stream.epoch && e.pos[1] > pos[1] && e.pos[1] <= stream.seq
+				)
+				.sort(bySeq);
+			// Envelopes without a position keep their arrival order, after the ordered ones, as `establish` does.
+			this.reapply([...ordered, ...retained.filter((e) => e.pos === undefined)], events);
+		} else if (pos && !continuation) {
+			this.establish(retained, readEnvelope?.cursor, pos, view, events);
+		} else {
+			// An answer without a position proves none, so a position held is given up before it settles as it did before.
+			events.push(...this.downgrade());
+			this.reapply(retained, events);
+			if (retained.length === 0) {
+				this.state.cursor = readEnvelope?.cursor;
+			}
+		}
+		// What the answer showed to exist, or a head received before it, may be beyond what the stream delivered.
+		this.streamScheduler.report();
+		return events;
+	}
+
+	private reapply(envelopes: readonly SyncEnvelope[], events: StoreEventKey[]): void {
+		const ordered = this.stream.tag === 'at';
+		let staleViews = false;
+		for (const envelope of envelopes) {
+			if (this.applyEnvelopeState(envelope, ordered) !== 'applied') {
+				staleViews = true;
+			}
+		}
+		if (staleViews) {
+			events.push('pages');
+		}
+	}
+
+	private establish(
+		retained: readonly SyncEnvelope[],
+		cursor: string | undefined,
+		[epoch, seq]: SyncPosition,
+		view: ViewRef,
+		events: StoreEventKey[]
+	): void {
+		events.push(...markViewsStale(this.state, view));
+		const head = this.enterStream([epoch, seq]);
+		this.state.cursor = cursor;
+		const positioned = retained.filter((held) => held.pos?.[0] === epoch && held.pos[1] > seq);
+		for (const envelope of positioned.sort(bySeq)) {
+			events.push(...this.intake(envelope, 'stream'));
+		}
+		this.reapply(
+			retained.filter((held) => held.pos === undefined),
+			events
+		);
+		events.push(...this.joinStream(head));
+	}
+
+	// The store now holds a position, read or restored. The head it remembered while it held none is answered by
+	// `joinStream`, once whatever else the position brings has been applied.
+	private enterStream([epoch, seq]: SyncPosition): SyncPosition | undefined {
+		const head = this.stream.tag === 'unknown' ? this.stream.head : undefined;
+		this.stream = { tag: 'at', epoch, seq, base: seq, known: seq, held: new Map(), asks: 0 };
+		return head;
+	}
+
+	// After a position is taken, from a read or a snapshot: a head remembered before it raises what is known, or, from
+	// another epoch, resets. The registration may predate the position, so it asks again from it. Both debts, stale views
+	// and a stream that is behind, are reported.
+	private joinStream(head: SyncPosition | undefined): StoreEventKey[] {
+		const stream = this.stream;
+		if (stream.tag === 'unknown') {
+			return [];
+		}
+		if (head) {
+			if (head[0] !== stream.epoch) {
+				return this.reset();
+			}
+			stream.known = Math.max(stream.known, head[1]);
+		}
+		this.requestReplay();
+		this.repairScheduler.report();
+		this.streamScheduler.report();
+		return [];
+	}
+
+	// A write's response acknowledges the command if it is still pending; a command its own envelope already settled
+	// is not brought back.
+	private settleResponse(mutationId: string, envelope: SyncEnvelope | undefined): StoreEventKey[] {
+		const command = this.pendingCommands.get(mutationId);
+		if (!command) {
+			return [];
+		}
+		if (!envelope) {
+			return this.settleCommand(mutationId);
+		}
+		this.pendingCommands.set(mutationId, ackPendingCommand(command));
+		return this.intake(this.writeResponseEnvelope(envelope, mutationId), 'response');
+	}
+
+	private settleCommand(mutationId: string): StoreEventKey[] {
+		const method = this.pendingCommands.get(mutationId)?.method;
+		this.pendingCommands.delete(mutationId);
+		refreshData(this.state, this.identity, this.pendingCommands.values());
+		return method === undefined ? [] : this.writeOptimisticEvents(method);
 	}
 
 	private localPendingEnvelope(envelope: SyncEnvelope): SyncEnvelope {
@@ -1055,47 +1472,64 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		if (this.disposed) {
 			return;
 		}
-		this.cacheSaveRequested = true;
+		this.cacheDirty = true;
 		if (this.cacheSaveInFlight || this.cacheSaveTimer) {
 			return;
 		}
-		this.cacheSaveTimer = setTimeout(() => {
-			this.runScheduledCachedRuntimeStateSave().catch((cause) =>
-				this.recordError('cache', toStoreSyncError(cause))
-			);
-		}, CACHE_SAVE_DELAY_MS);
+		this.cacheSaveTimer = setTimeout(this.flushScheduledCachedRuntimeStateSave, CACHE_SAVE_DELAY_MS);
 	}
 
+	// A snapshot is written only while no view is stale, so its cursor never lies past data that still needs repair.
 	private async runScheduledCachedRuntimeStateSave(): Promise<void> {
 		clearTimeout(this.cacheSaveTimer);
 		this.cacheSaveTimer = undefined;
-		if (this.disposed || this.cacheSaveInFlight || !this.cacheSaveRequested) {
+		if (this.cacheSaveInFlight || !this.cacheDirty || hasStaleView(this.state)) {
 			return;
 		}
-		this.cacheSaveRequested = false;
+		this.cacheDirty = false;
 		this.cacheSaveInFlight = true;
+		let failure: SyncError | undefined;
 		try {
 			await this.saveCachedState();
+		} catch (cause) {
+			failure = toStoreSyncError(cause);
+		}
+		// Bookkeeping settles before listeners are notified, so a throwing listener cannot leave the save in flight.
+		const newerState = this.cacheDirty;
+		this.cacheSaveInFlight = false;
+		if (!newerState) {
+			// The next change, or disposal, writes the same state again.
+			this.cacheDirty = failure !== undefined;
+		} else if (!this.disposed) {
+			this.scheduleCachedRuntimeStateSave();
+		}
+		if (failure) {
+			this.recordError('cache', failure);
+		} else {
 			this.clearError('cache');
-		} finally {
-			this.cacheSaveInFlight = false;
-			if (this.cacheSaveRequested && !this.disposed) {
-				this.scheduleCachedRuntimeStateSave();
-			}
+		}
+		// A disposed store has no later timer, so a change made during the save is written now.
+		if (newerState && this.disposed) {
+			await this.runScheduledCachedRuntimeStateSave();
 		}
 	}
 
-	private flushScheduledCachedRuntimeStateSave(): void {
-		this.cacheSaveRequested = true;
+	// Only a change not yet saved is written; a save in flight writes its own change when it ends.
+	private readonly flushScheduledCachedRuntimeStateSave = (): void => {
 		this.runScheduledCachedRuntimeStateSave().catch((cause) => this.recordError('cache', toStoreSyncError(cause)));
-	}
+	};
 
 	private async saveCachedState(): Promise<void> {
 		const ttlMs = this.cacheTtlMs();
 		await this.globalCache.adapter.set(this.cacheKey, {
-			value: captureOptimisticState(this.state),
+			value: captureOptimisticState(this.state, this.position()),
 			expiry: this.runtime.now() + ttlMs
 		});
+	}
+
+	// The position the cursor belongs to, while the store holds one.
+	private position(): SyncPosition | undefined {
+		return this.stream.tag === 'at' ? [this.stream.epoch, this.stream.seq] : undefined;
 	}
 
 	// Each origin owns one slot. The store error is the most recent unresolved read, cache or registration failure, which
@@ -1150,44 +1584,38 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 		this.emit('hydrating');
 	}
 
-	private writeOptimisticEvents(method: 'add' | 'mutate' | 'delete'): readonly StoreEventKey[] {
+	private writeOptimisticEvents(method: 'add' | 'mutate' | 'delete'): StoreEventKey[] {
 		if (method === 'add') {
 			return ['items', 'pending'];
 		}
 		return ['data', 'items', 'pending'];
 	}
 
-	private eventsForEnvelope(envelope: SyncEnvelope): readonly StoreEventKey[] {
+	// The events an envelope publishes; `emit` publishes each once.
+	private eventsForEnvelope(envelope: SyncEnvelope): StoreEventKey[] {
 		const events: StoreEventKey[] = [];
 		for (const syncChange of envelope.changes) {
-			if (syncChange.type === 'pageLoaded') {
-				pushEvent(events, 'items');
-				pushEvent(events, 'listMeta');
-				pushEvent(events, 'pages');
-				continue;
+			switch (syncChange.type) {
+				case 'pageLoaded':
+					events.push('items', 'listMeta', 'pages');
+					break;
+				case 'itemAdded':
+					events.push('items', 'pages');
+					break;
+				case 'itemUpdated':
+				case 'itemDeleted':
+					events.push('data', 'items');
+					break;
+				case 'reset':
+					events.push(...RESET_EVENTS);
+					break;
 			}
-			if (syncChange.type === 'itemAdded') {
-				pushEvent(events, 'items');
-				pushEvent(events, 'pages');
-				continue;
-			}
-			if (syncChange.type === 'itemUpdated') {
-				pushEvent(events, 'data');
-				pushEvent(events, 'items');
-				continue;
-			}
-			if (syncChange.type === 'itemDeleted') {
-				pushEvent(events, 'data');
-				pushEvent(events, 'items');
-				continue;
-			}
-			pushEvent(events, 'data');
-			pushEvent(events, 'items');
-			pushEvent(events, 'pages');
-			pushEvent(events, 'pending');
+		}
+		if (envelope.reset) {
+			events.push(...RESET_EVENTS);
 		}
 		if (envelope.sourceMutationId) {
-			pushEvent(events, 'pending');
+			events.push('pending');
 		}
 		return events;
 	}
@@ -1207,7 +1635,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 					subscriber(snapshot);
 				}
 			}
-			for (const event of events) {
+			for (const event of new Set(events)) {
 				this.emitEvent(event);
 			}
 		});
@@ -1302,7 +1730,7 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 			items: () => this.itemsForList(query),
 			meta: () => metaForQueryFamily(this.state, query),
 			pages: () => pagesForQueryFamily(this.state, query),
-			refresh: () => this.requestPage(query, query, false),
+			refresh: () => this.requestPage(query, undefined, false),
 			loadMore: () => this.loadMore(query)
 		};
 	}
@@ -1329,10 +1757,8 @@ export class ClientStoreCore<TManager extends ManagerTypeShape> {
 	}
 }
 
-function pushEvent(events: StoreEventKey[], event: StoreEventKey): void {
-	if (!events.includes(event)) {
-		events.push(event);
-	}
+function bySeq(left: SyncEnvelope, right: SyncEnvelope): number {
+	return (left.pos?.[1] ?? 0) - (right.pos?.[1] ?? 0);
 }
 
 function toStoreSyncError(cause: unknown): SyncError {

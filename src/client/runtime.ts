@@ -2,22 +2,24 @@ import { isFiniteNumber, isRecord, isString } from '../shared/guards.ts';
 import {
 	isSyncHttpResult,
 	normalizeSyncError,
+	type ResetManifest,
 	type SyncEnvelope,
 	type SyncError,
-	type SyncHttpOk
+	type SyncHttpOk,
+	type SyncPosition
 } from '../shared/index.ts';
-import { MAX_BATCH_CONNECTS, syncErrorCodeFromHttpStatus } from '../shared/protocol.ts';
+import { waitUnlessAborted } from '../shared/order.ts';
+import { isSyncPosition, MAX_BATCH_CONNECTS, syncErrorCodeFromHttpStatus } from '../shared/protocol.ts';
 import { err, ok } from '../shared/result.ts';
 import type { SyncResult } from '../shared/result.ts';
 import {
-	MAX_CHUNKED_SYNC_BYTES,
 	MAX_SSE_FRAME_BYTES,
 	parseSseEvent,
 	parseSyncEnvelopeChunkJson,
 	parseSyncEnvelopeJson,
 	type SyncEnvelopeChunk
 } from '../shared/sse.ts';
-import type { CacheAdapter, RuntimeTransport, SyncCacheConfiguration, SyncRuntime } from './types.ts';
+import type { RuntimeTransport, SubscriptionIdentity, SyncCacheConfiguration, SyncRuntime } from './types.ts';
 
 export interface CreateRuntimeOptions {
 	readonly fetch?: typeof fetch;
@@ -39,40 +41,130 @@ interface RuntimeTransportWithDispose extends RuntimeTransport {
 	dispose?(): void;
 }
 
+type SubscribeOptions = Parameters<RuntimeTransport['subscribe']>[0];
+
+// One subscribe() call's place in an entry. Subscribers are keyed by their envelope handler, so a store's retried
+// registration replaces its earlier lease instead of adding a second subscriber.
+interface SubscriberLease extends Pick<
+	SubscribeOptions,
+	'onEnvelope' | 'onReconnect' | 'onRegistered' | 'onHead' | 'getCursor' | 'getPosition'
+> {
+	detach(): void;
+}
+
+// What the entry registered with: the cursor it replays from and, when a subscriber held a position, that position (the
+// lowest of its epoch among the subscribers).
+interface RegistrationPlan {
+	readonly cursor: string | undefined;
+	readonly position: SyncPosition | undefined;
+}
+
+// One registration effort of an entry, from its first request to the answer that settles it. A demand that arrives
+// while its requests are in flight sets `again`: the effort builds and sends once more before it settles.
+interface Round {
+	controller: AbortController;
+	again: boolean;
+	readonly result: Promise<SyncResult<void, SyncError>>;
+	settle(this: void, result: SyncResult<void, SyncError>): void;
+}
+
+// The registration of an entry, whole: `queued` has not built its plan yet (the round reads the subscribers when it
+// builds, which answers every demand made before that), `planned` has its plan captured and not yet sent (a demand then
+// needs one more request), `sent` has it in flight, `confirmed` was answered, and `retrying` failed and waits for its
+// timer (the request that follows reads the subscribers when it builds).
+type Registration =
+	| { readonly tag: 'idle' }
+	| { readonly tag: 'queued'; readonly round: Round }
+	| { readonly tag: 'planned'; readonly round: Round; readonly planned: PlannedRegistration }
+	| {
+			readonly tag: 'sent';
+			readonly round: Round;
+			readonly plan: RegistrationPlan;
+			// The subscribers the registration does not serve; each is told to read again once the request is confirmed.
+			readonly refresh: Set<SubscriberLease>;
+	  }
+	| { readonly tag: 'confirmed'; readonly plan: RegistrationPlan }
+	| { readonly tag: 'retrying'; readonly timer: ReturnType<typeof setTimeout> };
+
+// What the server announces about a scope: its newest position.
+interface SyncHead {
+	readonly managerKey: string;
+	readonly scope: string;
+	readonly pos: SyncPosition;
+}
+
+// The one entry of a (manager key, requested scope, connect url): every subscriber of that scope shares it, and it
+// holds one registration with the server, under the holder id `id`.
 interface LogicalSubscription {
 	readonly id: string;
-	requests: number;
-	sent: boolean;
 	readonly key: string;
+	requests: number;
+	// Whether the server holds a registration of the entry that a release must remove.
+	held: boolean;
 	readonly connectUrl: string;
 	readonly managerKey: string;
-	readonly subscribers: Set<(envelope: SyncEnvelope) => void>;
-	readonly reconnectHydrators: Set<() => void>;
-	readonly registeredListeners: Set<() => void>;
+	readonly subscribers: Map<SubscribeOptions['onEnvelope'], SubscriberLease>;
+	registration: Registration;
+	// What the entry covers, for deciding whether a joiner is served by its registration. The highest position delivered
+	// per epoch (a duplicate or older envelope never lowers it, and a new registration only raises it), and, for
+	// envelopes without a position, the cursor of the last one in arrival order, starting from the registration's.
+	readonly positions: Map<string, number>;
+	lastCursor: string | undefined;
+	// The cursors the server refused to continue from (a retention gap named them): a subscriber that still reports one
+	// neither decides a registration nor fits it. Only cursors a current subscriber reports are kept.
+	readonly refused: Set<string>;
+	// The cursors of the registrations that left a subscriber unserved: a subscriber that still reports one names the
+	// epoch only when no other can. The subscriber that was told to read again decides the next registration, so one
+	// that holds an epoch the server no longer has cannot decide every time. Only cursors a subscriber reports are kept.
+	readonly passed: Set<string>;
+	// The scope the server confirmed (the requested one until then); envelopes are routed by it.
 	scope: string;
 	scopeConfirmed: boolean;
-	pending: SyncEnvelope[];
-	registrationRevision: number;
+	// Envelopes received before the server confirms the scope; 'overflowed' once more arrived than the buffer holds.
+	pending: SyncEnvelope[] | 'overflowed';
+	// The newest head per scope received before the server confirms the scope; delivered at confirmation.
+	readonly heads: Map<string, SyncPosition>;
 	retryAttempt: number;
-	retryTimer?: ReturnType<typeof setTimeout>;
-	getCursor?(this: void): string | undefined;
-	promise?: Promise<SyncResult<void, SyncError>>;
-	connectAbort?: AbortController;
 }
+
+// An entry waiting for the next flush, which builds its registration from the subscribers it holds then.
+type ConnectResult = SyncResult<SyncHttpOk<{ readonly scope?: unknown }>, SyncError>;
 
 interface QueuedConnect {
 	readonly entry: LogicalSubscription;
-	readonly url: string;
+	readonly round: Round;
 	readonly signal: AbortSignal;
-	resolve(this: void, response: Response): void;
+	resolve(this: void, result: ConnectResult): void;
 	reject(this: void, cause: unknown): void;
 }
 
-interface PendingSyncEnvelopeChunks {
+interface BatchedConnect extends Pick<QueuedConnect, 'entry' | 'resolve' | 'reject'> {
+	readonly path: string;
+}
+
+// The chunks of the one envelope being assembled, with the characters they hold so far.
+interface ChunkSet {
+	readonly id: string;
 	readonly chunks: string[];
 	readonly total: number;
 	readonly totalBytes: number;
 	received: number;
+	chars: number;
+}
+
+// This tab's attempt to own the shared stream. Everything that belongs to it lives here, so a continuation that
+// outlived its attempt can only reach its own members: it re-checks `this.attempt === attempt` after each callback or
+// await and acts on nothing of the attempt that replaced it.
+interface OwnershipAttempt {
+	// Settles once the attempt knows whether this tab streams (after its first stream attempt, when another tab owns
+	// it, or when the attempt ends); registrations wait for it.
+	readonly gate: Promise<void>;
+	openGate(this: void): void;
+	// The stream request in flight or open, and the relay that shares it with the other tabs.
+	controller?: AbortController;
+	broadcast?: BroadcastChannel;
+	// Ends the Web Lock the attempt holds.
+	releaseLock?: () => void;
 }
 
 const TRANSPORT_ID_STORAGE_KEY = 'sync-resource:transport-id';
@@ -85,10 +177,7 @@ const MAX_STREAM_RECONNECT_MS = 60_000;
 const MAX_REGISTRATION_RETRY_MS = 30_000;
 const BROADCAST_CHANNEL = 'sync-resource:v2:transport';
 const CACHE_SWEEP_DELAY_MS = 60_000;
-const CACHE_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const CACHE_SWEEP_KEY = 'sync-resource:cache-sweep';
 const LOCK_NAME = 'sync-resource:transport';
-const MAX_PENDING_SYNC_CHUNKS = 32;
 const MAX_PENDING_SCOPE_ENVELOPES = 256;
 const sseTextEncoder = new TextEncoder();
 function backoffDelay(attempt: number, maxMs: number): number {
@@ -128,6 +217,7 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 	private transportId: string;
 	private readonly clientId: string;
 	private readonly subscriptions = new Map<string, LogicalSubscription>();
+	// Closed entries whose registration request is still in flight: a late answer must not recreate a holder.
 	private readonly retired = new Set<LogicalSubscription>();
 	private queuedConnects: QueuedConnect[] = [];
 	private queuedReleases: string[] = [];
@@ -140,17 +230,14 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 	private registrationHoldTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly tabId: string;
 	private readonly createId: (prefix: string) => string;
-	private started = false;
+	// The live ownership attempt; callbacks of an attempt that ended act on nothing.
+	private attempt: OwnershipAttempt | undefined;
 	private disposed = false;
 	private isOwner = false;
-	private streamAbort: AbortController | undefined;
-	private streamAttempted: Promise<void> = Promise.resolve();
-	private settleStreamAttempt: () => void = () => {};
+
 	private reconnectAttempt = 0;
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	private ownerHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
-	private broadcast: BroadcastChannel | undefined;
-	private releaseOwnerLock: (() => void) | undefined;
 
 	constructor(
 		fetchImpl: typeof fetch,
@@ -172,58 +259,87 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		this.transportId = createId('transport');
 	}
 
-	async subscribe(options: Parameters<RuntimeTransport['subscribe']>[0]): Promise<SyncResult<() => void, SyncError>> {
-		const { connectUrl, managerKey, scope } = options;
-		const key = `${managerKey}:${scope}:${connectUrl}`;
-		const entry = this.getOrCreateSubscription(key, {
+	async subscribe(options: SubscribeOptions): Promise<SyncResult<() => void, SyncError>> {
+		// The caller's object is read once, here; nothing below reads it again.
+		const {
 			connectUrl,
 			managerKey,
 			scope,
-			getCursor: options.getCursor
-		});
-		entry.subscribers.add(options.onEnvelope);
-		if (options.onReconnect) {
-			entry.reconnectHydrators.add(options.onReconnect);
+			signal,
+			getCursor,
+			getPosition,
+			onEnvelope,
+			onReconnect,
+			onRegistered,
+			onHead
+		} = options;
+		if (signal.aborted) {
+			return subscriptionAborted();
 		}
-		if (options.onRegistered) {
-			entry.registeredListeners.add(options.onRegistered);
-		}
-		this.start();
-
-		let settleCallerAbort: (() => void) | undefined;
-		const callerAbort = new Promise<SyncResult<void, SyncError>>((resolve) => {
-			settleCallerAbort = () => resolve(err('aborted', 'Realtime subscription was aborted.'));
-		});
-		const abort = () => {
-			this.unsubscribe(entry, options);
-			settleCallerAbort?.();
+		// Caller callbacks run before anything is installed; an abort they cause answers aborted.
+		const cursor = getCursor?.();
+		const position = getPosition?.();
+		const key = subscriptionKey({ managerKey, scope, connectUrl });
+		const joined = this.subscriptions.get(key);
+		const entry: LogicalSubscription = joined ?? {
+			id: this.createId('subscription'),
+			key,
+			requests: 0,
+			held: false,
+			connectUrl,
+			managerKey,
+			registration: { tag: 'idle' },
+			positions: new Map(),
+			lastCursor: undefined,
+			refused: new Set(),
+			passed: new Set(),
+			scope,
+			scopeConfirmed: false,
+			pending: [],
+			heads: new Map(),
+			retryAttempt: 0,
+			subscribers: new Map<SubscribeOptions['onEnvelope'], SubscriberLease>()
 		};
-		options.signal.addEventListener('abort', abort, { once: true });
-		if (options.signal.aborted) {
-			abort();
-			options.signal.removeEventListener('abort', abort);
-			return err('aborted', 'Realtime subscription was aborted.');
+		if (signal.aborted) {
+			return subscriptionAborted();
+		}
+		this.subscriptions.set(key, entry);
+		const unsubscribe = () => this.unsubscribe(entry, lease);
+		const lease: SubscriberLease = {
+			onEnvelope,
+			onReconnect,
+			onRegistered,
+			onHead,
+			getCursor,
+			getPosition,
+			detach: () => signal.removeEventListener('abort', unsubscribe)
+		};
+		// The installed subscriber lives until its signal aborts or a same-handler subscribe() replaces it.
+		entry.subscribers.get(onEnvelope)?.detach();
+		entry.subscribers.set(onEnvelope, lease);
+		// Armed before the transport starts: a fetch may abort the signal synchronously, and that removes the lease.
+		signal.addEventListener('abort', unsubscribe, { once: true });
+		this.start();
+		if (signal.aborted) {
+			return subscriptionAborted();
+		}
+		if (joined) {
+			this.admitJoiner(entry, lease, cursor, position);
 		}
 
-		const ready = await Promise.race([this.ensureLogicalSubscription(entry), callerAbort]);
-		if (options.signal.aborted) {
-			options.signal.removeEventListener('abort', abort);
-			this.unsubscribe(entry, options);
-			return err('aborted', 'Realtime subscription was aborted.');
+		const ready = await waitUnlessAborted(this.registered(entry), signal);
+		// An abort removes the installed subscriber through its own listener, unless a replacement already owns it.
+		if (!ready || signal.aborted) {
+			return subscriptionAborted();
 		}
-		if (ready.isErr()) {
-			// A failed registration keeps its subscriber so the transport retries it; the store's abort signal removes it.
-			if (ready.error.code === 'aborted') {
-				options.signal.removeEventListener('abort', abort);
-				this.unsubscribe(entry, options);
-			}
-			return ready;
+		if (ready.isOk()) {
+			return ok(unsubscribe);
 		}
-
-		return ok(() => {
-			options.signal.removeEventListener('abort', abort);
-			this.unsubscribe(entry, options);
-		});
+		// A failed registration keeps its subscriber so the transport retries it; the store's abort signal removes it.
+		if (ready.error.code === 'aborted') {
+			unsubscribe();
+		}
+		return ready;
 	}
 
 	dispose(): void {
@@ -232,174 +348,276 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		}
 		this.releaseOnExit();
 		this.disposed = true;
-		this.settleStreamAttempt();
 		clearTimeout(this.registrationHoldTimer);
-		this.stopStream();
+		this.endAttempt();
 		for (const entry of this.subscriptions.values()) {
 			if (entry.requests > 0) {
 				this.retired.add(entry);
 			}
-			entry.connectAbort?.abort();
-			clearTimeout(entry.retryTimer);
+			cancelRegistration(entry);
+			for (const lease of entry.subscribers.values()) {
+				lease.detach();
+			}
 		}
 		this.subscriptions.clear();
 		this.flushConnects();
 	}
 
-	private getOrCreateSubscription(
-		key: string,
-		options: {
-			readonly connectUrl: string;
-			readonly managerKey: string;
-			readonly scope: string;
-			getCursor?(this: void): string | undefined;
+	// Registers the scope again from its subscribers' lowest position. Safe to call at any time: a request that arrives
+	// while one is in flight is never dropped, and one that arrives before the next registration is built is covered
+	// by it.
+	requestReplay(subscription: SubscriptionIdentity): void {
+		const entry = this.subscriptions.get(subscriptionKey(subscription));
+		if (entry) {
+			this.demandRegistration(entry);
 		}
-	): LogicalSubscription {
-		const existing = this.subscriptions.get(key);
-		if (existing) {
-			existing.getCursor = options.getCursor;
-			return existing;
-		}
-		const entry: LogicalSubscription = {
-			id: this.createId('subscription'),
-			requests: 0,
-			sent: false,
-			key,
-			connectUrl: options.connectUrl,
-			managerKey: options.managerKey,
-			scope: options.scope,
-			scopeConfirmed: false,
-			pending: [],
-			registrationRevision: 0,
-			retryAttempt: 0,
-			subscribers: new Set<(envelope: SyncEnvelope) => void>(),
-			reconnectHydrators: new Set<() => void>(),
-			registeredListeners: new Set<() => void>(),
-			getCursor: options.getCursor
-		};
-		this.subscriptions.set(key, entry);
-		return entry;
 	}
 
-	private async ensureLogicalSubscription(entry: LogicalSubscription): Promise<SyncResult<void, SyncError>> {
-		if (entry.promise) {
-			return entry.promise;
-		}
+	private isActive(entry: LogicalSubscription): boolean {
+		return this.subscriptions.get(entry.key) === entry;
+	}
 
-		clearTimeout(entry.retryTimer);
-		const promise = this.runLogicalSubscription(entry).then((result) => {
-			if (entry.promise === promise && this.subscriptions.get(entry.key) === entry) {
-				if (result.isOk()) {
-					entry.retryAttempt = 0;
-					for (const listener of entry.registeredListeners) {
-						listener();
-					}
-				} else {
-					entry.promise = undefined;
-					if (result.error.code !== 'aborted') {
-						entry.retryTimer = setTimeout(
-							() => this.ensureLogicalSubscription(entry),
-							backoffDelay(entry.retryAttempt++, MAX_REGISTRATION_RETRY_MS)
-						);
-					}
-				}
+	private isLive(entry: LogicalSubscription): boolean {
+		return !this.disposed && this.isActive(entry);
+	}
+
+	// A joiner the registration does not serve is told to read again, once the request that is in flight is confirmed;
+	// one that is served but holds a lower position than the entry delivered needs the entry to register once more
+	// from it.
+	private admitJoiner(
+		entry: LogicalSubscription,
+		lease: SubscriberLease,
+		cursor: string | undefined,
+		position: SyncPosition | undefined
+	): void {
+		const { registration } = entry;
+		if (registration.tag === 'planned') {
+			// Its plan was captured without this joiner: one more request reads it.
+			registration.round.again = true;
+			return;
+		}
+		if (registration.tag !== 'sent' && registration.tag !== 'confirmed') {
+			return;
+		}
+		// A registration whose own cursor the server refused replayed nothing, so it proves nothing about a joiner.
+		const { plan } = registration;
+		const refused =
+			cursor !== undefined &&
+			(entry.refused.has(cursor) || (plan.cursor !== undefined && entry.refused.has(plan.cursor)));
+		if (refused || !fits(plan.position?.[0], entry.lastCursor, cursor, position)) {
+			if (registration.tag === 'sent') {
+				registration.refresh.add(lease);
+			} else {
+				notify(() => lease.onEnvelope(resetEnvelope(entry)));
 			}
-			return result;
+		} else if (position && position[1] < (entry.positions.get(position[0]) ?? 0)) {
+			this.demandRegistration(entry);
+		}
+	}
+
+	private demandRegistration(entry: LogicalSubscription): void {
+		const { registration } = entry;
+		switch (registration.tag) {
+			// Reading the subscribers clears the mark, so only a demand made while or after they are read costs a request.
+			case 'queued':
+			case 'planned':
+			case 'sent':
+				registration.round.again = true;
+				break;
+			case 'idle':
+			case 'confirmed':
+				this.startRegistration(entry);
+		}
+	}
+
+	// Starts a registration nobody awaits. It settles with a result and never rejects, so the handler only ends the chain.
+	private startRegistration(entry: LogicalSubscription): void {
+		this.register(entry).catch(() => undefined);
+	}
+
+	// The result of the entry's registration: the answer that confirmed it, or else that of the round in flight or of one
+	// that starts now.
+	private registered(entry: LogicalSubscription): Promise<SyncResult<void, SyncError>> {
+		return entry.registration.tag === 'confirmed' ? Promise.resolve(ok(undefined)) : this.register(entry);
+	}
+
+	private register(entry: LogicalSubscription): Promise<SyncResult<void, SyncError>> {
+		const { registration } = entry;
+		switch (registration.tag) {
+			case 'queued':
+			case 'planned':
+			case 'sent':
+				return registration.round.result;
+			case 'retrying':
+				clearTimeout(registration.timer);
+		}
+		let settle: Round['settle'] = () => {};
+		const result = new Promise<SyncResult<void, SyncError>>((resolve) => {
+			settle = resolve;
 		});
-		entry.promise = promise;
-		return entry.promise;
+		const round: Round = { controller: new AbortController(), again: false, result, settle };
+		this.runRound(entry, round).catch((cause) =>
+			round.settle(err('internal', cause instanceof Error ? cause.message : String(cause), { cause }))
+		);
+		return result;
 	}
 
-	private async runLogicalSubscription(entry: LogicalSubscription): Promise<SyncResult<void, SyncError>> {
-		while (!this.disposed && this.subscriptions.get(entry.key) === entry && entry.subscribers.size > 0) {
+	// Sends the entry's registration until no demand is left, then records how it ended. A failed round is retried with
+	// backoff, which builds from the subscribers as well.
+	private async runRound(entry: LogicalSubscription, round: Round): Promise<void> {
+		let result: SyncResult<void, SyncError> = subscriptionAborted();
+		while (this.isLive(entry)) {
+			round.again = false;
+			round.controller = new AbortController();
 			entry.pending = [];
-			const revision = entry.registrationRevision;
-			const controller = new AbortController();
-			entry.connectAbort = controller;
-			const result = await new Promise<SyncResult<void, SyncError>>((resolve) => {
-				let settled = false;
-				let timedOut = false;
-				function finish(next: SyncResult<void, SyncError>): void {
-					if (settled) {
-						return;
-					}
-					settled = true;
-					clearTimeout(timeout);
-					controller.signal.removeEventListener('abort', handleAbort);
-					resolve(next);
-				}
-				function handleAbort(): void {
-					finish(
-						timedOut
-							? err('timeout', 'Realtime subscription timed out.')
-							: err('aborted', 'Realtime subscription was aborted.')
-					);
-				}
-				controller.signal.addEventListener('abort', handleAbort, { once: true });
-				const timeout = setTimeout(() => {
-					timedOut = true;
-					controller.abort();
-				}, LOGICAL_CONNECT_TIMEOUT_MS);
-				this.connectLogicalSubscription(entry, controller.signal).then(finish);
-			});
-			if (entry.connectAbort === controller) {
-				entry.connectAbort = undefined;
+			entry.registration = { tag: 'queued', round };
+			result = await this.sendRound(entry, round);
+			if (result.isOk()) {
+				this.resetUnservedSubscribers(entry);
 			}
-			if (this.disposed || this.subscriptions.get(entry.key) !== entry || entry.subscribers.size === 0) {
-				return err('aborted', 'Realtime subscription was aborted.');
+			// A physical reconnect aborts its request, and a demand that arrived after the request was built needs another
+			// one. A request that failed waits for its backoff instead: the retry reads the subscribers when it builds.
+			if (!round.again || !this.isLive(entry) || (result.isErr() && result.error.code !== 'aborted')) {
+				break;
 			}
-			if (entry.registrationRevision !== revision) {
-				continue;
-			}
-			return result;
 		}
-		return err('aborted', 'Realtime subscription was aborted.');
+		if (!this.isLive(entry)) {
+			round.settle(subscriptionAborted());
+			return;
+		}
+		const { registration } = entry;
+		if (result.isOk() && registration.tag === 'sent') {
+			entry.registration = { tag: 'confirmed', plan: registration.plan };
+			entry.retryAttempt = 0;
+			const head = entry.heads.get(entry.scope);
+			entry.heads.clear();
+			if (head) {
+				for (const lease of entry.subscribers.values()) {
+					notify(() => lease.onHead?.(head));
+				}
+			}
+			for (const lease of entry.subscribers.values()) {
+				notify(() => lease.onRegistered?.());
+			}
+		} else if (result.isErr() && result.error.code !== 'aborted') {
+			entry.registration = {
+				tag: 'retrying',
+				timer: setTimeout(
+					() => this.startRegistration(entry),
+					backoffDelay(entry.retryAttempt++, MAX_REGISTRATION_RETRY_MS)
+				)
+			};
+		} else {
+			entry.registration = { tag: 'idle' };
+		}
+		round.settle(result);
+	}
+
+	// The request is confirmed: the subscribers it does not serve that are still installed read everything again.
+	private resetUnservedSubscribers(entry: LogicalSubscription): void {
+		const { registration } = entry;
+		if (registration.tag !== 'sent') {
+			return;
+		}
+		if (registration.refresh.size > 0 && registration.plan.cursor !== undefined) {
+			entry.passed.add(registration.plan.cursor);
+		}
+		for (const lease of registration.refresh) {
+			if (entry.subscribers.get(lease.onEnvelope) === lease) {
+				notify(() => lease.onEnvelope(resetEnvelope(entry)));
+			}
+		}
+	}
+
+	// One request of the round, ended by its answer, its abort or its timeout.
+	private sendRound(entry: LogicalSubscription, round: Round): Promise<SyncResult<void, SyncError>> {
+		const { controller } = round;
+		const timeoutError = err('timeout', 'Realtime subscription timed out.');
+		const timer = setTimeout(() => controller.abort(timeoutError), LOGICAL_CONNECT_TIMEOUT_MS);
+		return waitUnlessAborted(this.connectLogicalSubscription(entry, round, controller.signal), controller.signal)
+			.then(
+				(result) => result ?? (controller.signal.reason === timeoutError ? timeoutError : subscriptionAborted())
+			)
+			.finally(() => clearTimeout(timer));
 	}
 
 	private async connectLogicalSubscription(
 		entry: LogicalSubscription,
+		round: Round,
 		signal: AbortSignal
 	): Promise<SyncResult<void, SyncError>> {
 		try {
 			// The server drops a transport's registrations when its stream is replaced or closed, so the owner registers
 			// after its first stream attempt; opening the stream would otherwise abort and re-send every registration.
-			await this.streamAttempted;
+			await this.attempt?.gate;
 			if (signal.aborted) {
-				return err('aborted', 'Realtime subscription was aborted.');
+				return subscriptionAborted();
 			}
-			const url = urlWithCursor(entry.connectUrl, entry.getCursor?.(), entry.id);
-			const path = this.batchConnect ? batchPath(url, this.connectUrl) : undefined;
-			const result = path
-				? await readSyncResponse<{ readonly scope?: unknown }>(await this.queueConnect(entry, path, signal))
-				: await this.sendDirectConnect(entry, url);
+			let connected: ConnectResult;
+			if (isBatchable(entry.connectUrl, this.connectUrl) && this.batchConnect) {
+				connected = await this.sendBatchedConnect(entry, round, signal);
+			} else {
+				const url = this.registrationUrl(entry, round, signal);
+				if (!url) {
+					return subscriptionAborted();
+				}
+				connected = await this.sendDirectConnect(entry, url);
+			}
 			if (signal.aborted) {
-				return err('aborted', 'Realtime subscription was aborted.');
+				return subscriptionAborted();
 			}
-			if (result.isErr()) {
-				return result;
-			}
-			if (!isConnectScope(result.value.value)) {
-				return err('internal', 'Sync connect response must include a scope.');
+			if (connected.isErr()) {
+				return connected;
 			}
 			// Only the server can confirm scope: manager.scope(params) can differ from frontend params.
-			entry.scope = result.value.value.scope;
+			if (!isConnectScope(connected.value.value)) {
+				return err('internal', 'Sync connect response must include a scope.');
+			}
+			entry.scope = connected.value.value.scope;
 			entry.scopeConfirmed = true;
-			const pending = entry.pending;
+			const { pending } = entry;
 			entry.pending = [];
-			for (const envelope of pending) {
-				if (envelope.scope === entry.scope) {
-					for (const subscriber of entry.subscribers) {
-						subscriber(envelope);
+			if (pending === 'overflowed') {
+				// Envelopes of the entry were dropped, so every subscriber learns it the way a retention gap tells it.
+				this.deliver(entry, resetEnvelope(entry));
+			} else {
+				for (const envelope of pending) {
+					if (envelope.scope === entry.scope) {
+						this.deliver(entry, envelope);
 					}
 				}
 			}
 			return ok(undefined);
 		} catch (cause) {
 			if (signal.aborted) {
-				return err('aborted', 'Realtime subscription was aborted.');
+				return subscriptionAborted();
 			}
 			return err('internal', cause instanceof Error ? cause.message : String(cause), { cause });
 		}
+	}
+
+	// The registration that brings every subscriber of the entry current: reads what they hold now, which may end the
+	// round (a cursor getter may have removed the last subscriber), then marks it sent. A demand that arrives after
+	// this point needs one more round. Undefined when the round ended.
+	private registrationUrl(entry: LogicalSubscription, round: Round, signal: AbortSignal): string | undefined {
+		const planned = planRegistration(entry, round);
+		if (signal.aborted) {
+			return undefined;
+		}
+		this.markSent(entry, round, planned);
+		return urlWithCursor(entry.connectUrl, planned.plan.cursor, entry.id);
+	}
+
+	// Records the registration the round sends. No caller code runs here: nothing can end the round between the
+	// check that admitted it and the request.
+	private markSent(entry: LogicalSubscription, round: Round, { plan, refresh }: PlannedRegistration): void {
+		entry.registration = { tag: 'sent', round, plan, refresh };
+		entry.held = true;
+		if (plan.position) {
+			const [epoch, seq] = plan.position;
+			entry.positions.set(epoch, Math.max(seq, entry.positions.get(epoch) ?? seq));
+		}
+		entry.lastCursor = plan.cursor;
 	}
 
 	// Stores hold registrations while they read, so the registrations that follow a burst of reads go out together.
@@ -435,12 +653,8 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		}
 	}
 
-	private async sendDirectConnect(
-		entry: LogicalSubscription,
-		url: string
-	): Promise<SyncResult<SyncHttpOk<{ readonly scope?: unknown }>, SyncError>> {
+	private async sendDirectConnect(entry: LogicalSubscription, url: string): Promise<ConnectResult> {
 		entry.requests += 1;
-		entry.sent = true;
 		try {
 			return await this.request(url, { method: 'POST' }, (response) =>
 				readSyncResponse<{ readonly scope?: unknown }>(response)
@@ -450,9 +664,13 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		}
 	}
 
-	private queueConnect(entry: LogicalSubscription, url: string, signal: AbortSignal): Promise<Response> {
-		return new Promise((resolve, reject) => {
-			this.queuedConnects.push({ entry, url, signal, resolve, reject });
+	private async sendBatchedConnect(
+		entry: LogicalSubscription,
+		round: Round,
+		signal: AbortSignal
+	): Promise<ConnectResult> {
+		return new Promise<ConnectResult>((resolve, reject) => {
+			this.queuedConnects.push({ entry, round, signal, resolve, reject });
 			this.scheduleFlush();
 		});
 	}
@@ -474,9 +692,9 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 	}
 
 	private releaseIfClosed(entry: LogicalSubscription): void {
-		if (this.subscriptions.get(entry.key) !== entry && entry.requests === 0 && entry.sent) {
+		if (!this.isActive(entry) && entry.requests === 0 && entry.held) {
 			this.queuedReleases.push(entry.id);
-			entry.sent = false;
+			entry.held = false;
 			this.retired.delete(entry);
 			this.scheduleFlush();
 			this.stopOwnerStreamIfIdle();
@@ -495,11 +713,11 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		const releases = this.queuedReleases;
 		this.queuedReleases = [];
 		for (const entry of [...this.subscriptions.values(), ...this.retired]) {
-			if (entry.sent) {
+			if (entry.held) {
 				releases.push(entry.id);
-				// In-flight registrations still need a release after their network response arrives.
+				// An in-flight registration still needs a release after its network response arrives.
 				if (entry.requests === 0) {
-					entry.sent = false;
+					entry.held = false;
 				}
 			}
 		}
@@ -528,48 +746,83 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		this.queuedReleases = [];
 		const queued = this.queuedConnects;
 		this.queuedConnects = [];
-		const live: QueuedConnect[] = [];
+		// Phase 1 reads every subscriber's cursor, which runs caller code that may end another entry's round or demand
+		// another registration. Each plan it captures is recorded, so a demand after it is known.
+		const planned: QueuedConnect[] = [];
 		for (const item of queued) {
+			const { entry } = item;
 			if (item.signal.aborted) {
 				item.reject(new DOMException('Realtime subscription was aborted.', 'AbortError'));
-			} else {
-				live.push(item);
+				continue;
+			}
+			try {
+				const registration = planRegistration(entry, item.round);
+				if (
+					!item.signal.aborted &&
+					entry.registration.tag === 'queued' &&
+					entry.registration.round === item.round
+				) {
+					entry.registration = { tag: 'planned', round: item.round, planned: registration };
+				}
+				planned.push(item);
+			} catch (cause) {
+				// A subscriber's cursor getter failed: its entry retries, and the other entries of the flush still register.
+				item.reject(cause);
 			}
 		}
-		for (let start = 0; start < live.length; start += MAX_BATCH_CONNECTS) {
-			this.sendConnects(live.slice(start, start + MAX_BATCH_CONNECTS)).catch(() => undefined);
+		// Phase 2 runs no caller code: an entry whose plan was invalidated in phase 1 sends nothing, and every request that
+		// goes out is counted before any of them can reach caller code (a fetch), so a release waits for it.
+		const connects: BatchedConnect[] = [];
+		for (const item of planned) {
+			const { entry, round } = item;
+			const { registration } = entry;
+			if (item.signal.aborted || registration.tag !== 'planned' || registration.round !== round) {
+				item.reject(new DOMException('Realtime subscription was aborted.', 'AbortError'));
+				continue;
+			}
+			this.markSent(entry, round, registration.planned);
+			entry.requests += 1;
+			connects.push({
+				entry,
+				path: batchPath(
+					urlWithCursor(entry.connectUrl, registration.planned.plan.cursor, entry.id),
+					this.connectUrl
+				),
+				resolve: item.resolve,
+				reject: item.reject
+			});
+		}
+		for (let start = 0; start < connects.length; start += MAX_BATCH_CONNECTS) {
+			this.sendConnects(connects.slice(start, start + MAX_BATCH_CONNECTS)).catch(() => undefined);
 		}
 		this.sendReleases(releases);
 		this.stopOwnerStreamIfIdle();
 	}
 
-	private async sendConnects(items: readonly QueuedConnect[]): Promise<void> {
-		for (const { entry } of items) {
-			entry.requests += 1;
-			entry.sent = true;
-		}
+	private async sendConnects(items: readonly BatchedConnect[]): Promise<void> {
 		try {
 			await this.request(
 				this.connectUrl,
 				{
 					method: 'POST',
-					body: JSON.stringify({ connects: items.map((item) => item.url) })
+					body: JSON.stringify({ connects: items.map((item) => item.path) })
 				},
 				async (response) => {
 					if (!response.ok) {
-						const body = await response.text();
+						const failed = await readSyncResponse<{ readonly scope?: unknown }>(response);
 						for (const item of items) {
-							item.resolve(new Response(body, { status: response.status }));
+							item.resolve(failed);
 						}
 						return;
 					}
 					const payload: unknown = await response.json();
+					const results = isBatchPayload(payload) ? payload.results : [];
 					items.forEach((item, index) => {
-						const result = isBatchPayload(payload) ? payload.results[index] : undefined;
+						const result = results[index];
 						item.resolve(
 							isBatchResult(result)
-								? Response.json(result.body ?? null, { status: result.status })
-								: Response.json(null)
+								? decodeSyncResult(result.body ?? null, result.status)
+								: decodeSyncResult(null, response.status)
 						);
 					});
 				}
@@ -585,18 +838,13 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		}
 	}
 
-	private unsubscribe(
-		entry: LogicalSubscription,
-		subscriber: Pick<Parameters<RuntimeTransport['subscribe']>[0], 'onEnvelope' | 'onReconnect' | 'onRegistered'>
-	): void {
-		entry.subscribers.delete(subscriber.onEnvelope);
-		if (subscriber.onReconnect) {
-			entry.reconnectHydrators.delete(subscriber.onReconnect);
+	private unsubscribe(entry: LogicalSubscription, lease: SubscriberLease): void {
+		lease.detach();
+		// An earlier attempt of the same store must not remove the registration that replaced it.
+		if (entry.subscribers.get(lease.onEnvelope) === lease) {
+			entry.subscribers.delete(lease.onEnvelope);
 		}
-		if (subscriber.onRegistered) {
-			entry.registeredListeners.delete(subscriber.onRegistered);
-		}
-		if (entry.subscribers.size > 0 || this.subscriptions.get(entry.key) !== entry) {
+		if (entry.subscribers.size > 0 || !this.isActive(entry)) {
 			return;
 		}
 		this.subscriptions.delete(entry.key);
@@ -604,9 +852,7 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 			this.retired.add(entry);
 		}
 		this.releaseIfClosed(entry);
-		clearTimeout(entry.retryTimer);
-		entry.connectAbort?.abort();
-		entry.connectAbort = undefined;
+		cancelRegistration(entry);
 		this.stopOwnerStreamIfIdle();
 	}
 
@@ -616,79 +862,83 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		}
 		// Do not keep a server subscription consuming cursors when no local store can observe the events.
 		this.isOwner = false;
-		this.started = false;
 		this.reconnectAttempt = 0;
-		this.stopStream();
+		this.endAttempt();
 	}
 
-	private stopStream(): void {
+	// Ends the attempt: its stream, relay and lock go, and whatever of it is still waiting finds it gone.
+	private endAttempt(): void {
 		if (isBrowserRuntime() && (this.disposed || (this.retired.size === 0 && this.queuedReleases.length === 0))) {
 			window.removeEventListener('pagehide', this.pagehide);
 		}
-		this.streamAbort?.abort();
-		this.streamAbort = undefined;
 		clearTimeout(this.reconnectTimer);
 		this.reconnectTimer = undefined;
 		clearInterval(this.ownerHeartbeatTimer);
 		this.ownerHeartbeatTimer = undefined;
-		this.broadcast?.close();
-		this.broadcast = undefined;
-		this.releaseOwnerLock?.();
-		this.releaseOwnerLock = undefined;
+		const { attempt } = this;
+		this.attempt = undefined;
+		attempt?.controller?.abort();
+		attempt?.broadcast?.close();
+		attempt?.releaseLock?.();
+		attempt?.openGate();
 	}
 
 	private start(): void {
-		if (this.started || this.disposed) {
+		if (this.attempt || this.disposed) {
 			return;
 		}
-		this.started = true;
-		this.streamAttempted = new Promise<void>((resolve) => {
-			this.settleStreamAttempt = resolve;
+		let openGate = () => {};
+		const gate = new Promise<void>((resolve) => {
+			openGate = resolve;
 		});
-		this.openBroadcastChannel();
+		const attempt: OwnershipAttempt = { gate, openGate };
+		this.attempt = attempt;
+		this.openBroadcastChannel(attempt);
 		if (!isBrowserRuntime()) {
 			this.isOwner = true;
-			this.connectOwnerStream();
+			this.connectOwnerStream(attempt);
 			return;
 		}
 		window.addEventListener('pagehide', this.pagehide);
 		const locks = navigator.locks;
 		if (locks) {
 			const ownStream = async () => {
-				if (this.disposed || this.subscriptions.size === 0) {
+				if (this.attempt !== attempt) {
 					return;
 				}
 				this.isOwner = true;
-				this.takeOwnership();
-				this.connectOwnerStream();
-				await new Promise<void>((resolve) => {
-					this.releaseOwnerLock = resolve;
+				// Held before the stream starts: a fetch that ends the last subscription as it starts must release the lock.
+				const held = new Promise<void>((resolve) => {
+					attempt.releaseLock = resolve;
 				});
+				if (this.takeOwnership(attempt)) {
+					this.connectOwnerStream(attempt);
+				}
+				return held;
 			};
 			locks
 				.request(LOCK_NAME, { ifAvailable: true }, (lock) => {
 					if (lock) {
 						return ownStream();
 					}
-					this.settleStreamAttempt();
-					return locks.request(LOCK_NAME, ownStream);
+					attempt.openGate();
+					// Another tab owns the stream; this tab waits for it only while its attempt lives.
+					return this.attempt === attempt ? locks.request(LOCK_NAME, ownStream) : undefined;
 				})
-				.catch(() => this.startLocalStorageOwnership());
+				.catch(() => this.startLocalStorageOwnership(attempt));
 			return;
 		}
-		this.startLocalStorageOwnership();
+		this.startLocalStorageOwnership(attempt);
 	}
 
-	private openBroadcastChannel(): void {
+	private openBroadcastChannel(attempt: OwnershipAttempt): void {
 		if (!isBrowserRuntime() || !globalThis.BroadcastChannel) {
 			return;
 		}
-		if (this.broadcast) {
-			return;
-		}
-		this.broadcast = new BroadcastChannel(BROADCAST_CHANNEL);
+		const broadcast = new BroadcastChannel(BROADCAST_CHANNEL);
+		attempt.broadcast = broadcast;
 		// Followers receive the owner's envelope JSON, a string copy that is cheaper than a structured clone of the object.
-		this.broadcast.onmessage = (message) => {
+		broadcast.onmessage = (message) => {
 			const data: unknown = message.data;
 			if (isString(data)) {
 				const envelope = parseSyncEnvelopeJson(data);
@@ -696,27 +946,29 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 					this.dispatchEnvelope(envelope);
 				}
 			} else if (isRecord(data) && data.type === 'reconnected') {
-				this.handleReconnect(data.hydrate !== false);
+				this.handleReconnect(data.hydrate !== false, attempt);
+			} else if (isRecord(data) && data.type === 'head' && isSyncHead(data)) {
+				this.dispatchHead(data);
 			}
 		};
 	}
 
-	private startLocalStorageOwnership(): void {
-		if (this.disposed || this.isOwner) {
+	private startLocalStorageOwnership(attempt: OwnershipAttempt): void {
+		if (this.attempt !== attempt || this.isOwner) {
 			return;
 		}
-		const now = Date.now();
 		const owner = readOwner();
-		if (owner && owner.ownerId !== this.tabId && owner.expires > now) {
-			this.settleStreamAttempt();
-			this.ownerHeartbeatTimer = setTimeout(() => this.startLocalStorageOwnership(), OWNER_EXPIRES_MS);
+		if (owner && owner.ownerId !== this.tabId && owner.expires > Date.now()) {
+			attempt.openGate();
+			this.ownerHeartbeatTimer = setTimeout(() => this.startLocalStorageOwnership(attempt), OWNER_EXPIRES_MS);
 			return;
 		}
 		this.isOwner = true;
-		this.takeOwnership();
-		this.writeOwnerHeartbeat();
-		this.startOwnerHeartbeat();
-		this.connectOwnerStream();
+		if (this.takeOwnership(attempt)) {
+			this.writeOwnerHeartbeat();
+			this.startOwnerHeartbeat();
+			this.connectOwnerStream(attempt);
+		}
 	}
 
 	private currentTransportId(): string {
@@ -731,12 +983,18 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 	}
 
 	// The server keeps one stream per transport id, so each owner mints its own: browsers that share stored state
-	// never share an id. Storage hands the owner's id to follower tabs, which read it at each registration.
-	private takeOwnership(): void {
-		this.transportId = this.createId('transport');
+	// never share an id. Storage hands the owner's id to follower tabs, which read it at each registration. Minting
+	// calls out to createId, which may end the attempt; an ended attempt publishes nothing.
+	private takeOwnership(attempt: OwnershipAttempt): boolean {
+		const transportId = this.createId('transport');
+		if (this.attempt !== attempt) {
+			return false;
+		}
+		this.transportId = transportId;
 		try {
-			window.localStorage.setItem(TRANSPORT_ID_STORAGE_KEY, this.transportId);
+			window.localStorage.setItem(TRANSPORT_ID_STORAGE_KEY, transportId);
 		} catch {}
+		return true;
 	}
 
 	private startOwnerHeartbeat(): void {
@@ -761,12 +1019,15 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 		} catch {}
 	}
 
-	private async connectOwnerStream(): Promise<void> {
-		if (this.disposed || !this.isOwner) {
+	private async connectOwnerStream(attempt: OwnershipAttempt): Promise<void> {
+		if (this.attempt !== attempt || !this.isOwner) {
 			return;
 		}
 		const controller = new AbortController();
-		this.streamAbort = controller;
+		attempt.controller = controller;
+		// The stream request belongs to its attempt: once the attempt ended or opened a newer request, it does nothing
+		// more, also when a custom fetch ignored the abort and answers late or a callback ended it.
+		const isCurrent = () => this.attempt === attempt && attempt.controller === controller;
 		try {
 			const response = await this.fetchImpl(this.streamUrl, {
 				method: 'POST',
@@ -777,60 +1038,94 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 				},
 				signal: controller.signal
 			});
+			// A response that never reached the reader is cancelled, whatever ended its attempt.
+			const abandon = async () => {
+				controller.abort();
+				await response.body?.cancel();
+			};
+			if (!isCurrent()) {
+				await abandon();
+				return;
+			}
 			if (!response.ok || !response.body) {
 				throw new Error(`Sync stream failed: ${response.status}`);
 			}
 
 			const wasReconnect = this.reconnectAttempt > 0;
 			this.reconnectAttempt = 0;
-			this.handleReconnect(wasReconnect);
-			this.settleStreamAttempt();
-			this.broadcast?.postMessage({ type: 'reconnected', hydrate: wasReconnect });
+			this.handleReconnect(wasReconnect, attempt);
+			if (!isCurrent()) {
+				// A subscriber's onReconnect ended the attempt.
+				await abandon();
+				return;
+			}
+			attempt.openGate();
+			attempt.broadcast?.postMessage({ type: 'reconnected', hydrate: wasReconnect });
 
 			await readSseStream(
 				response.body.getReader(),
 				controller.signal,
 				(envelope, json) => {
 					this.dispatchEnvelope(envelope);
-					this.broadcast?.postMessage(json);
+					if (this.attempt === attempt) {
+						attempt.broadcast?.postMessage(json);
+					}
 				},
-				() => controller.abort()
+				() => controller.abort(),
+				(head) => {
+					this.dispatchHead(head);
+					if (this.attempt === attempt) {
+						attempt.broadcast?.postMessage({ type: 'head', ...head });
+					}
+				}
 			);
 		} catch {
-			this.settleStreamAttempt();
+			if (isCurrent()) {
+				attempt.openGate();
+			}
 		}
-		if (!this.disposed && this.isOwner) {
-			this.scheduleReconnect();
+		if (isCurrent() && this.isOwner) {
+			this.scheduleReconnect(attempt);
 		}
 	}
 
-	private scheduleReconnect(): void {
-		if (this.reconnectTimer || this.disposed || !this.isOwner) {
+	private scheduleReconnect(attempt: OwnershipAttempt): void {
+		if (this.reconnectTimer || this.attempt !== attempt || !this.isOwner) {
 			return;
 		}
 		this.reconnectTimer = setTimeout(
 			() => {
 				this.reconnectTimer = undefined;
-				this.connectOwnerStream();
+				this.connectOwnerStream(attempt);
 			},
 			backoffDelay(this.reconnectAttempt++, MAX_STREAM_RECONNECT_MS)
 		);
 	}
 
-	private handleReconnect(hydrate: boolean): void {
-		for (const entry of this.subscriptions.values()) {
-			entry.registrationRevision += 1;
-			if (entry.connectAbort) {
-				entry.connectAbort.abort();
+	// The server dropped this transport's registrations: every entry registers again, one that is registering restarts.
+	// The traversal belongs to its attempt and stops when a callback ends it.
+	private handleReconnect(hydrate: boolean, attempt: OwnershipAttempt): void {
+		for (const entry of Array.from(this.subscriptions.values())) {
+			if (this.attempt !== attempt) {
+				return;
+			}
+			const { registration } = entry;
+			// What the old stream announced may be of an epoch the server no longer has.
+			entry.heads.clear();
+			if (registration.tag === 'queued' || registration.tag === 'planned' || registration.tag === 'sent') {
+				registration.round.again = true;
+				registration.round.controller.abort();
 			} else {
-				entry.promise = undefined;
-				this.ensureLogicalSubscription(entry);
+				this.startRegistration(entry);
 			}
 			if (!hydrate) {
 				continue;
 			}
-			for (const reconnectHydrator of entry.reconnectHydrators) {
-				reconnectHydrator();
+			for (const subscriber of entry.subscribers.values()) {
+				if (this.attempt !== attempt) {
+					return;
+				}
+				notify(() => subscriber.onReconnect?.());
 			}
 		}
 	}
@@ -841,53 +1136,91 @@ class BrowserSessionRuntimeTransport implements RuntimeTransportWithDispose {
 				continue;
 			}
 			if (!entry.scopeConfirmed) {
-				entry.pending.push(envelope);
-				if (entry.pending.length > MAX_PENDING_SCOPE_ENVELOPES) {
-					entry.pending.shift();
+				if (entry.pending === 'overflowed') {
+					continue;
+				}
+				if (entry.pending.length === MAX_PENDING_SCOPE_ENVELOPES) {
+					entry.pending = 'overflowed';
+				} else {
+					entry.pending.push(envelope);
 				}
 			} else if (entry.scope === envelope.scope) {
-				for (const subscriber of entry.subscribers) {
-					subscriber(envelope);
+				this.deliver(entry, envelope);
+			}
+		}
+	}
+
+	// Records what the entry has delivered, then hands the envelope to every subscriber.
+	private deliver(entry: LogicalSubscription, envelope: SyncEnvelope): void {
+		if (envelope.pos) {
+			const [epoch, seq] = envelope.pos;
+			entry.positions.set(epoch, Math.max(seq, entry.positions.get(epoch) ?? seq));
+		} else {
+			entry.lastCursor = envelope.cursor;
+		}
+		const previous = envelope.reset?.reason === 'retention_gap' ? envelope.reset.previousCursor : undefined;
+		if (previous) {
+			entry.refused.add(previous);
+		}
+		for (const subscriber of entry.subscribers.values()) {
+			subscriber.onEnvelope(envelope);
+		}
+	}
+
+	// A head that arrives before the scope is confirmed, or while a registration of the entry is in flight, is kept (the
+	// latest of its scope) and delivered when the registration is confirmed.
+	private dispatchHead(head: SyncHead): void {
+		for (const entry of this.subscriptions.values()) {
+			if (entry.managerKey !== head.managerKey) {
+				continue;
+			}
+			const { registration } = entry;
+			if (
+				!entry.scopeConfirmed ||
+				registration.tag === 'queued' ||
+				registration.tag === 'planned' ||
+				registration.tag === 'sent'
+			) {
+				entry.heads.set(head.scope, head.pos);
+			} else if (entry.scope === head.scope) {
+				for (const subscriber of entry.subscribers.values()) {
+					notify(() => subscriber.onHead?.(head.pos));
 				}
 			}
 		}
 	}
 }
 
-// A snapshot is otherwise deleted only when its own store reads it after expiry, so scopes never opened again stay
-// stored. The marker expires when the next sweep is due, so tabs and reloads sweep at most once per interval.
-async function sweepExpiredCache(cache: CacheAdapter, keys: () => Promise<readonly string[]>, now: number) {
-	const marker = await cache.get(CACHE_SWEEP_KEY);
-	if (marker && marker.expiry > now) {
-		return;
-	}
-	for (const key of await keys()) {
-		const item = await cache.get(key);
-		if (item && item.expiry > 0 && item.expiry < now) {
-			await cache.del(key);
-		}
-	}
-	await cache.set(CACHE_SWEEP_KEY, { value: now, expiry: now + CACHE_SWEEP_INTERVAL_MS });
-}
-
 // A sync error body carries the server's error code; a response without one, such as a proxy failure, is classified by its status.
 export async function readSyncResponse<TValue>(response: Response): Promise<SyncResult<SyncHttpOk<TValue>, SyncError>> {
-	const payload: unknown = await response.json().catch(() => undefined);
+	return decodeSyncResult(await response.json().catch(() => undefined), response.status);
+}
+
+function decodeSyncResult<TValue, TPayload>(
+	payload: TPayload,
+	status: number
+): SyncResult<SyncHttpOk<TValue>, SyncError> {
 	if (isSyncHttpResult<TValue>(payload)) {
 		return payload.isError ? err(normalizeSyncError(payload.error)) : ok(payload);
 	}
-	return response.ok
+	return status >= 200 && status < 300
 		? err('validation', 'Sync response payload was malformed.', { details: payload })
-		: err(syncErrorCodeFromHttpStatus(response.status), `Sync request failed: ${response.status}`);
+		: err(syncErrorCodeFromHttpStatus(status), `Sync request failed: ${status}`);
 }
 
 export function createRuntime(options: CreateRuntimeOptions): SyncRuntime {
 	const now = options.now ?? (() => Date.now());
 	const cache = options.cache;
-	const keys = cache.keys?.bind(cache);
-	const sweepTimer = keys
-		? setTimeout(() => sweepExpiredCache(cache, keys, now()).catch(() => undefined), CACHE_SWEEP_DELAY_MS)
-		: undefined;
+	// A snapshot is otherwise deleted only when its own store reads it after expiry, so scopes never opened again stay
+	// stored. The adapter removes expired entries once per runtime start.
+	const deleteExpired = cache.deleteExpired?.bind(cache);
+	const sweepTimer =
+		deleteExpired &&
+		setTimeout(async () => {
+			try {
+				await deleteExpired(now());
+			} catch {}
+		}, CACHE_SWEEP_DELAY_MS);
 	const fetchImpl = options.fetch ?? fetch;
 	const createId = options.createId ?? ((prefix: string) => `${prefix}_${randomId()}`);
 	const clientId = createId('client');
@@ -948,11 +1281,142 @@ export function getSyncCacheOptions(): SyncCacheConfiguration {
 	return configuredCache;
 }
 
+function connectBase(connectUrl: string): URL {
+	return new URL(connectUrl, globalThis.location?.href ?? 'http://sync.local');
+}
+
 // The batch route dispatches each item on its own origin, so a store URL on another origin connects directly.
-function batchPath(urlText: string, connectUrl: string): string | undefined {
-	const base = new URL(connectUrl, globalThis.location?.href ?? 'http://sync.local');
-	const url = new URL(urlText, base);
-	return url.origin === base.origin ? url.pathname + url.search : undefined;
+function isBatchable(urlText: string, connectUrl: string): boolean {
+	const base = connectBase(connectUrl);
+	return new URL(urlText, base).origin === base.origin;
+}
+
+function batchPath(urlText: string, connectUrl: string): string {
+	const url = new URL(urlText, connectBase(connectUrl));
+	return url.pathname + url.search;
+}
+
+// A subscriber callback that throws changes nothing in the transport: the registration keeps its result and the stream
+// stays open. The error is not swallowed: it surfaces on its own, outside the transport's turn.
+function notify(call: () => void): void {
+	try {
+		call();
+	} catch (error) {
+		queueMicrotask(() => {
+			throw error;
+		});
+	}
+}
+
+function subscriptionAborted() {
+	return err('aborted', 'Realtime subscription was aborted.');
+}
+
+interface PlannedRegistration {
+	readonly plan: RegistrationPlan;
+	// The subscribers the plan does not serve.
+	readonly refresh: Set<SubscriberLease>;
+}
+
+// What the entry registers with, from what its subscribers hold now, copied into values the plan owns. A subscriber
+// whose cursor the server refused neither decides nor fits. Among the others a position decides: the first positioned
+// subscriber names the epoch and the registration replays from the lowest position of that epoch (replaying from it
+// brings every holder of the epoch current). Without any position it replays from the first subscriber's cursor, or
+// from none. The first positioned subscriber is one whose cursor no registration passed over, when there is one.
+// `refused` and `passed` keep only the cursors a subscriber still reports. A demand made before the subscribers are
+// read is answered by this plan; one a getter makes while they are read is not.
+function planRegistration({ subscribers, refused, passed }: LogicalSubscription, round: Round): PlannedRegistration {
+	round.again = false;
+	const held = Array.from(subscribers.values(), (lease) => {
+		const cursor = lease.getCursor?.();
+		const checkpoint = cursor ? lease.getPosition?.() : undefined;
+		const position: SyncPosition | undefined = checkpoint && [checkpoint[0], checkpoint[1]];
+		return { lease, cursor, position, isRefused: cursor !== undefined && refused.has(cursor) };
+	});
+	for (const cursors of [refused, passed]) {
+		for (const cursor of cursors) {
+			if (!held.some((subscriber) => subscriber.cursor === cursor)) {
+				cursors.delete(cursor);
+			}
+		}
+	}
+	const deciding = held.filter((subscriber) => !subscriber.isRefused);
+	const positioned = deciding.filter((subscriber) => subscriber.position);
+	const epoch = (positioned.find((subscriber) => !passed.has(subscriber.cursor ?? '')) ?? positioned[0])
+		?.position?.[0];
+	let cursor = deciding[0]?.cursor;
+	let position: SyncPosition | undefined;
+	for (const subscriber of deciding) {
+		if (
+			subscriber.position &&
+			subscriber.position[0] === epoch &&
+			(!position || subscriber.position[1] < position[1])
+		) {
+			position = subscriber.position;
+			cursor = subscriber.cursor;
+		}
+	}
+	const refresh = new Set<SubscriberLease>();
+	for (const subscriber of held) {
+		if (subscriber.isRefused || !fits(position?.[0], cursor, subscriber.cursor, subscriber.position)) {
+			refresh.add(subscriber.lease);
+		}
+	}
+	return { plan: { cursor, position }, refresh };
+}
+
+// What a subscriber is told when the entry cannot continue what it holds: read every view again.
+function resetEnvelope(entry: LogicalSubscription): SyncEnvelope {
+	const manifest: ResetManifest = { scope: entry.scope, reason: 'retention_gap' };
+	return {
+		managerKey: entry.managerKey,
+		scope: entry.scope,
+		cursor: entry.lastCursor ?? '',
+		changes: [{ type: 'reset', manifest }],
+		reset: manifest
+	};
+}
+
+// Whether a registration of this epoch (none when it holds no positions) and cursor of its last unpositioned envelope
+// serves a subscriber that holds this cursor and position. One that holds nothing is served by live delivery alone; a
+// positioned one when the epoch is the same (the store drops what it already has by sequence); one without a position
+// only when the registration has none either and the cursors agree.
+function fits(
+	epoch: string | undefined,
+	lastCursor: string | undefined,
+	cursor: string | undefined,
+	position: SyncPosition | undefined
+): boolean {
+	if (!cursor) {
+		return true;
+	}
+	return position ? position[0] === epoch : epoch === undefined && cursor === lastCursor;
+}
+
+// Ends whatever the entry's registration is doing: the round in flight, or the wait for its retry.
+function cancelRegistration({ registration }: LogicalSubscription): void {
+	if (registration.tag === 'queued' || registration.tag === 'planned' || registration.tag === 'sent') {
+		registration.round.controller.abort();
+	} else if (registration.tag === 'retrying') {
+		clearTimeout(registration.timer);
+	}
+}
+
+function subscriptionKey({ managerKey, scope, connectUrl }: SubscriptionIdentity): string {
+	return JSON.stringify([managerKey, scope, connectUrl]);
+}
+
+function isSyncHead(value: unknown): value is SyncHead {
+	return isRecord(value) && isString(value.managerKey) && isString(value.scope) && isSyncPosition(value.pos);
+}
+
+function parseSyncHeadJson(json: string): SyncHead | undefined {
+	try {
+		const head: unknown = JSON.parse(json);
+		return isSyncHead(head) ? head : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 export function urlWithCursor(urlText: string, cursor: string | undefined, subscription?: string): string {
@@ -998,16 +1462,18 @@ export async function readSseStream(
 	reader: ReadableStreamDefaultReader<Uint8Array>,
 	signal: AbortSignal,
 	onEnvelope: (envelope: SyncEnvelope, json: string) => void,
-	onTerminalFailure: () => void
+	onTerminalFailure: () => void,
+	onHead?: (head: SyncHead) => void
 ): Promise<void> {
 	let buffer = '';
 	let terminalFailure = false;
 	const textDecoder = new TextDecoder('utf-8', { fatal: true });
-	const pendingSyncChunks = new Map<string, PendingSyncEnvelopeChunks>();
-	const abort = () => {
+	// The server sends an envelope's chunks as one contiguous group, so at most one set is open.
+	let assembling: ChunkSet | undefined;
+	const cancelReader = () => {
 		reader.cancel().catch(() => undefined);
 	};
-	signal.addEventListener('abort', abort, { once: true });
+	signal.addEventListener('abort', cancelReader, { once: true });
 	try {
 		while (!signal.aborted) {
 			const chunk = await reader.read();
@@ -1016,35 +1482,49 @@ export async function readSseStream(
 			}
 			buffer += textDecoder.decode(chunk.value, { stream: true });
 			let eventEnd = buffer.indexOf('\n\n');
-			while (eventEnd >= 0) {
+			while (eventEnd >= 0 && !signal.aborted) {
 				const eventText = buffer.slice(0, eventEnd);
 				buffer = buffer.slice(eventEnd + 2);
 				if (exceedsFrameBound(eventText, 2)) {
-					terminalFailure = true;
-					return;
+					return unusableSyncFrame();
 				}
-				const json = parseSseJson(eventText, pendingSyncChunks);
-				if (json !== undefined) {
-					const envelope = parseSyncEnvelopeJson(json);
-					if (envelope) {
-						onEnvelope(envelope, json);
+				const event = parseSseEvent(eventText);
+				let json: string | undefined;
+				if (event.eventName === 'sync') {
+					json = assembling ? unusableSyncFrame() : event.data;
+				} else if (event.eventName === 'sync-chunk') {
+					assembling = addSyncChunk(assembling, parseSyncEnvelopeChunkJson(event.data));
+					if (assembling.received === assembling.total) {
+						// The declared size is exact: the JSON is rejected unless its UTF-8 length is the declared one.
+						const joined = assembling.chunks.join('');
+						json =
+							sseTextEncoder.encode(joined).byteLength === assembling.totalBytes
+								? joined
+								: unusableSyncFrame();
+						assembling = undefined;
 					}
+				} else if (event.eventName === 'head') {
+					const head = parseSyncHeadJson(event.data);
+					if (head) {
+						onHead?.(head);
+					}
+				}
+				if (json !== undefined) {
+					onEnvelope(parseSyncEnvelopeJson(json) ?? unusableSyncFrame(), json);
 				}
 				eventEnd = buffer.indexOf('\n\n');
 			}
 			if (exceedsFrameBound(buffer, 0)) {
 				// Bound malformed or stalled streams so a broken SSE response cannot grow memory without limit.
-				terminalFailure = true;
-				return;
+				return unusableSyncFrame();
 			}
 		}
 	} catch {
 		terminalFailure = !signal.aborted;
 	} finally {
-		signal.removeEventListener('abort', abort);
-		try {
-			reader.releaseLock();
-		} catch {}
+		signal.removeEventListener('abort', cancelReader);
+		// Every exit ends the body, also when the fetch behind it ignores its abort signal.
+		cancelReader();
 		if (terminalFailure) {
 			onTerminalFailure();
 		}
@@ -1059,78 +1539,36 @@ function exceedsFrameBound(text: string, extraBytes: number): boolean {
 	);
 }
 
-function parseSseJson(
-	eventText: string,
-	pendingSyncChunks: Map<string, PendingSyncEnvelopeChunks>
-): string | undefined {
-	const { eventName, data } = parseSseEvent(eventText);
-	if (!data) {
-		return undefined;
+// Adds a chunk to the open set, or opens one. The parser already bounded each chunk, so an open set holds at most
+// MAX_SYNC_CHUNKS frames of MAX_SSE_FRAME_BYTES. A chunk that cannot belong to a usable set throws, which ends the
+// stream: a set that is dropped silently would lose its envelope while the stream keeps reading.
+function addSyncChunk(open: ChunkSet | undefined, chunk: SyncEnvelopeChunk | undefined): ChunkSet {
+	if (!chunk) {
+		return unusableSyncFrame();
 	}
-	if (eventName === 'sync') {
-		return data;
+	const set = open ?? {
+		id: chunk.id,
+		chunks: [],
+		total: chunk.total,
+		totalBytes: chunk.totalBytes,
+		received: 0,
+		chars: 0
+	};
+	if (set.id !== chunk.id || set.total !== chunk.total || set.totalBytes !== chunk.totalBytes) {
+		return unusableSyncFrame();
 	}
-	return eventName === 'sync-chunk'
-		? acceptSyncEnvelopeChunk(parseSyncEnvelopeChunkJson(data), pendingSyncChunks)
-		: undefined;
+	// A repeated chunk is harmless only when it repeats the stored data.
+	const previous = set.chunks[chunk.index];
+	if (previous !== undefined) {
+		return previous === chunk.data ? set : unusableSyncFrame();
+	}
+	set.chunks[chunk.index] = chunk.data;
+	set.received += 1;
+	set.chars += chunk.data.length;
+	// Every character takes at least one byte, so a set with more characters than totalBytes can only be unusable.
+	return set.chars > set.totalBytes ? unusableSyncFrame() : set;
 }
 
-function acceptSyncEnvelopeChunk(
-	chunk: SyncEnvelopeChunk | undefined,
-	pendingSyncChunks: Map<string, PendingSyncEnvelopeChunks>
-): string | undefined {
-	if (
-		!chunk ||
-		chunk.type !== 'sync-chunk' ||
-		chunk.total <= 0 ||
-		chunk.index < 0 ||
-		chunk.index >= chunk.total ||
-		chunk.totalBytes <= 0 ||
-		chunk.totalBytes > MAX_CHUNKED_SYNC_BYTES
-	) {
-		return undefined;
-	}
-
-	let pending = pendingSyncChunks.get(chunk.id);
-	if (!pending) {
-		if (pendingSyncChunks.size >= MAX_PENDING_SYNC_CHUNKS) {
-			pruneOldestPendingSyncChunk(pendingSyncChunks);
-		}
-		pending = {
-			chunks: [],
-			total: chunk.total,
-			totalBytes: chunk.totalBytes,
-			received: 0
-		};
-		pendingSyncChunks.set(chunk.id, pending);
-	}
-
-	if (pending.total !== chunk.total || pending.totalBytes !== chunk.totalBytes) {
-		pendingSyncChunks.delete(chunk.id);
-		return undefined;
-	}
-
-	if (pending.chunks[chunk.index] === undefined) {
-		pending.chunks[chunk.index] = chunk.data;
-		pending.received += 1;
-	}
-
-	if (pending.received < pending.total) {
-		return undefined;
-	}
-
-	pendingSyncChunks.delete(chunk.id);
-	const serialized = pending.chunks.join('');
-	if (sseTextEncoder.encode(serialized).byteLength !== pending.totalBytes) {
-		return undefined;
-	}
-
-	return serialized;
-}
-
-function pruneOldestPendingSyncChunk(pendingSyncChunks: Map<string, PendingSyncEnvelopeChunks>): void {
-	const first = pendingSyncChunks.keys().next();
-	if (!first.done) {
-		pendingSyncChunks.delete(first.value);
-	}
+function unusableSyncFrame(): never {
+	throw new Error('Unusable sync frame.');
 }

@@ -8,7 +8,8 @@ import {
 	type CostMetric,
 	type InferSchemaOutput,
 	type SyncEnvelope,
-	type SyncError
+	type SyncError,
+	type SyncPosition
 } from '../shared/index.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
 import { httpSharedSyncConnect } from './connectBatch.ts';
@@ -46,6 +47,7 @@ import type {
 	ResourceSignalOk,
 	ResourceStateOk,
 	ResourceTelemetryContext,
+	ScopeHead,
 	ScopeValue,
 	SyncBatchOutput
 } from './types.ts';
@@ -348,9 +350,10 @@ export interface EffectManager<TKey extends string, TResource, TContext = undefi
 interface EffectOutboxReads<R> {
 	readAfter(this: void, scope: string, cursor: string, limit: number): Effect.Effect<ManagerOutboxRead, SyncError, R>;
 	latestCursor?(this: void, scope: string): Effect.Effect<string | undefined, SyncError, R>;
+	head?(this: void, scope: string): Effect.Effect<ScopeHead | undefined, SyncError, R>;
 }
 export interface EffectManagerOutbox<R> extends EffectOutboxReads<R> {
-	append(this: void, envelope: SyncEnvelope): Effect.Effect<void, SyncError, R>;
+	append(this: void, envelope: SyncEnvelope): Effect.Effect<SyncPosition | void, SyncError, R>;
 }
 export interface EffectManagerPersistence<R> extends EffectOutboxReads<R> {
 	readMutation(
@@ -358,7 +361,7 @@ export interface EffectManagerPersistence<R> extends EffectOutboxReads<R> {
 		scope: string,
 		mutationId: string
 	): Effect.Effect<ManagerMutationRecord | undefined, SyncError, R>;
-	recordMutation(this: void, record: ManagerMutationRecord): Effect.Effect<void, SyncError, R>;
+	recordMutation(this: void, record: ManagerMutationRecord): Effect.Effect<SyncPosition | void, SyncError, R>;
 }
 export interface EffectManagerRealtimeBus<R> {
 	publish(this: void, envelope: SyncEnvelope): Effect.Effect<void, SyncError, R>;
@@ -555,10 +558,12 @@ function adaptManagerOptions<TKey extends string, TResource extends EffectResour
 		runHook(Effect.suspend(make), contextFromEnvironment(execution?.environment, base));
 	const adaptReads = (outbox: EffectOutboxReads<R>): Omit<ManagerOutbox, 'append'> => {
 		const latestCursor = outbox.latestCursor;
+		const head = outbox.head;
 		return {
 			readAfter: (scope, cursor, limit, execution) =>
 				run(() => outbox.readAfter(scope, cursor, limit), execution),
-			latestCursor: latestCursor && ((scope, execution) => run(() => latestCursor(scope), execution))
+			latestCursor: latestCursor && ((scope, execution) => run(() => latestCursor(scope), execution)),
+			head: head && ((scope, execution) => run(() => head(scope), execution))
 		};
 	};
 	return {

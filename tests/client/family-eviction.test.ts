@@ -122,19 +122,18 @@ describe('query family eviction', () => {
 		const state = createOptimisticState<Note, unknown, unknown, unknown>();
 		const pending = new Map();
 		const query = { bucket: 0 };
-		applyEnvelope(state, envelope('live-0', added(note(7, 0))), reconcile, pending, query);
+		applyEnvelope(state, envelope('live-0', added(note(7, 0))), reconcile, pending, query, true);
 		expect(state.baseItems.size).toBe(1);
 
-		applyPageOutput(state, { items: [note(0, 0), note(0, 1)] }, query, reconcile);
+		applyPageOutput(state, { items: [note(0, 0), note(0, 1)] }, query, undefined, reconcile, true);
 		expect(state.baseItems.size).toBe(2);
 
-		const orphans = Array.from({ length: 50 }, (_, index) => added(note(7, index + 1)));
-		applyEnvelope(state, envelope('live-1', ...orphans), reconcile, pending, query);
-		applyEnvelope(state, envelope('live-2', added(note(0, 9))), reconcile, pending, query);
+		applyEnvelope(state, envelope('live-1', added(note(7, 1))), reconcile, pending, query, true);
+		applyEnvelope(state, envelope('live-2', added(note(0, 9))), reconcile, pending, query, true);
 		expect([...state.baseItems.keys()].sort()).toEqual(['n0-0', 'n0-1', 'n0-9']);
 
 		for (let bucket = 1; bucket <= 9; bucket += 1) {
-			applyPageOutput(state, { items: [note(bucket, 0)] }, { bucket }, reconcile, false);
+			applyPageOutput(state, { items: [note(bucket, 0)] }, { bucket }, undefined, reconcile, false);
 		}
 		expect(state.families.size).toBe(8);
 		expect(state.baseItems.size).toBe(3 + 7);

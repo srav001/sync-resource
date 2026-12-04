@@ -26,6 +26,7 @@ export {
 	type SyncHttpError,
 	type SyncHttpOk,
 	type SyncHttpResult,
+	type SyncPosition,
 	type SyncRecoverySource,
 	type SyncSignal,
 	type Validator
@@ -107,6 +108,7 @@ export type {
 	ResourceStateOk,
 	ResourceTelemetry,
 	ResourceTelemetryContext,
+	ScopeHead,
 	ScopeValue,
 	SyncActor,
 	SyncBatchErrorItem,

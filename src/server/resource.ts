@@ -5,7 +5,8 @@ import {
 	type AnySchema,
 	type CostMetric,
 	type InferSchemaOutput,
-	type SyncError
+	type SyncError,
+	type SyncPosition
 } from '../shared/index.ts';
 import { isSyncSignal } from '../shared/protocol.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
@@ -725,10 +726,15 @@ interface Committable {
 	readonly metrics?: readonly CostMetric[];
 }
 
+// Either the manager still records the write's envelope, or the source stored it in its own transaction.
+export type SyncCommit = { readonly tag: 'needsRecord' } | { readonly tag: 'recorded'; readonly pos?: SyncPosition };
+
 export interface CommittedSource<TValue> {
 	readonly value: TValue;
-	readonly syncPersisted: boolean;
+	readonly sync: SyncCommit;
 }
+
+const needsRecord: SyncCommit = { tag: 'needsRecord' };
 
 const executionByCommitContext = new WeakMap<ResourceCommitContext, OperationExecution>();
 
@@ -743,7 +749,7 @@ export async function commitSource<TValue extends Committable>(
 	execution: OperationExecution
 ): Promise<SyncResult<CommittedSource<TValue>, SyncError>> {
 	if (!value.sourceCommit) {
-		return ok({ value, syncPersisted: false });
+		return ok({ value, sync: needsRecord });
 	}
 
 	executionByCommitContext.set(context, execution);
@@ -754,9 +760,10 @@ export async function commitSource<TValue extends Committable>(
 		return result;
 	}
 
+	const committed = result.value;
 	return ok({
-		value: { ...value, metrics: mergeMetrics(value.metrics, result.value?.metrics), sourceCommit: undefined },
-		syncPersisted: result.value?.syncPersisted === true
+		value: { ...value, metrics: mergeMetrics(value.metrics, committed?.metrics), sourceCommit: undefined },
+		sync: committed?.syncPersisted === true ? { tag: 'recorded', pos: committed.syncPosition } : needsRecord
 	});
 }
 

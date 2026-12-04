@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
 	isSyncEnvelope,
 	isSyncHttpResult,
+	isSyncPosition,
 	normalizeSyncError,
 	syncError,
 	syncErrorCodes,
@@ -221,5 +222,39 @@ describe('protocol boundary rejection', () => {
 
 		// A success whose value is undefined serializes without a value field, so the guard must accept it.
 		expect(isSyncHttpResult({ isOk: true, isError: false })).toBe(true);
+	});
+
+	it('accepts a position only as an epoch string and a non-negative safe integer sequence', () => {
+		for (const valid of [
+			['e', 0],
+			['e', 1],
+			['', 7],
+			['e', Number.MAX_SAFE_INTEGER]
+		]) {
+			expect(isSyncPosition(valid)).toBe(true);
+			expect(isSyncEnvelope({ ...envelope, pos: valid })).toBe(true);
+		}
+		for (const invalid of [
+			['e'],
+			['e', 1, 2],
+			[],
+			[1, 1],
+			[null, 1],
+			['e', '1'],
+			['e', -1],
+			['e', 1.5],
+			['e', Number.NaN],
+			['e', Number.POSITIVE_INFINITY],
+			['e', Number.MAX_SAFE_INTEGER + 1],
+			{ 0: 'e', 1: 1, length: 2 },
+			'e1',
+			null
+		]) {
+			expect(isSyncPosition(invalid)).toBe(false);
+			expect(isSyncEnvelope({ ...envelope, pos: invalid })).toBe(false);
+		}
+		// An omitted position is the one value an envelope may carry without a position.
+		expect(isSyncPosition(undefined)).toBe(false);
+		expect(isSyncEnvelope({ ...envelope, pos: undefined })).toBe(true);
 	});
 });

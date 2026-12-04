@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { ManagerOutboxRead } from '../../src/server/index.ts';
+import type { ManagerOutboxRead, ManagerSyncPersistence } from '../../src/server/index.ts';
 import {
 	publishSharedStreamEnvelope,
 	registerSharedStreamManager,
@@ -8,6 +8,8 @@ import {
 	releaseSharedStreamSubscriptions,
 	resetSharedStreamForTests
 } from '../../src/server/streamMultiplexer.ts';
+import { parseSseEvent } from '../../src/shared/sse.ts';
+import { nextMacrotask } from '../fixtures/async.ts';
 import {
 	connectRequest,
 	openStream,
@@ -20,7 +22,13 @@ import { Deferred } from '../fixtures/syncSystem.ts';
 const scope = 'notes:workspace';
 const transport = 'transport-release';
 
-function register(holder: string, transportId = transport, afterCursor?: string, persistence = outboxReading()) {
+function register(
+	holder: string,
+	transportId = transport,
+	afterCursor?: string,
+	persistence = outboxReading(),
+	nextCursor = () => 'reset'
+) {
 	const url = new URL('http://sync.test/notes/connect');
 	url.searchParams.set('subscription', holder);
 	return registerSharedStreamSubscription({
@@ -30,12 +38,21 @@ function register(holder: string, transportId = transport, afterCursor?: string,
 		afterCursor,
 		persistence,
 		replayLimit: 100,
-		nextCursor: () => 'reset'
+		nextCursor
 	});
 }
 
 function release(...ids: string[]) {
 	return releaseSharedStreamSubscriptions(connectRequest(transport), ids);
+}
+
+async function nextSseEvent(reader: ReadableStreamDefaultReader<Uint8Array>) {
+	const next = await reader.read();
+	if (next.done) {
+		throw new Error('Shared stream closed.');
+	}
+	const event = parseSseEvent(new TextDecoder().decode(next.value));
+	return { name: event.eventName, data: JSON.parse(event.data) as unknown };
 }
 
 // A frame from the sentinel scope proves no released-scope frame preceded it, without waiting on a timer.
@@ -211,31 +228,81 @@ describe('shared stream holder release', () => {
 		await reader.cancel();
 	});
 
-	it('does not close the shared stream when its holder releases during a replay error hook', async () => {
-		vi.useFakeTimers();
-		const reported = new Deferred();
-		const finishHook = new Deferred();
-		registerSharedStreamManager({
-			key: 'notes',
-			handleError: () => {
-				reported.resolve();
-				return finishHook.promise;
-			}
+	it("samples the scope's head once when the last running replay is cancelled, while another holder keeps the scope", async () => {
+		const read = new Deferred<ManagerOutboxRead>();
+		const errors = vi.fn();
+		registerSharedStreamManager({ key: 'notes', handleError: errors });
+		const withHead = (persistence: ManagerSyncPersistence): ManagerSyncPersistence => ({
+			...persistence,
+			head: async () => ({ cursor: 'head', pos: ['epoch', 4] })
 		});
-		register(
-			'failing',
-			transport,
-			'before',
-			outboxReading(() => Promise.reject(new Error('replay failed')))
-		);
+		register('replaying', transport, 'before', withHead(outboxReading(() => read.promise)));
+		register('keeper', transport, undefined, withHead(outboxReading()));
 		const reader = await openStream(transport);
-		await reported.promise;
-		release('failing');
-		finishHook.resolve();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(await probe(reader)).toBe('sentinel');
+		release('replaying');
+
+		expect(await nextSseEvent(reader)).toEqual({
+			name: 'head',
+			data: { managerKey: 'notes', scope, pos: ['epoch', 4] }
+		});
+		read.resolve({
+			cursorFound: true,
+			envelopes: [streamEnvelope('late-replay', scope)],
+			retainedEnvelopeCount: 1
+		});
+		await nextMacrotask();
+		publishSharedStreamEnvelope(streamEnvelope('live', scope));
+		expect(await nextSseEvent(reader)).toEqual({ name: 'sync', data: expect.objectContaining({ cursor: 'live' }) });
+		expect(errors).not.toHaveBeenCalled();
 		await reader.cancel();
 	});
+
+	// The read rejects and its holder loses the scope, at every moment from the same turn to a few turns later, which
+	// includes the one between the rejection winning the race and the replay handling it. Another holder keeps the
+	// scope, so a failure handled after the loss belongs to a replay nobody awaits any more: it must not reset the
+	// scope or close the stream. A failure handled before the loss is legitimate, and the reset it sends is allowed.
+	it.each([
+		['released', () => release('failing')],
+		['replaced by a registration without a cursor', () => register('failing')]
+	])(
+		'keeps the shared stream open when a holder %s fails its replay while another holder keeps the scope',
+		async (_name, lose) => {
+			for (let turns = 0; turns <= 8; turns += 1) {
+				resetSharedStreamForTests();
+				const read = new Deferred<never>();
+				let lost = false;
+				let failedBeforeLoss = false;
+				let failedAfterLoss = false;
+				register('keeper');
+				register(
+					'failing',
+					transport,
+					'before',
+					outboxReading(() => read.promise),
+					() => {
+						failedBeforeLoss ||= !lost;
+						failedAfterLoss ||= lost;
+						return 'reset';
+					}
+				);
+				const reader = await openStream(transport);
+				read.reject(new Error('replay failed'));
+				for (let turn = 0; turn < turns; turn += 1) {
+					await Promise.resolve();
+				}
+				lost = true;
+				lose();
+				await nextMacrotask();
+
+				expect({ turns, failedAfterLoss }).toEqual({ turns, failedAfterLoss: false });
+				if (!failedBeforeLoss) {
+					publishSharedStreamEnvelope(streamEnvelope('live', scope));
+					expect((await readSyncEnvelope(reader)).cursor).toBe('live');
+				}
+				await reader.cancel();
+			}
+		}
+	);
 
 	it('evicts a registration whose transport never opens a stream after the transport TTL', async () => {
 		vi.useFakeTimers();

@@ -7,13 +7,21 @@ import {
 	type SyncEnvelope,
 	type SyncError
 } from '../shared/index.ts';
+import { waitUnlessAborted } from '../shared/order.ts';
 import { MAX_BATCH_CONNECTS, syncHttpError } from '../shared/protocol.ts';
 import { err, ok, type SyncResult } from '../shared/result.ts';
-import { encodeSseFrame, encodeSyncEnvelopeSseFrames, MAX_SSE_FRAME_BYTES } from '../shared/sse.ts';
-import type { ManagerSyncPersistence } from './types.ts';
+import {
+	encodeSseFrame,
+	encodeSyncEnvelopeSseFrames,
+	MAX_CHUNKED_SYNC_BYTES,
+	MAX_SSE_FRAME_BYTES
+} from '../shared/sse.ts';
+import type { ManagerOutboxRead, ManagerSyncPersistence } from './types.ts';
 
 // The durable outbox remains the correctness source; this module only multiplexes live delivery and replay.
-const MAX_BACKPRESSURE_QUEUE = 4096;
+const MAX_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+// Replayed and buffered live envelopes are sent only while the stream's queue is below this size.
+const STREAM_HIGH_WATER_BYTES = 64 * 1024;
 const DEFAULT_IDLE_TTL_MS = 60_000;
 const JSON_HEADERS = {
 	'content-type': 'application/json; charset=utf-8',
@@ -41,15 +49,37 @@ interface RegisteredManager {
 	): Promise<void> | void;
 }
 
+// A live envelope encoded once for fanout, with the total size of its frames.
+interface BufferedFrames {
+	readonly frames: readonly Uint8Array[];
+	readonly bytes: number;
+	readonly positioned: boolean;
+}
+
+// A scope's replays on one stream. Releasing the scope or closing the stream ends the record.
+interface ScopeReplay {
+	// Replays of the scope started and not finished.
+	running: number;
+	// Settles when the latest started replay has finished sending; the next replay sends after it.
+	sending: Promise<void>;
+	// Live frames published meanwhile, by cursor in publish order.
+	readonly buffered: Map<string, BufferedFrames>;
+	readonly ended: AbortController;
+}
+
 interface StreamState {
 	readonly signal: AbortSignal;
 	readonly sentCursors: Set<string>;
 	readonly sentCursorOrder: string[];
 	sentCursorStart: number;
-	readonly replayingScopes: Map<string, number>;
-	readonly bufferedByScope: Map<string, SyncEnvelope[]>;
+	readonly replays: Map<string, ScopeReplay>;
+	// The head read in flight for a scope; aborting it discards its result.
+	readonly headSamples: Map<string, AbortController>;
+	bufferedBytes: number;
 	safeEnqueue(chunk: Uint8Array): void;
-	sendEnvelope(envelope: SyncEnvelope): void;
+	writable(): boolean;
+	// Resolves on the next pull, or when the signal aborts.
+	pulled(signal: AbortSignal): Promise<void>;
 	close(): void;
 }
 
@@ -80,8 +110,14 @@ export interface RegisterSharedStreamManagerOptions {
 	): Promise<void> | void;
 }
 
-interface HeldSubscription extends SubscriptionDetail {
-	readonly holders: Set<string>;
+// One registration of a holder. Its replay belongs to it: releasing the holder or replacing the registration aborts it.
+interface Holder {
+	readonly afterCursor?: string;
+	replay?: AbortController;
+}
+
+interface HeldSubscription extends Omit<SubscriptionDetail, 'afterCursor'> {
+	readonly holders: Map<string, Holder>;
 }
 
 export interface RegisterSharedStreamSubscriptionOptions extends SubscriptionDetail {
@@ -102,13 +138,28 @@ const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 let cachedManagerKeys: readonly string[] | undefined;
 
-let config: SharedStreamConfig = {
+const DEFAULT_CONFIG: SharedStreamConfig = {
 	heartbeatMs: 60_000,
 	maxConnectionsPerIp: 2,
 	maxEventBytes: 256 * 1024
 };
 
+let config: SharedStreamConfig = DEFAULT_CONFIG;
+
 export function registerSharedStreamManager(options: RegisterSharedStreamManagerOptions): void {
+	// An envelope above the protocol limit could never be delivered, and a limit that is not a positive finite number
+	// would poison the shared maximum, so the configuration is refused before anything is registered.
+	const { maxEventBytes } = options;
+	if (maxEventBytes !== undefined) {
+		if (!Number.isFinite(maxEventBytes) || maxEventBytes <= 0) {
+			throw new Error(`Stream maxEventBytes ${maxEventBytes} must be a finite number above 0.`);
+		}
+		if (maxEventBytes > MAX_CHUNKED_SYNC_BYTES) {
+			throw new Error(
+				`Stream maxEventBytes ${maxEventBytes} exceeds the protocol limit ${MAX_CHUNKED_SYNC_BYTES} bytes.`
+			);
+		}
+	}
 	if (registeredManagers.has(options.key)) {
 		return;
 	}
@@ -127,8 +178,8 @@ export function registerSharedStreamManager(options: RegisterSharedStreamManager
 	if (options.maxConnectionsPerIp !== undefined) {
 		config = { ...config, maxConnectionsPerIp: Math.max(config.maxConnectionsPerIp, options.maxConnectionsPerIp) };
 	}
-	if (options.maxEventBytes !== undefined) {
-		config = { ...config, maxEventBytes: Math.max(config.maxEventBytes, options.maxEventBytes) };
+	if (maxEventBytes !== undefined) {
+		config = { ...config, maxEventBytes: Math.max(config.maxEventBytes, maxEventBytes) };
 	}
 }
 
@@ -152,19 +203,20 @@ export function registerSharedStreamSubscription(
 	scopesByTransportId.set(transportId, transportScopes);
 
 	const detailKey = subscriptionKey(transportId, options.scope);
-	const holders = subscriptionDetails.get(detailKey)?.holders ?? new Set<string>();
+	const holders = subscriptionDetails.get(detailKey)?.holders ?? new Map<string, Holder>();
 	const holderId = new URL(options.request.url).searchParams.get('subscription') ?? '';
-	holders.add(holderId);
+	holders.get(holderId)?.replay?.abort();
+	const holder: Holder = { afterCursor: options.afterCursor };
+	holders.set(holderId, holder);
 	if (holderId) {
 		const scopes = holderScopes.get(transportId) ?? new Map<string, string>();
 		scopes.set(holderId, options.scope);
 		holderScopes.set(transportId, scopes);
 	}
-	const detail = {
+	const detail: HeldSubscription = {
 		holders,
 		managerKey: options.managerKey,
 		scope: options.scope,
-		afterCursor: options.afterCursor,
 		replayLimit: options.replayLimit,
 		persistence: options.persistence,
 		nextCursor: options.nextCursor
@@ -175,7 +227,7 @@ export function registerSharedStreamSubscription(
 	if (stream) {
 		// Replays are per logical scope even though the physical stream is shared by the whole browser session.
 		// Defer replay until after /connect can return the authoritative scope, otherwise the SSE event can race the client response.
-		startReplay(stream, detail, true);
+		startReplay(stream, detail, holder, true);
 	}
 
 	return ok();
@@ -197,6 +249,7 @@ export function releaseSharedStreamSubscriptions(
 		}
 		scopes?.delete(holderId);
 		const detail = subscriptionDetails.get(subscriptionKey(transportId, scope));
+		detail?.holders.get(holderId)?.replay?.abort();
 		detail?.holders.delete(holderId);
 		if (detail?.holders.size === 0) {
 			removeSubscription(transportId, scope);
@@ -216,19 +269,27 @@ export function publishSharedStreamEnvelope(envelope: SyncEnvelope): void {
 
 	// Encode once per committed envelope. Fanout can be very hot when many tabs/stores watch the same scope.
 	const frames = encodeSyncEnvelopeSseFrames(envelope, config.maxEventBytes);
+	const positioned = envelope.pos !== undefined;
+	let encoded: BufferedFrames | undefined;
 	for (const transportId of transportIds) {
 		const stream = streamsByTransportId.get(transportId);
 		if (!stream) {
 			continue;
 		}
-		if (stream.replayingScopes.has(envelope.scope)) {
-			const buffered = stream.bufferedByScope.get(envelope.scope) ?? [];
-			buffered.push(envelope);
-			stream.bufferedByScope.set(envelope.scope, buffered);
+		// An envelope over the event size limit is never buffered: sending it below closes the stream at once.
+		const buffered = stream.replays.get(envelope.scope)?.buffered;
+		if (frames && buffered) {
+			if (!buffered.has(envelope.cursor)) {
+				encoded ??= { frames, bytes: frames.reduce((total, frame) => total + frame.byteLength, 0), positioned };
+				buffered.set(envelope.cursor, encoded);
+				stream.bufferedBytes += encoded.bytes;
+				if (stream.bufferedBytes > MAX_BACKPRESSURE_BYTES) {
+					stream.close();
+				}
+			}
 			continue;
 		}
-		// A live envelope reaches a stream once, so only replayed cursors need the window to drop a later live copy.
-		if (!stream.sentCursors.has(envelope.cursor)) {
+		if (positioned || !stream.sentCursors.has(envelope.cursor)) {
 			sendFrames(stream, frames);
 		}
 	}
@@ -257,8 +318,7 @@ export async function httpSharedSyncRelease(request: Request): Promise<Response>
 export async function httpSharedSyncStream(request: Request): Promise<Response> {
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let streamState: StreamState | undefined;
-	let closed = false;
-	let ipCounted = false;
+	const pullWaiters = new Set<() => void>();
 	const streamController = new AbortController();
 	const streamSignal = AbortSignal.any([request.signal, streamController.signal]);
 
@@ -272,7 +332,6 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 	if (!incrementIp(resolvedTransportId, ip)) {
 		return errorResponse(syncError('rate_limited', 'Too many sync streams for this IP.'));
 	}
-	ipCounted = true;
 
 	streamsByTransportId.get(resolvedTransportId)?.close();
 	touchTransport(resolvedTransportId);
@@ -280,28 +339,21 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 	const stream = new ReadableStream<Uint8Array>(
 		{
 			start(controller) {
+				// The stream's own signal is its closed flag: teardown runs once, and `start` is only reached after the
+				// connection was counted.
 				function close(): void {
-					if (closed) {
+					if (streamController.signal.aborted) {
 						return;
 					}
-					closed = true;
 					streamController.abort();
 					request.signal.removeEventListener('abort', close);
-					if (heartbeat) {
-						clearInterval(heartbeat);
-						heartbeat = undefined;
-					}
-					if (ipCounted) {
-						decrementIp(resolvedTransportId, ip);
-						ipCounted = false;
-					}
-					const ownsTransport = streamState && streamsByTransportId.get(resolvedTransportId) === streamState;
+					clearInterval(heartbeat);
+					decrementIp(resolvedTransportId, ip);
+					const ownsTransport = streamsByTransportId.get(resolvedTransportId) === state;
 					if (ownsTransport) {
 						streamsByTransportId.delete(resolvedTransportId);
 					}
-					if (streamState) {
-						clearStreamState(streamState);
-					}
+					clearStreamState(state);
 					if (ownsTransport) {
 						clearTransportTimer(resolvedTransportId);
 						removeTransportSubscriptions(resolvedTransportId);
@@ -312,14 +364,11 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 				}
 
 				function safeEnqueue(chunk: Uint8Array): void {
-					if (closed) {
+					if (streamController.signal.aborted) {
 						return;
 					}
-					if (chunk.byteLength > MAX_SSE_FRAME_BYTES) {
-						close();
-						return;
-					}
-					if (controller.desiredSize !== null && controller.desiredSize < -MAX_BACKPRESSURE_QUEUE) {
+					const queued = STREAM_HIGH_WATER_BYTES - (controller.desiredSize ?? STREAM_HIGH_WATER_BYTES);
+					if (chunk.byteLength > MAX_SSE_FRAME_BYTES || queued + chunk.byteLength > MAX_BACKPRESSURE_BYTES) {
 						close();
 						return;
 					}
@@ -330,22 +379,30 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 					}
 				}
 
-				streamState = {
+				const state: StreamState = {
 					signal: streamSignal,
 					sentCursors: new Set(),
 					sentCursorOrder: [],
 					sentCursorStart: 0,
-					replayingScopes: new Map(),
-					bufferedByScope: new Map(),
+					replays: new Map(),
+					headSamples: new Map(),
+					bufferedBytes: 0,
 					safeEnqueue,
-					sendEnvelope(envelope) {
-						if (rememberSentCursor(this, envelope.cursor)) {
-							sendFrames(this, encodeSyncEnvelopeSseFrames(envelope, config.maxEventBytes));
-						}
-					},
+					writable: () => (controller.desiredSize ?? 0) > 0,
+					pulled: (signal) =>
+						new Promise<void>((resolve) => {
+							function wake(): void {
+								pullWaiters.delete(wake);
+								signal.removeEventListener('abort', wake);
+								resolve();
+							}
+							pullWaiters.add(wake);
+							signal.addEventListener('abort', wake, { once: true });
+						}),
 					close
 				};
-				streamsByTransportId.set(resolvedTransportId, streamState);
+				streamState = state;
+				streamsByTransportId.set(resolvedTransportId, state);
 
 				safeEnqueue(
 					encodeSseFrame('hello', {
@@ -356,6 +413,10 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 						managers: getRegisteredSharedStreamManagerKeys()
 					})
 				);
+				// A hello that cannot be sent ended the stream: nothing of its lifetime is installed.
+				if (streamController.signal.aborted) {
+					return;
+				}
 
 				const ping = { type: 'ping' as const, transportId: resolvedTransportId, ts: 0 };
 				heartbeat = setInterval(() => {
@@ -363,6 +424,7 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 					ping.ts = Date.now();
 					touchTransport(resolvedTransportId);
 					safeEnqueue(encodeSseFrame('ping', ping));
+					sampleHeads(state, resolvedTransportId);
 				}, config.heartbeatMs);
 				unrefTimer(heartbeat);
 
@@ -372,19 +434,25 @@ export async function httpSharedSyncStream(request: Request): Promise<Response> 
 					return;
 				}
 
-				const activeStream = streamState;
 				for (const scope of scopesByTransportId.get(resolvedTransportId) ?? []) {
 					const detail = subscriptionDetails.get(subscriptionKey(resolvedTransportId, scope));
 					if (detail) {
-						startReplay(activeStream, detail, false);
+						for (const holder of detail.holders.values()) {
+							startReplay(state, detail, holder, false);
+						}
 					}
+				}
+			},
+			pull() {
+				for (const wake of pullWaiters) {
+					wake();
 				}
 			},
 			cancel() {
 				streamState?.close();
 			}
 		},
-		{ highWaterMark: 1 }
+		{ highWaterMark: STREAM_HIGH_WATER_BYTES, size: (chunk) => chunk.byteLength }
 	);
 
 	return new Response(stream, {
@@ -408,11 +476,6 @@ function getRegisteredSharedStreamManagerKeys(): readonly string[] {
 	return cachedManagerKeys;
 }
 
-/** @internal Test inspection of a stream's replay dedup window. */
-export function sharedStreamSentCursorCount(transportId: string): number | undefined {
-	return streamsByTransportId.get(transportId)?.sentCursors.size;
-}
-
 /** @internal Test isolation for the maintained source-level Vitest suite. */
 export function resetSharedStreamForTests(): void {
 	for (const stream of streamsByTransportId.values()) {
@@ -431,11 +494,7 @@ export function resetSharedStreamForTests(): void {
 	connectionsPerTransport.clear();
 	idleTimers.clear();
 	cachedManagerKeys = undefined;
-	config = {
-		heartbeatMs: 60_000,
-		maxConnectionsPerIp: 2,
-		maxEventBytes: 256 * 1024
-	};
+	config = DEFAULT_CONFIG;
 }
 
 function sendFrames(stream: StreamState, frames: readonly Uint8Array[] | undefined): void {
@@ -448,90 +507,207 @@ function sendFrames(stream: StreamState, frames: readonly Uint8Array[] | undefin
 	}
 }
 
-function startReplay(stream: StreamState, detail: HeldSubscription, deferred: boolean): void {
-	const { afterCursor } = detail;
+function startReplay(stream: StreamState, held: HeldSubscription, holder: Holder, deferred: boolean): void {
+	const { afterCursor } = holder;
+	const { scope } = held;
 	if (!afterCursor || stream.signal.aborted) {
 		return;
 	}
 
-	// Count the replay now so live publishes buffer from registration, and overlapping replays of one scope keep buffering until the last ends.
-	stream.replayingScopes.set(detail.scope, (stream.replayingScopes.get(detail.scope) ?? 0) + 1);
-	const run = () =>
-		replaySubscription(stream, detail, afterCursor).catch((cause) => handleReplayFailure(stream, detail, cause));
-	if (deferred) {
-		unrefTimer(setTimeout(run, 0));
-	} else {
-		run();
-	}
+	// Register the replay now so live publishes buffer from registration and its sends queue behind the scope's
+	// earlier replays. Reads run at once; only the sends are ordered.
+	const record = stream.replays.get(scope) ?? {
+		running: 0,
+		sending: Promise.resolve(),
+		buffered: new Map(),
+		ended: new AbortController()
+	};
+	stream.replays.set(scope, record);
+	record.running += 1;
+	// A head read before the replay may predate what the replay sends.
+	dropHeadSample(stream, scope);
+	// The replay's one lifetime: its physical stream, its scope on that stream and its holder. Reading, sending and
+	// failing all act only while it lasts.
+	const owner = new AbortController();
+	holder.replay = owner;
+	const signal = AbortSignal.any([stream.signal, record.ended.signal, owner.signal]);
+	const readOutbox = async () =>
+		signal.aborted ? undefined : held.persistence.readAfter(scope, afterCursor, held.replayLimit + 1, { signal });
+	const read = deferred
+		? new Promise<void>((resolve) => unrefTimer(setTimeout(resolve, 0))).then(readOutbox)
+		: readOutbox();
+	record.sending = replaySubscription(stream, held, afterCursor, record, signal, record.sending, read);
 }
 
-async function replaySubscription(stream: StreamState, detail: HeldSubscription, afterCursor: string): Promise<void> {
-	let replaySucceeded = false;
+async function replaySubscription(
+	stream: StreamState,
+	held: HeldSubscription,
+	afterCursor: string,
+	record: ScopeReplay,
+	signal: AbortSignal,
+	previous: Promise<void>,
+	read: Promise<ManagerOutboxRead | undefined>
+): Promise<void> {
 	try {
-		if (detail.holders.size === 0) {
-			return;
-		}
-		const replay = await detail.persistence.readAfter(detail.scope, afterCursor, detail.replayLimit + 1, {
-			signal: stream.signal
-		});
-		if (detail.holders.size === 0) {
-			return;
-		}
-		if (!replay.cursorFound || replay.envelopes.length > detail.replayLimit) {
-			stream.sendEnvelope(buildResetEnvelope(detail.managerKey, detail.scope, afterCursor, detail.nextCursor()));
-		} else {
-			for (const envelope of replay.envelopes) {
-				stream.sendEnvelope(envelope);
+		const [, replay] = await Promise.all([previous, waitUnlessAborted(read, signal)]);
+		const envelopes = !replay
+			? []
+			: !replay.cursorFound || replay.envelopes.length > held.replayLimit
+				? [buildResetEnvelope(held.managerKey, held.scope, afterCursor, held.nextCursor())]
+				: replay.envelopes;
+		for (const envelope of envelopes) {
+			// A replayed envelope supersedes the live copy buffered meanwhile, whether or not the stream already sent it.
+			const sent = await sendWhenWritable(stream, signal, () => {
+				dropBuffered(stream, record, envelope.cursor, record.buffered.get(envelope.cursor));
+				sendEnvelope(stream, envelope);
+			});
+			if (!sent) {
+				break;
 			}
 		}
-		replaySucceeded = true;
+		// Only the last running replay of a scope sends its buffer, also when its own holder left meanwhile; one that
+		// starts meanwhile takes over the rest. Live envelopes published while this loop waits join the buffer, and the
+		// record ends in the turn the loop does.
+		while (record.running === 1 && record.buffered.size > 0) {
+			if (!(await sendWhenWritable(stream, record.ended.signal, () => sendFirstBuffered(stream, record)))) {
+				return;
+			}
+		}
+	} catch (cause) {
+		// Terminal in the turn the failure is seen, before the slot is given up: no live envelope follows it.
+		return failReplay(stream, held, afterCursor, signal, cause);
 	} finally {
-		if (detail.holders.size > 0) {
-			const remaining = (stream.replayingScopes.get(detail.scope) ?? 1) - 1;
-			if (remaining > 0) {
-				stream.replayingScopes.set(detail.scope, remaining);
-			} else {
-				stream.replayingScopes.delete(detail.scope);
-				if (replaySucceeded) {
-					flushBufferedScope(stream, detail.scope);
-				}
+		if (!record.ended.signal.aborted) {
+			record.running -= 1;
+			if (record.running === 0) {
+				endReplay(stream, held.scope);
+				// The last running replay of a scope samples its head even when its own holder was cancelled. The sample
+				// belongs to the scope, which other holders may still keep; the cancelled replay itself sends nothing more.
+				await sampleHead(stream, held);
 			}
 		}
 	}
 }
 
-async function handleReplayFailure(stream: StreamState, detail: HeldSubscription, cause: unknown): Promise<void> {
-	if (stream.signal.aborted || detail.holders.size === 0) {
-		return;
+// Sends when the stream can take a frame and the signal has not aborted; false when it aborted first.
+async function sendWhenWritable(stream: StreamState, signal: AbortSignal, send: () => void): Promise<boolean> {
+	while (!signal.aborted) {
+		if (stream.writable()) {
+			send();
+			return true;
+		}
+		await stream.pulled(signal);
 	}
-	const errorValue = normalizeSyncError(cause);
-	await reportSharedStreamError(detail.managerKey, detail.scope, 'stream.replay', errorValue);
-	if (detail.holders.size === 0) {
-		return;
-	}
-	stream.bufferedByScope.delete(detail.scope);
-	if (detail.afterCursor) {
-		stream.sendEnvelope(
-			buildResetEnvelope(
-				detail.managerKey,
-				detail.scope,
-				detail.afterCursor,
-				detail.nextCursor(),
-				'replay_failed'
-			)
-		);
-	}
-	stream.close();
+	return false;
 }
 
-function flushBufferedScope(stream: StreamState, scope: string): void {
-	const buffered = stream.bufferedByScope.get(scope);
-	if (!buffered) {
+// An envelope with a position is always sent: stores order and deduplicate it by position, so the stream never has to
+// know who received it. One without a position keeps the 2.2.0 window: the stream sends a cursor once after a replay
+// carried it. Live sends only consult the window; replayed and drained sends also enter it.
+function sendEnvelope(stream: StreamState, envelope: SyncEnvelope): void {
+	if (envelope.pos !== undefined || rememberSentCursor(stream, envelope.cursor)) {
+		sendFrames(stream, encodeSyncEnvelopeSseFrames(envelope, config.maxEventBytes));
+	}
+}
+
+function sendFirstBuffered(stream: StreamState, record: ScopeReplay): void {
+	if (record.running !== 1) {
 		return;
 	}
-	stream.bufferedByScope.delete(scope);
-	for (const envelope of buffered) {
-		stream.sendEnvelope(envelope);
+	for (const [cursor, buffered] of record.buffered) {
+		dropBuffered(stream, record, cursor, buffered);
+		if (buffered.positioned || rememberSentCursor(stream, cursor)) {
+			sendFrames(stream, buffered.frames);
+		}
+		return;
+	}
+}
+
+function dropBuffered(
+	stream: StreamState,
+	record: ScopeReplay,
+	cursor: string,
+	buffered: BufferedFrames | undefined
+): void {
+	if (buffered) {
+		record.buffered.delete(cursor);
+		stream.bufferedBytes -= buffered.bytes;
+	}
+}
+
+// Ends the scope's replay and resets and closes the stream, then reports; the application's hook never gates recovery.
+function failReplay(
+	stream: StreamState,
+	held: HeldSubscription,
+	afterCursor: string,
+	signal: AbortSignal,
+	cause: unknown
+): Promise<void> | undefined {
+	// A replay whose holder, scope or stream already ended has nobody left to recover.
+	if (signal.aborted) {
+		return undefined;
+	}
+	endReplay(stream, held.scope);
+	sendEnvelope(
+		stream,
+		buildResetEnvelope(held.managerKey, held.scope, afterCursor, held.nextCursor(), 'replay_failed')
+	);
+	stream.close();
+	return reportSharedStreamError(held.managerKey, held.scope, 'stream.replay', normalizeSyncError(cause));
+}
+
+function endReplay(stream: StreamState, scope: string): void {
+	const record = stream.replays.get(scope);
+	if (!record) {
+		return;
+	}
+	for (const { bytes } of record.buffered.values()) {
+		stream.bufferedBytes -= bytes;
+	}
+	record.buffered.clear();
+	stream.replays.delete(scope);
+	record.ended.abort();
+}
+
+function dropHeadSample(stream: StreamState, scope: string): void {
+	stream.headSamples.get(scope)?.abort();
+	stream.headSamples.delete(scope);
+}
+
+// Samples the head of every held scope with no replay running; the last running replay of a scope samples it when it ends.
+function sampleHeads(stream: StreamState, transportId: string): void {
+	for (const scope of scopesByTransportId.get(transportId) ?? []) {
+		const held = subscriptionDetails.get(subscriptionKey(transportId, scope));
+		if (held && !stream.replays.has(scope)) {
+			sampleHead(stream, held).catch(() => undefined);
+		}
+	}
+}
+
+// Sends the scope's head unless the scope was released, a replay of it started or the stream closed meanwhile.
+async function sampleHead(stream: StreamState, held: HeldSubscription): Promise<void> {
+	const { managerKey, persistence, scope } = held;
+	if (!persistence.head || stream.headSamples.has(scope)) {
+		return;
+	}
+	const sample = new AbortController();
+	stream.headSamples.set(scope, sample);
+	try {
+		const head = await persistence.head(scope, { signal: AbortSignal.any([stream.signal, sample.signal]) });
+		if (head && !sample.signal.aborted) {
+			const frame = encodeSseFrame('head', { managerKey, scope, pos: head.pos });
+			// The head is only a hint: a long scope that makes its frame exceed the bound skips it instead of closing the
+			// stream (the scope's chunked envelopes are bounded by their chunks, not by the scope).
+			if (frame.byteLength <= MAX_SSE_FRAME_BYTES) {
+				stream.safeEnqueue(frame);
+			}
+		}
+	} catch (cause) {
+		await reportSharedStreamError(managerKey, scope, 'stream.head', normalizeSyncError(cause));
+	} finally {
+		if (stream.headSamples.get(scope) === sample) {
+			stream.headSamples.delete(scope);
+		}
 	}
 }
 
@@ -541,7 +717,7 @@ function rememberSentCursor(stream: StreamState, cursor: string): boolean {
 	}
 	stream.sentCursors.add(cursor);
 	stream.sentCursorOrder.push(cursor);
-	while (stream.sentCursorOrder.length - stream.sentCursorStart > 4096) {
+	if (stream.sentCursorOrder.length - stream.sentCursorStart > 4096) {
 		const staleCursor = stream.sentCursorOrder[stream.sentCursorStart];
 		stream.sentCursorStart += 1;
 		if (staleCursor !== undefined) {
@@ -559,8 +735,13 @@ function clearStreamState(stream: StreamState): void {
 	stream.sentCursors.clear();
 	stream.sentCursorOrder.length = 0;
 	stream.sentCursorStart = 0;
-	stream.replayingScopes.clear();
-	stream.bufferedByScope.clear();
+	for (const scope of stream.replays.keys()) {
+		endReplay(stream, scope);
+	}
+	for (const sample of stream.headSamples.values()) {
+		sample.abort();
+	}
+	stream.headSamples.clear();
 }
 
 function buildResetEnvelope(
@@ -670,14 +851,17 @@ function removeSubscription(transportId: string, scope: string): void {
 	const detail = subscriptionDetails.get(detailKey);
 	subscriptionDetails.delete(detailKey);
 	if (detail) {
-		for (const holderId of detail.holders) {
+		for (const [holderId, holder] of detail.holders) {
+			holder.replay?.abort();
 			holderScopes.get(transportId)?.delete(holderId);
 		}
 		detail.holders.clear();
 	}
 	const stream = streamsByTransportId.get(transportId);
-	stream?.bufferedByScope.delete(scope);
-	stream?.replayingScopes.delete(scope);
+	if (stream) {
+		endReplay(stream, scope);
+		dropHeadSample(stream, scope);
+	}
 	const scopes = scopesByTransportId.get(transportId);
 	scopes?.delete(scope);
 	if (scopes?.size === 0) {

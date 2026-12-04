@@ -6,7 +6,7 @@ import {
 	registerSharedStreamManager,
 	resetSharedStreamForTests
 } from '../../src/server/streamMultiplexer.ts';
-import { parseSseEvent } from '../../src/shared/sse.ts';
+import { MAX_SSE_FRAME_BYTES, parseSseEvent } from '../../src/shared/sse.ts';
 import {
 	outboxReading,
 	readSyncEnvelope,
@@ -158,6 +158,21 @@ describe('shared stream lifecycle', () => {
 			expect(await receivesLiveEnvelope('transport-replace-keep', replacement)).toBe(true);
 			await replacement.cancel();
 		});
+	});
+
+	it('ends a stream whose hello cannot be sent without leaving a heartbeat behind', async () => {
+		vi.useFakeTimers();
+		// The hello lists every registered manager, so one key as long as the frame bound puts it above the bound.
+		registerSharedStreamManager({ key: 'm'.repeat(MAX_SSE_FRAME_BYTES) });
+		const response = await httpSharedSyncStream(
+			new Request('http://sync.test/stream', {
+				method: 'POST',
+				headers: { 'x-sync-transport-id': 'transport-big-hello' }
+			})
+		);
+
+		expect((await response.body!.getReader().read()).done).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it('cancels pending replay with the physical stream and treats disconnect as normal termination', async () => {

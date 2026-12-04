@@ -45,7 +45,7 @@ function createRepairStore() {
 }
 
 describe('store reset and repair', () => {
-	it('clears pending overlays on reset, refreshes stale pages, and becomes clean after repair', async () => {
+	it('keeps a command without an answer through a reset, refreshes stale pages, and settles it with its response', async () => {
 		const transport = new ManualTransport();
 		const writeResponse = new Deferred<Response>();
 		let reads = 0;
@@ -69,11 +69,11 @@ describe('store reset and repair', () => {
 		expect(store.items()[0]?.title).toBe('Optimistic');
 
 		transport.emit(resetEnvelope());
-		expect(store.pending()).toHaveLength(0);
+		expect(store.pending()).toHaveLength(1);
 		expect(store.pages()[0]).toMatchObject({ stale: true });
 		await vi.advanceTimersByTimeAsync(0);
 		await waitFor(() => reads === 2);
-		expect(store.items()).toEqual([{ id: 'note-1', title: 'Repaired' }]);
+		expect(store.items()).toEqual([{ id: 'note-1', title: 'Optimistic' }]);
 		expect(store.pages()[0]).toMatchObject({ stale: false });
 
 		const readsAfterAutomaticRepair = reads;
@@ -82,6 +82,8 @@ describe('store reset and repair', () => {
 
 		writeResponse.resolve(syncErrorResponse('invalidated by reset'));
 		expect((await write).isErr()).toBe(true);
+		expect(store.pending()).toHaveLength(0);
+		expect(store.items()).toEqual([{ id: 'note-1', title: 'Repaired' }]);
 		store.dispose();
 	});
 

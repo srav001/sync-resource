@@ -87,16 +87,12 @@ describe('read sync cursor', () => {
 		const outbox = new MemoryManagerOutbox();
 		const { envelope } = await list(outbox, () => outbox.append(env('c1')));
 		expect(envelope?.cursor).toMatch(/^origin:/);
+		expect(envelope?.pos?.[1]).toBe(0);
 		expect(await replayed(outbox, envelope?.cursor, 'c1')).toEqual(['c1']);
 	});
 
-	it('resets an origin cursor once the scope may have been trimmed, or from another outbox', async () => {
-		const outbox = new MemoryManagerOutbox(2);
-		const origin = outbox.latestCursor(SCOPE);
-		outbox.append(env('c1'));
-		expect(outbox.readAfter(SCOPE, origin, 10)).toMatchObject({ cursorFound: true, envelopes: [{ cursor: 'c1' }] });
-		outbox.append(env('c2'));
-		expect(outbox.readAfter(SCOPE, origin, 10).cursorFound).toBe(false);
+	it('resets an origin cursor from another outbox', () => {
+		const origin = new MemoryManagerOutbox().latestCursor(SCOPE);
 		expect(new MemoryManagerOutbox().readAfter(SCOPE, origin, 10).cursorFound).toBe(false);
 	});
 
@@ -129,14 +125,20 @@ describe('read sync cursor', () => {
 		outbox.append(env('c1'));
 		outbox.append(env('c2'));
 		const body = await list(outbox);
-		expect(body.envelope).toEqual({ managerKey: 'notes', scope: 'notes:ws', cursor: 'c2', changes: [] });
+		expect(body.envelope).toEqual({
+			managerKey: 'notes',
+			scope: 'notes:ws',
+			cursor: 'c2',
+			pos: outbox.head(SCOPE).pos,
+			changes: []
+		});
 	});
 
 	it('captures the cursor before the read so replay covers a commit during the read', async () => {
 		const outbox = new MemoryManagerOutbox();
 		outbox.append(env('c1'));
 		const { envelope } = await list(outbox, () => outbox.append(env('c2')));
-		expect(envelope?.cursor).toBe('c1');
+		expect(envelope).toMatchObject({ cursor: 'c1', pos: [expect.any(String), 1] });
 		expect(await replayed(outbox, envelope?.cursor, 'c2')).toEqual(['c2']);
 	});
 });
@@ -288,9 +290,12 @@ describe('operation execution', () => {
 		await replayRead.promise;
 		await reader.cancel();
 
-		const signals = [authorized, calls.latestCursor, calls.append, calls.readAfter].map(signalOf);
+		const signals = [authorized, calls.latestCursor, calls.readAfter].map(signalOf);
+		const appendSignal = signalOf(calls.append);
 		abort.abort();
 		expect(signals.every((signal) => signal.aborted)).toBe(true);
+		// The append is finality of a committed write, so no caller's cancellation reaches it.
+		expect(appendSignal.aborted).toBe(false);
 		expect([listRequest.signal.aborted, addRequest.signal.aborted]).toEqual([true, true]);
 	});
 

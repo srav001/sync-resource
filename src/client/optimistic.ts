@@ -1,5 +1,5 @@
 import { isRecord, isString, readString, type ValueRecord } from '../shared/guards.ts';
-import type { SyncEnvelope } from '../shared/index.ts';
+import type { SyncEnvelope, SyncPosition, TextAppend } from '../shared/index.ts';
 import { stableStringify, toStableJson } from '../shared/stableJson.ts';
 import type { PageState, ReconcileConfig } from './types.ts';
 
@@ -7,6 +7,8 @@ const MAX_FAMILIES = 8;
 
 export type WriteMethod = 'add' | 'mutate' | 'delete';
 type PendingState = 'local_accepted' | 'acked_waiting_delta';
+
+export type GetViewState = 'unloaded' | 'clean' | 'stale';
 
 export interface PendingCommand {
 	readonly mutationId: string;
@@ -39,6 +41,8 @@ export interface PageFamilyState<TItem = unknown, TQuery = unknown, TMeta = unkn
 	readonly key: string;
 	query: TQuery;
 	meta?: TMeta;
+	// The window revision: a continuation page installs only into the window it was started from.
+	window: number;
 	pages: readonly PageMeta[];
 	ids: string[];
 	items: TItem[];
@@ -50,6 +54,15 @@ export interface PageFamilyState<TItem = unknown, TQuery = unknown, TMeta = unkn
 export interface OptimisticState<TItem = unknown, TData = unknown, TQuery = unknown, TMeta = unknown> {
 	data?: TData;
 	baseData?: TData;
+	// What the store holds of its get view: never read, read, or read and then left unread by a reset or patch gap
+	// (a get read replaces it). A loaded view may hold no value.
+	getView: GetViewState;
+	// The query the loaded get view was read with; a get selected but not yet read owns no value.
+	getQuery?: unknown;
+	// The id of the row the get view last held, which stays after a delete empties the view.
+	getId?: string;
+	// Counts first-page installs; each family keeps the number of the install that made its window.
+	windows: number;
 	readonly baseItems: Map<string, TItem>;
 	readonly families: Map<string, PageFamilyState<TItem, TQuery, TMeta>>;
 	readonly familyRefs: Map<string, number>;
@@ -69,10 +82,14 @@ interface CachedPageFamilyState<TQuery = unknown, TMeta = unknown> {
 
 export interface CachedOptimisticState<TItem = unknown, TData = unknown, TQuery = unknown, TMeta = unknown> {
 	readonly baseData?: TData;
+	// Present when the get view was loaded, with the query it was read with and the row it last held; the value may be absent.
+	readonly get?: { readonly query?: unknown; readonly id?: string };
 	readonly baseItems: readonly TItem[];
 	readonly families: readonly CachedPageFamilyState<TQuery, TMeta>[];
 	readonly activeFamilyKey?: string;
 	readonly cursor?: string;
+	// The stream position `cursor` belongs to; absent for a store that holds none.
+	readonly position?: SyncPosition;
 }
 
 export interface OptimisticReconcile<TItem = unknown, TQuery = unknown, TInput = unknown> {
@@ -85,6 +102,8 @@ export interface OptimisticReconcile<TItem = unknown, TQuery = unknown, TInput =
 
 export function createOptimisticState<TItem, TData, TQuery, TMeta>(): OptimisticState<TItem, TData, TQuery, TMeta> {
 	return {
+		getView: 'unloaded',
+		windows: 0,
 		baseItems: new Map(),
 		families: new Map(),
 		familyRefs: new Map()
@@ -100,9 +119,10 @@ export function pendingSnapshot(command: InternalPendingCommand): PendingCommand
 	};
 }
 
-export function captureOptimisticState(state: OptimisticState): CachedOptimisticState {
+export function captureOptimisticState(state: OptimisticState, position?: SyncPosition): CachedOptimisticState {
 	return {
 		baseData: state.baseData,
+		get: state.getView === 'clean' ? { query: state.getQuery, id: state.getId } : undefined,
 		baseItems: [...state.baseItems.values()],
 		families: [...state.families.values()].map((family) => ({
 			key: family.key,
@@ -113,22 +133,28 @@ export function captureOptimisticState(state: OptimisticState): CachedOptimistic
 			sorted: family.sorted
 		})),
 		activeFamilyKey: state.activeFamilyKey,
-		cursor: state.cursor
+		cursor: state.cursor,
+		position
 	};
 }
 
-export function restoreOptimisticState(
+// A list store passes its default view: it shows that query's family, empty when the snapshot lacks it, and shows the
+// saved base items only when the snapshot holds no family at all.
+export function restoreOptimisticState<TQuery>(
 	state: OptimisticState,
 	snapshot: CachedOptimisticState,
-	reconcile: OptimisticReconcile
+	reconcile: OptimisticReconcile,
+	view?: { readonly query: TQuery }
 ): void {
 	state.baseData = snapshot.baseData;
+	state.getView = snapshot.get || snapshot.baseData !== undefined ? 'clean' : 'unloaded';
+	state.getQuery = snapshot.get?.query;
+	state.getId = snapshot.get?.id;
 	state.data = state.baseData;
 	state.baseItems.clear();
 	state.families.clear();
 	state.familyRefs.clear();
 	state.recentFamilyKey = undefined;
-	state.activeFamilyKey = snapshot.activeFamilyKey;
 	for (const item of snapshot.baseItems) {
 		const id = reconcile.itemId(item);
 		if (id) {
@@ -142,36 +168,68 @@ export function restoreOptimisticState(
 			key: family.key,
 			query: family.query,
 			meta: family.meta,
+			window: ++state.windows,
 			pages: family.pages,
 			ids,
 			items: ids.map((id) => state.baseItems.get(id)),
 			sorted: family.sorted
 		});
 	}
+	state.activeFamilyKey = view && state.families.size > 0 ? queryFamilyKey(view.query) : snapshot.activeFamilyKey;
 	state.cursor = snapshot.cursor;
 }
 
+// The window a continuation page started from, or undefined when the family holds none.
+export function windowOf<TQuery>(state: OptimisticState, query: TQuery): number | undefined {
+	return state.families.get(queryFamilyKey(query))?.window;
+}
+
+// What installing a page read did: `invalid` when the output is no page, `obsolete` when a continuation's family no
+// longer has the window it started from (a first page, which replaces every page of the family, makes a new one).
+export type PageInstall = 'installed' | 'invalid' | 'obsolete';
+
+// Installs a page read into the family of `viewQuery`, the query exactly as the caller gave it; `cursorIn` is the page
+// cursor the read continued from and `window` the family's window when that read started.
 export function applyPageOutput<TOutput, TQuery>(
 	state: OptimisticState,
 	output: TOutput,
-	query: TQuery,
+	viewQuery: TQuery,
+	cursorIn: string | undefined,
 	reconcile: OptimisticReconcile,
-	activate = true
-): void {
+	activate: boolean,
+	window?: number
+): PageInstall {
 	if (!isRecord(output) || !Array.isArray(output.items)) {
-		return;
+		return 'invalid';
 	}
 
-	applyPageItems(state, output.items, query, readString(output.pageCursor), output.meta, reconcile, activate);
+	return applyPageItems(
+		state,
+		output.items,
+		viewQuery,
+		cursorIn,
+		window,
+		readString(output.pageCursor),
+		output.meta,
+		reconcile,
+		activate
+	);
 }
 
-export function setBaseData<TValue>(
+export function setBaseData<TValue, TQuery>(
 	state: OptimisticState,
 	value: TValue,
+	query: TQuery,
 	reconcile: OptimisticReconcile,
 	pendingCommands: Iterable<InternalPendingCommand>
 ): void {
+	// An empty read of the same query keeps the id the view last held, which the re-add rule needs; another query does
+	// not inherit it.
+	const sameView = state.getView !== 'unloaded' && stableStringify(state.getQuery) === stableStringify(query);
 	state.baseData = value;
+	state.getView = 'clean';
+	state.getQuery = query;
+	state.getId = value ? reconcile.itemId(value) : sameView ? state.getId : undefined;
 	refreshData(state, reconcile, pendingCommands);
 }
 
@@ -206,55 +264,142 @@ export function ackPendingCommand(command: InternalPendingCommand): InternalPend
 	};
 }
 
+export type EnvelopeOutcome = 'applied' | 'gap' | 'reset';
+
+// A reset, whether the envelope carries it as a change or as its manifest, is applied once and wins over a gap. A gap is
+// a patch that was not applied: the views holding the item are marked stale. Either leaves views the store must repair.
+// `appends` says whether an `$append` may apply, which only an envelope that is known to arrive in order can promise.
 export function applyEnvelope<TQuery>(
 	state: OptimisticState,
 	envelope: SyncEnvelope,
 	reconcile: OptimisticReconcile,
 	pendingCommands: Map<string, InternalPendingCommand>,
-	activeQuery: TQuery
-): void {
+	activeQuery: TQuery,
+	appends: boolean
+): EnvelopeOutcome {
+	let gap = false;
+	let reset = envelope.reset !== undefined;
 	const sourceCommand = envelope.sourceMutationId ? pendingCommands.get(envelope.sourceMutationId) : undefined;
 	for (const syncChange of envelope.changes) {
-		if (syncChange.type === 'pageLoaded') {
-			applyPageItems(state, syncChange.items, activeQuery, syncChange.pageCursor, undefined, reconcile, true);
-		}
-		if (syncChange.type === 'itemAdded') {
-			const appendToPage = sourceCommand?.method === 'add' && reconcile.addPlacement !== 'sorted';
-			reconcileAddedItemAcrossFamilies(state, syncChange.id, syncChange.value, reconcile, appendToPage);
-			storeIfReferenced(state, syncChange.id, syncChange.value);
-		}
-		if (syncChange.type === 'itemUpdated') {
-			const current = state.baseItems.get(syncChange.id);
-			const next = syncChange.value ?? (current && applyPatch(current, syncChange.patch));
+		switch (syncChange.type) {
+			case 'pageLoaded':
+				applyPageItems(
+					state,
+					syncChange.items,
+					activeQuery,
+					undefined,
+					undefined,
+					syncChange.pageCursor,
+					undefined,
+					reconcile,
+					true
+				);
+				break;
+			case 'itemAdded': {
+				const appendToPage = sourceCommand?.method === 'add' && reconcile.addPlacement !== 'sorted';
+				reconcileAddedItemAcrossFamilies(state, syncChange.id, syncChange.value, reconcile, appendToPage);
+				storeIfReferenced(state, syncChange.id, syncChange.value);
+				// An add cannot prove the get query still selects a row that a delete removed from the view.
+				if (
+					state.getView === 'clean' &&
+					(state.baseData ?? undefined) === undefined &&
+					state.getId === syncChange.id
+				) {
+					gap = true;
+					state.getView = 'stale';
+				}
+				break;
+			}
+			case 'itemUpdated': {
+				const { id, patch } = syncChange;
+				// The wire may carry null for an absent value.
+				const value = syncChange.value ?? undefined;
+				const held = state.baseItems.get(id);
+				let next = value;
+				if (next === undefined && held !== undefined) {
+					const outcome = applyPatch(held, patch, appends);
+					if (outcome._tag === 'applied') {
+						next = outcome.value;
+					} else {
+						gap = true;
+						// A row no loaded view holds has no read that repairs it, so it is not kept with a patch missing.
+						if (state.familyRefs.has(id)) {
+							markPagesStale(familiesHolding(state, id));
+						} else {
+							state.baseItems.delete(id);
+						}
+					}
+				}
 
-			if (state.baseData && reconcile.itemId(state.baseData) === syncChange.id) {
-				state.baseData = syncChange.value ?? applyPatch(state.baseData, syncChange.patch);
-			} else if (activePageMetas(state).length === 0 && syncChange.value) {
-				state.baseData = syncChange.value;
+				if (state.baseData && reconcile.itemId(state.baseData) === id) {
+					if (value !== undefined) {
+						state.baseData = value;
+					} else {
+						const outcome = applyPatch(state.baseData, patch, appends);
+						if (outcome._tag === 'applied') {
+							state.baseData = outcome.value;
+						} else {
+							gap = true;
+							state.getView = 'stale';
+						}
+					}
+				}
+				if (next) {
+					reconcileUpdatedItemAcrossFamilies(state, id, next, reconcile);
+					storeIfReferenced(state, id, next);
+				}
+				break;
 			}
-			if (next) {
-				reconcileUpdatedItemAcrossFamilies(state, syncChange.id, next, reconcile);
-				storeIfReferenced(state, syncChange.id, next);
-			}
-		}
-		if (syncChange.type === 'itemDeleted') {
-			state.baseItems.delete(syncChange.id);
-			if (state.baseData && reconcile.itemId(state.baseData) === syncChange.id) {
-				state.baseData = undefined;
-			}
-			removeIdFromFamilies(state, syncChange.id);
-		}
-		if (syncChange.type === 'reset') {
-			pendingCommands.clear();
-			markPagesStale(state);
+			case 'itemDeleted':
+				state.baseItems.delete(syncChange.id);
+				if (state.baseData && reconcile.itemId(state.baseData) === syncChange.id) {
+					state.baseData = undefined;
+				}
+				removeIdFromFamilies(state, syncChange.id);
+				break;
+			case 'reset':
+				reset = true;
+				break;
 		}
 	}
+	if (reset) {
+		resetViews(state);
+	}
 
-	state.cursor = envelope.cursor;
 	if (envelope.sourceMutationId) {
 		pendingCommands.delete(envelope.sourceMutationId);
 	}
 	refreshData(state, reconcile, pendingCommands.values());
+	return reset ? 'reset' : gap ? 'gap' : 'applied';
+}
+
+// Every loaded view is read again. Rows that no loaded view holds are dropped: no read would ever repair them. A reset
+// settles no command: finality belongs to the envelope that names it or to the read that covers it.
+export function resetViews(state: OptimisticState): readonly ('data' | 'pages')[] {
+	if (state.families.size === 0) {
+		state.baseItems.clear();
+	}
+	return markViewsStale(state);
+}
+
+// A view of the store: its get value or one of its query families.
+export type ViewRef = { readonly view: 'get' } | { readonly view: 'family'; readonly key: string };
+
+// Marks every loaded view stale but `except`, the view a read just replaced, and says which events that publishes.
+export function markViewsStale(state: OptimisticState, except?: ViewRef): readonly ('data' | 'pages')[] {
+	const families = [...state.families.values()].filter(
+		(family) => except?.view !== 'family' || family.key !== except.key
+	);
+	const events: ('data' | 'pages')[] = [];
+	if (families.some((family) => family.pages.some((page) => !page.stale))) {
+		events.push('pages');
+	}
+	markPagesStale(families);
+	if (except?.view !== 'get' && state.getView === 'clean') {
+		state.getView = 'stale';
+		events.push('data');
+	}
+	return events;
 }
 
 export function refreshData(
@@ -349,10 +494,6 @@ function overlayItems<TItem>(
 	return reconcile.compare ? result.sort(reconcile.compare) : result;
 }
 
-export function activePageMetas(state: OptimisticState): readonly PageMeta[] {
-	return getActiveFamily(state)?.pages ?? [];
-}
-
 export function activeListMeta<TMeta>(state: OptimisticState<unknown, unknown, unknown, TMeta>): TMeta | undefined {
 	return getActiveFamily(state)?.meta;
 }
@@ -414,10 +555,15 @@ export function reconcileFromConfig<TItem, TQuery, TInput, TParams>(
 	return reconcile;
 }
 
-function applyPatch<TCurrent, TPatch>(current: TCurrent, patch: TPatch) {
-	const base = isRecord(current) ? { ...current } : {};
+// A patch is a gap, applying nothing, when it holds an `$append` and `appends` is false, when an `$append` starts beyond
+// the text the client holds, or when its path equals, contains or is contained by a `$set`, `$unset` or other `$append`
+// path of the same patch: the result would depend on which prefix of the text the client held.
+type PatchOutcome = { readonly _tag: 'applied'; readonly value: ValueRecord } | { readonly _tag: 'gap' };
+
+function applyPatch<TCurrent, TPatch>(current: TCurrent, patch: TPatch, appends = true): PatchOutcome {
+	const base: ValueRecord = isRecord(current) ? { ...current } : {};
 	if (!isRecord(patch)) {
-		return base;
+		return { _tag: 'applied', value: base };
 	}
 	const setValue = patch.$set;
 	if (isRecord(setValue)) {
@@ -427,17 +573,65 @@ function applyPatch<TCurrent, TPatch>(current: TCurrent, patch: TPatch) {
 		}
 	}
 	const unsetValue = patch.$unset;
-	if (Array.isArray(unsetValue)) {
-		for (const key of unsetValue) {
-			if (isString(key)) {
-				unsetPathMutable(base, key);
+	const unsetPaths = Array.isArray(unsetValue) ? unsetValue : [];
+	for (const key of unsetPaths) {
+		if (isString(key)) {
+			unsetPathMutable(base, key);
+		}
+	}
+	if (isRecord(patch.$append)) {
+		const touched = [...(isRecord(setValue) ? Object.keys(setValue) : []), ...unsetPaths.filter(isString)];
+		const entries = Object.entries(patch.$append).filter((entry): entry is [string, TextAppend] =>
+			isTextAppend(entry[1])
+		);
+		for (const [path, append] of entries) {
+			// Offsets describe the text before this patch, so each append reads the unpatched item.
+			const held = readPath(current, path);
+			const text = isString(held) ? held : '';
+			if (
+				!appends ||
+				text.length < append.at ||
+				touched.some((other) => pathsOverlap(path, other)) ||
+				entries.some(([other]) => other !== path && pathsOverlap(path, other))
+			) {
+				return { _tag: 'gap' };
+			}
+			const missing = append.text.slice(text.length - append.at);
+			if (missing) {
+				setPathMutable(base, path, text + missing);
 			}
 		}
 	}
-	if (!('$set' in patch) && !('$unset' in patch)) {
+	if (!('$set' in patch) && !('$unset' in patch) && !('$append' in patch)) {
 		Object.assign(base, patch);
 	}
-	return base;
+	return { _tag: 'applied', value: base };
+}
+
+function isTextAppend(value: unknown): value is TextAppend {
+	return (
+		isRecord(value) &&
+		typeof value.at === 'number' &&
+		Number.isSafeInteger(value.at) &&
+		value.at >= 0 &&
+		isString(value.text)
+	);
+}
+
+function readPath<TValue>(target: TValue, path: string): unknown {
+	let value: unknown = target;
+	for (const key of path.split('.')) {
+		if (!isRecord(value)) {
+			return undefined;
+		}
+		value = Object.getOwnPropertyDescriptor(value, key)?.value;
+	}
+	return value;
+}
+
+// Dot-path segments: `a.b` overlaps `a` and `a.b.c`, not `a.bc`.
+function pathsOverlap(left: string, right: string): boolean {
+	return left === right || left.startsWith(`${right}.`) || right.startsWith(`${left}.`);
 }
 
 function setPathMutable<TValue>(target: ValueRecord, path: string, value: TValue): void {
@@ -484,15 +678,21 @@ function unsetPathMutable(target: ValueRecord, path: string): void {
 function applyPageItems<TItem, TQuery, TMeta>(
 	state: OptimisticState<TItem>,
 	items: readonly TItem[],
-	query: TQuery,
+	viewQuery: TQuery,
+	cursorIn: string | undefined,
+	window: number | undefined,
 	pageCursor: string | undefined,
 	meta: TMeta,
 	reconcile: OptimisticReconcile<TItem, TQuery>,
 	activate: boolean
-): void {
-	const familyKey = queryFamilyKey(query);
-	const family = getOrCreateFamily(state, familyKey, queryWithoutCursor(query));
-	const cursorIn = isRecord(query) ? readString(query.cursor) : undefined;
+): PageInstall {
+	const familyQuery = queryWithoutCursor(viewQuery);
+	const familyKey = stableStringify(familyQuery);
+	const existing = state.families.get(familyKey);
+	if (cursorIn && (existing === undefined || existing.window !== window)) {
+		return 'obsolete';
+	}
+	const family = getOrCreateFamily(state, familyKey, familyQuery);
 	let ids: string[] = [];
 	let pageValues: TItem[] = [];
 	let seenBefore = false;
@@ -521,11 +721,13 @@ function applyPageItems<TItem, TQuery, TMeta>(
 		pageValues = pageValues.filter((_, index) => keep[index]);
 		ids = ids.filter((_, index) => keep[index]);
 	}
+	// An empty cursor offers no next page.
+	const cursorOut = pageCursor || undefined;
 	const page: PageMeta = {
 		cursorIn,
-		cursorOut: pageCursor,
+		cursorOut,
 		count: ids.length,
-		complete: pageCursor === undefined,
+		complete: cursorOut === undefined,
 		stale: false,
 		source: 'network'
 	};
@@ -536,6 +738,7 @@ function applyPageItems<TItem, TQuery, TMeta>(
 	replaced.forEach((id) => release(state, id));
 	if (!cursorIn) {
 		family.pages = [page];
+		family.window = ++state.windows;
 	} else if (found >= 0) {
 		family.pages = family.pages.map((current, index) => (index === found ? page : current));
 	} else {
@@ -552,6 +755,7 @@ function applyPageItems<TItem, TQuery, TMeta>(
 	if (activate) {
 		state.activeFamilyKey = familyKey;
 	}
+	return 'installed';
 }
 
 // A page appended after the last one costs only its own size; a page replaced in the middle moves the tail.
@@ -608,8 +812,10 @@ function reconcileAddedItemAcrossFamilies<TItem>(
 	appendToPage: boolean
 ): void {
 	const active = getActiveFamily(state);
+	// An id no family holds is in none of their lists, so a batch of new rows never scans them.
+	const held = state.familyRefs.has(id);
 	for (const family of state.families.values()) {
-		const index = family.ids.indexOf(id);
+		const index = held ? family.ids.indexOf(id) : -1;
 		if (index >= 0) {
 			setLoadedItem(family, index, item, reconcile);
 		} else if (!appendToPage) {
@@ -701,8 +907,9 @@ function reconcileUpdatedItemAcrossFamilies<TItem>(
 	item: TItem,
 	reconcile: OptimisticReconcile<TItem>
 ): void {
+	const held = state.familyRefs.has(id);
 	for (const family of state.families.values()) {
-		const index = family.ids.indexOf(id);
+		const index = held ? family.ids.indexOf(id) : -1;
 		const matches = !reconcile.matchesQuery || reconcile.matchesQuery(item, family.query);
 		if (index >= 0 && !matches) {
 			removeAt(state, family, index);
@@ -719,6 +926,9 @@ function reconcileUpdatedItemAcrossFamilies<TItem>(
 }
 
 function removeIdFromFamilies(state: OptimisticState, id: string): void {
+	if (!state.familyRefs.has(id)) {
+		return;
+	}
 	for (const family of state.families.values()) {
 		const index = family.ids.indexOf(id);
 		if (index >= 0) {
@@ -848,7 +1058,7 @@ function getOrCreateFamily<TItem, TQuery>(
 	if (state.families.size === 0) {
 		state.baseItems.clear();
 	}
-	const family: PageFamilyState<TItem> = { key, query, pages: [], ids: [], items: [], sorted: true };
+	const family: PageFamilyState<TItem> = { key, query, window: 0, pages: [], ids: [], items: [], sorted: true };
 	state.families.set(key, family);
 	state.recentFamilyKey = key;
 	if (state.families.size > MAX_FAMILIES) {
@@ -863,7 +1073,7 @@ function getOrCreateFamily<TItem, TQuery>(
 	return family;
 }
 
-function queryFamilyKey<TQuery>(query: TQuery): string {
+export function queryFamilyKey<TQuery>(query: TQuery): string {
 	return stableStringify(queryWithoutCursor(query));
 }
 
@@ -923,10 +1133,10 @@ function applyPendingToView<TItem>(
 			if (id) {
 				const current = state.items.get(id);
 				if (current) {
-					state.items.set(id, applyPatch(current, item.input) as TItem);
+					state.items.set(id, patched(current, item.input) as TItem);
 				}
 				if (state.data && reconcile.itemId(state.data) === id) {
-					state.data = applyPatch(state.data, item.input);
+					state.data = patched(state.data, item.input);
 				}
 			}
 		}
@@ -941,6 +1151,12 @@ function applyPendingToView<TItem>(
 			}
 		}
 	}
+}
+
+// A pending write whose patch is a gap leaves the value as it is.
+function patched<TCurrent, TPatch>(current: TCurrent, patch: TPatch): TCurrent | ValueRecord {
+	const outcome = applyPatch(current, patch);
+	return outcome._tag === 'applied' ? outcome.value : current;
 }
 
 function pendingItemMatchesQuery<TItem, TQuery>(item: TItem, query: TQuery, reconcile: OptimisticReconcile): boolean {
@@ -968,15 +1184,37 @@ function collectTargetIds<TArgs>(method: WriteMethod, args: TArgs, reconcile: Op
 	return targetIds;
 }
 
-function markPagesStale(state: OptimisticState): void {
-	for (const family of state.families.values()) {
-		family.pages = family.pages.map((page) => ({
-			...page,
-			stale: true,
-			source: 'realtime'
-		}));
+function familiesHolding(state: OptimisticState, id: string): PageFamilyState[] {
+	return [...state.families.values()].filter((family) => family.ids.includes(id));
+}
+
+function markPagesStale(families: Iterable<PageFamilyState>): void {
+	for (const family of families) {
+		family.pages = family.pages.map((page) => ({ ...page, stale: true, source: 'realtime' }));
 		family.pagesView = undefined;
 	}
+}
+
+export function needsRepair(pages: readonly Pick<PageState, 'stale'>[]): boolean {
+	return pages.some((page) => page.stale);
+}
+
+// Recovery a store owes is exactly its stale views: the get view and every family with a stale page.
+export function hasStaleView(state: OptimisticState): boolean {
+	if (state.getView === 'stale') {
+		return true;
+	}
+	for (const family of state.families.values()) {
+		if (needsRepair(family.pages)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A snapshot of the stale families, so reads that reorder or evict families do not change the targets.
+export function staleFamilies(state: OptimisticState): PageFamilyState[] {
+	return [...state.families.values()].filter(({ pages }) => needsRepair(pages));
 }
 
 function getDefaultId<TValue>(value: TValue): string | undefined {

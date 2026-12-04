@@ -3,7 +3,7 @@
 v2 keeps the v1 resource, manager, and store APIs. The client and server protocol changed in these ways that can need
 action: the browser now registers realtime subscriptions through a batch route, `hydrate()` resolves earlier,
 `resetSharedStreamForTests` is no longer exported, the per-manager `/events` route is gone, list read envelopes no longer
-carry the page, an idle scope keeps only its newest outbox envelope, and some unused exports, options and fields are
+carry the page, an idle scope keeps only its newest outbox cursor, and some unused exports, options and fields are
 removed. Everything else is additive or automatic.
 
 ## Checklist
@@ -15,11 +15,13 @@ removed. Everything else is additive or automatic.
 5. Only if you wrote your own outbox, persistence, or realtime bus: review [custom persistence](#4-custom-outbox-persistence-or-realtime-bus).
 6. Only if you used `events: true`, `http.events`, or a `/events` URL: [use the shared stream](#5-replace-the-direct-events-route-with-the-shared-stream).
 7. Only if code reads raw `list` responses: [read the page from `value`](#6-list-read-envelopes-no-longer-carry-pageloaded).
-8. Only if you rely on replay for clients that were offline longer than the idle TTL: [review idle scopes](#7-idle-scopes-keep-only-their-newest-envelope).
+8. Only if you rely on replay for clients that were offline longer than the idle TTL: [review idle scopes](#7-idle-scopes-keep-only-their-newest-cursor).
 9. Only if you imported the `Result` helpers: [they are removed](#8-result-helpers-are-removed).
 10. Only if you used one of the exports, options or fields in [section 9](#9-removed-exports-options-and-fields): remove it.
-11. Replace each client store's `getParams()` with `params`. [Details](#10-client-store-params-are-a-value)
-12. Nothing else is required. Node and framework peers are unchanged; `effect` is an optional peer used only by
+11. Only if you pass your own `transport` to `createRuntime`: read `getCursor?.()` on every registration, because
+    `connectUrl` no longer carries `after` ([section 9](#9-removed-exports-options-and-fields)).
+12. Replace each client store's `getParams()` with `params`. [Details](#10-client-store-params-are-a-value)
+13. Nothing else is required. Node and framework peers are unchanged; `effect` is an optional peer used only by
     `sync-resource/server/effect` ([requirements](#requirements)).
 
 Then adopt what you want from [Optional additions](#optional-additions). Automatic behavior changes need no code and
@@ -174,10 +176,19 @@ const outbox: ManagerOutbox = {
 };
 ```
 
-**Generated mutation ids.** A write whose mutation id was not supplied (no `x-mutation-id`, no `mutationId` option) gets a
-generated id that cannot match an earlier record, so the manager skips the duplicate lookup and no longer hashes its
-arguments. The record passed to `recordMutation` has `argsHash: ''` for those writes. If your persistence stores or
-indexes `argsHash`, accept the empty string. A supplied id keeps its stable arguments hash and duplicate checks.
+**Effect `append` and `recordMutation`.** They now return `Effect<SyncPosition | void>`, so a log can return the position
+it assigned. An expression-bodied one that returns another value, such as the length `Array.push` returns, was accepted
+as `Effect<void>` and no longer type-checks: return nothing explicitly, for example with `Effect.asVoid`.
+
+**Mutation ids and `argsHash`.** A write without a supplied mutation id (no `x-mutation-id`, no `mutationId` option)
+gets a generated id that cannot match an earlier record, so the manager skips the duplicate lookup and does not hash
+its arguments; its record has `argsHash: ''`, so accept the empty string if your persistence stores or indexes it. A
+supplied id stores the SHA-256 hex digest of its stable arguments JSON. Durable records written by 2.2.0 hold the full
+arguments instead, and the manager still answers a retry against such a record: it accepts a record whose `argsHash`
+equals either the digest or the stable JSON, and never writes the old form. The compatibility is one way: 2.3 reads the
+records 2.2.0 wrote, but 2.2.0 cannot read the digests 2.3 writes, so after a rollback to 2.2.0 a retry of such a
+record answers `conflict`. Keep records until their ids can no longer be retried; a cleared record turns a retry into a
+second source write.
 
 **Realtime bus callback.** The `onEnvelope` callback the manager passes to `realtimeBus.subscribe` is a no-op. Keep
 implementing `subscribe` (the manager calls it when a client connects and releases it when the scope is idle), but do not
@@ -229,10 +240,12 @@ the bus a no-op envelope callback, so bus envelopes are not forwarded to the sha
 ### 6. List read envelopes no longer carry `pageLoaded`
 
 **What changed.** The `envelope` of a `list` read response is `{ managerKey, scope, cursor, changes: [] }`, like a `get`
-read. It used to repeat the page as a `pageLoaded` change next to `value`, which doubled the response size. The cursor
-is unchanged (the resource's `syncCursor`, then `output.syncCursor`, then the outbox's latest cursor), and the store only
-reads `envelope.cursor` from a read. List read envelopes no longer include `sourceClientId` or `metrics`. A `list` handler
-that returns explicit `changes` still gets them in its envelope. This only matters to code that reads raw responses.
+read, and carries `pos` when the outbox implements `head` and the cursor is its head's. It used to repeat the page as a
+`pageLoaded` change next to `value`, which doubled the response size. The cursor comes from the resource, else the
+outbox; a read with none has no `envelope`, and the store reads `envelope.cursor` and `envelope.pos` when there is one.
+See [Read positions](usage.md#persistence-source-commit-and-db-cost) for which cursor a read carries. That envelope no
+longer includes `sourceClientId` or `metrics`. A `list` handler that returns explicit `changes` still gets them in its
+envelope, with its `sourceClientId` and `metrics`. This only matters to code that reads raw responses.
 
 **Before.**
 
@@ -248,15 +261,17 @@ const body = await response.json();
 const items = body.value.items;
 ```
 
-### 7. Idle scopes keep only their newest envelope
+### 7. Idle scopes keep only their newest cursor
 
-**What changed.** When a scope has had no connected stream for `stream.idleTtlMs` (60 seconds by default),
-`MemoryManagerOutbox` now keeps only that scope's newest envelope, on top of the mutation records it already dropped. A
-manager without an `outbox` option uses a `MemoryManagerOutbox`, so it behaves the same. A client reconnecting with
-exactly that cursor resumes without a reset; every older cursor, and the scope's origin cursor, reset and repair.
+**What changed.** When a scope is released or its last stream disconnects, and stays idle for `stream.idleTtlMs` (60
+seconds by default), `MemoryManagerOutbox` now keeps only that scope's newest cursor and no envelope, on top of the
+mutation records it already dropped. A manager without an `outbox` option uses a `MemoryManagerOutbox`, so it behaves
+the same. A client reconnecting with exactly that cursor resumes without repair; every older cursor, and the scope's
+origin cursor, reset and repair. The outbox also keeps at most 4096 scopes and drops the least recently written one; a
+client returning to a dropped scope resets and repairs.
 
-**Why it matters.** Memory per idle scope is bounded to one envelope. A client that was offline longer than the idle TTL
-repairs through a reset instead of replaying.
+**Why it matters.** Memory per idle scope is bounded to one cursor, and the number of scopes is bounded. A client that
+was offline longer than the idle TTL repairs through a reset instead of replaying.
 
 **Action.** None for the browser client, which repairs automatically. If you need replay for longer-offline clients,
 raise `stream.idleTtlMs` or use a durable outbox; custom outboxes are not pruned by the manager.
@@ -291,7 +306,9 @@ Sync Resource no longer uses any of these. Remove them from your code.
   `CacheAdapter` must drop it.
 - **`RuntimeTransport.subscribe`:** the `url` and `streamUrl` options are removed, and `connectUrl`, `managerKey` and
   `scope` are required. The direct per-manager SSE subscription they served is gone with the `/events` route. The
-  `streamUrl` option of `configureSync` is unchanged.
+  `streamUrl` option of `configureSync` is unchanged. This `connectUrl` is the manager's registration endpoint without an
+  `after` cursor, not the `connectUrl` option of `configureSync` (the batch route). A custom transport must read
+  `getCursor?.()` each time it registers and send it as `after`.
 - **Solid:** `SolidStoreListHandle` is removed; use `StoreListHandle`. `SolidClientStore` is the core store type without
   `on` and `subscribe`, plus `core`; every member it had is still there.
 - **Server:** `parseSchema`, `registerSharedStreamManager`, `registerSharedStreamSubscription`,
@@ -354,16 +371,40 @@ createStore({ key: 'notes', params: { workspaceId }, getUrl: (params) => `/api/n
 ## No code change needed
 
 - A restarted server or trimmed outbox now sends a reset for an unknown cursor; the client repairs automatically.
-- Reads carry a replay cursor when the outbox implements `latestCursor` (`MemoryManagerOutbox` does); the read, not a
-  cursor restored from cache, defines the store cursor.
-- A live envelope that arrives while a read is in flight is re-applied over the read response.
+- Reads carry a replay cursor when the resource supplies one or the outbox implements `head` or `latestCursor`
+  (`MemoryManagerOutbox` does); the read, not a cursor restored from cache, defines the store cursor.
+- A live envelope that arrives while a read is in flight is re-applied over the read response
+  ([Ordered Application](usage.md#ordered-application) has the rule).
+- A store of a server that stamps envelopes with positions applies them in order and recovers a missing one by replay or
+  by reading again ([Ordered Application](usage.md#ordered-application)). A server without positions gets no ordered
+  intake: its store applies each envelope when it arrives, as in 2.2.0. The 2.3 client still differs for it in these
+  ways: a stale view is read by its own read with backoff (the repair of a `get` view reports a read error only while
+  its query is the selected one); an empty `pageCursor` in a list answer ends the list, so its page is complete (2.2.0
+  kept it incomplete with an empty `cursorOut`) and a remote add may enter it; a reset, carried as a `reset` change or
+  as the envelope's `reset` manifest, makes every loaded view stale and drops the live-only rows that no loaded view
+  holds; a read that was in flight across a reset, or across more than 1024 retained envelopes, runs again (at most
+  twice, then `conflict`); a read without a position leaves the store's cursor at that read's cursor unless an envelope
+  applied while it ran moved it, as before; a full `itemUpdated` no longer sets the `get` value unless the view holds a
+  value with the same id (2.2.0 also set it from an empty view, or one holding another id, when no list page was
+  active); the late response of a write that already settled is dropped (2.2.0 applied it, so an old response could
+  rewrite newer data and move the cursor back); and a subscriber that a shared registration does not serve reads every
+  loaded view again (see the custom transport section). A `get` that answers `null` keeps `null`, as in 2.2.0.
+- A reset keeps the writes that have no response yet; their response settles them. v1 dropped every pending write.
+- A store caches the stream position beside the cursor, and restores it.
 - A failed realtime registration retries with backoff (1 s doubling to 30 s) until it succeeds or the last subscriber leaves.
 - The tab that owns the stream registers after its first stream attempt, so a registration is not sent twice.
 - Live envelopes for a scope are sent after its replayed envelopes, in order.
-- The client discards malformed SSE chunk frames and counts SSE size limits in UTF-8 bytes.
+- A duplicate of a write that is still in flight joins that attempt and shares its result, even when the two share an
+  order key, and the write keeps its turn while any caller waits. A duplicate that arrives after a failed attempt
+  stored nothing runs the write again. See [Idempotency And Mutation Identity](usage.md#idempotency-and-mutation-identity) for the cancellation rules.
+- A frame the client cannot use (a malformed or inconsistent `sync-chunk`, a reassembled envelope whose UTF-8 length differs from its `totalBytes`, a frame over the bound) ends the stream; the runtime reconnects and registers again from each subscriber's cursor. SSE size limits count UTF-8 bytes.
+- A throwing `onRegistered`, `onHead` or `onReconnect` subscriber callback changes neither a registration nor the stream;
+  the runtime rethrows its error from a microtask, so it surfaces as an uncaught error of the host (in Node that can end
+  the process; a browser `unhandledrejection` handler does not see it).
 - Effect manager routes answer JSON responses as buffered bodies with the same status and headers; only the shared stream
   stays a stream.
-- The cache snapshot format changed, so old browser caches are refetched once.
+- A 2.2.x list snapshot sits under a key without the default query, so a list store never reads it and its hydration
+  reads the first page once; a 2.2.x `get` snapshot keeps the same key and is read.
 - Adapters (`sync-resource/client/react`, `solid`, `vue`) are unchanged, except the Solid type names in [section 9](#9-removed-exports-options-and-fields).
 - TypeScript signatures that only widened (`Validator.parse`, `OperationMeta`, telemetry contexts now extend
   `OperationExecution`) need no change.
@@ -378,9 +419,9 @@ createStore({ key: 'notes', params: { workspaceId }, getUrl: (params) => `/api/n
 
 ### `latestCursor` on a custom outbox
 
-Without it, reads of a custom outbox return no cursor (as in v1). With it, a `list` or `get` read carries the scope's
-latest cursor, captured before the handler runs, so replay covers commits that land between the read and the realtime
-registration. Return the newest cursor, or an origin cursor `readAfter` accepts for an empty scope:
+Without it, and without `head` or a cursor the resource supplies, reads of a custom outbox return no cursor (as in v1).
+With it, a `list` or `get` read that has no cursor from the resource or from `head` carries the scope's latest cursor,
+captured before the handler runs, so replay covers commits that land between the read and the realtime registration. Return the newest cursor, or an origin cursor `readAfter` accepts for an empty scope:
 
 ```ts
 const outbox: ManagerOutbox = {
@@ -393,18 +434,18 @@ const outbox: ManagerOutbox = {
 
 Every returned cursor must be one `readAfter` can find. Return `undefined` when you cannot name a position.
 
-### Cache adapter `keys()`
+### Cache adapter `deleteExpired(now)`
 
-Add `keys()` to your `CacheAdapter` and the runtime removes expired snapshots of scopes that are never opened again: one
-sweep 60 seconds after `configureSync`, at most once a day (it writes a `sync-resource:cache-sweep` entry through the
-adapter). It deletes every expired entry `keys()` returns, so use a store dedicated to Sync Resource.
+Replace the `keys()` method from 2.2.0, which the runtime no longer calls, with `deleteExpired(now)`. When the adapter has it, the
+runtime calls it once, 60 seconds after each `configureSync`, unless that runtime is disposed first, and your adapter deletes every entry with `0 < expiry < now`, ideally
+through an index on `expiry` so no values are loaded. Use a store dedicated to Sync Resource.
 
 ```ts
 const adapter: CacheAdapter = {
 	get: (key) => idb.get(key),
 	set: (key, item) => idb.set(key, item),
 	del: (key) => idb.delete(key),
-	keys: () => idb.keys() // new, optional
+	deleteExpired: (now) => idb.deleteExpiredBefore(now) // new, optional
 };
 ```
 
@@ -488,6 +529,14 @@ const program = Effect.gen(function* () {
 Mounting uses `httpSharedSyncStreamRoute`, `httpSharedSyncConnectRoute`, and `managerHttpRoutes` on Effect's
 `HttpRouter`; see [Effect Server API](./usage.md#effect-server-api).
 
+### `$append` text patches
+
+A patch-only `itemUpdated` can carry `$append` to stream a growing text without resending it
+([usage](usage.md#resource-outputs-and-sync-changes)). Clients before 2.3.0 do not know the operation and cannot apply the append: the text stays as it was, a `$set` or
+`$unset` in the same patch still applies, and a patch that holds only `$append` leaves a stray `$append` field on the
+item it patches; deploy the client first. Every client that can reconnect, including a suspended older tab that resumes, must run 2.3.0 or later before a
+server sends `$append`; until then keep sending full values.
+
 ### `addPlacement: 'sorted'`
 
 Opt in to sorted placement of the current browser's acknowledged `add` writes, using the same `matchesQuery` and
@@ -505,4 +554,22 @@ reconcile.defaults({
 Only for apps that pass their own `transport` to `createRuntime`. Implement the optional
 `holdRegistrations(): () => void` and the store calls it while a read is in flight and releases it after, so queued
 registrations go out together. Call the optional `onRegistered` subscribe callback when a background retry registers a
-subscription, so the store clears that registration error. Without it, nothing changes; `connectUrl` applies only to the built-in transport.
+subscription, so the store clears that registration error. Without them, nothing changes. A custom transport still has to
+read `getCursor?.()` on every registration ([section 9](#9-removed-exports-options-and-fields)); the `connectUrl`
+option of `configureSync` is the batch route, which only the built-in transport uses.
+
+A store of a server with positions also passes `getPosition?.()`, the position its cursor belongs to (it must describe
+the same checkpoint as `getCursor?.()`), and `onHead(head)`, which the transport calls with the scope's newest position.
+The server's `/connect` reads only `after`, the cursor: use the positions to choose which subscriber's checkpoint to
+register from, and always send that checkpoint's cursor as `after`, never the position. Call `onHead` when the server
+announces a head, and implement the optional `requestReplay({ connectUrl, managerKey, scope })` to register that
+subscription again from its current position. Without `onHead` and `requestReplay` a transport cannot learn that the
+last envelope of a quiet scope was lost: a store of such a server recovers the gaps it detects by reading again.
+
+A transport keeps one registration per `{ connectUrl, managerKey, scope }`, however many subscribers share it. See
+[Realtime Protocol](usage.md#realtime-protocol) for which subscriber's checkpoint it registers from, which subscribers
+the registration fits and how refused cursors are handled. A subscriber that registration does not fit gets no
+registration of its own: deliver it, through its `onEnvelope`, an envelope with a `reset` manifest
+(`reason: 'retention_gap'`) once the registration is confirmed, and its store reads every view again. `onReconnect()` is
+only for the physical reconnect of the stream, after which the subscriber must catch up (a store forces a new
+authoritative read of its own view).

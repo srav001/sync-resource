@@ -52,7 +52,7 @@ and repair provide convergence.
 
 ### Client
 
-- `src/client/runtime.ts` — global configuration, transport ownership, batched registration, fetch, reconnect, and cache configuration and sweep
+- `src/client/runtime.ts` — global configuration, transport ownership, batched registration, fetch, reconnect, and cache configuration and expiry scheduling
 - `src/client/store.ts` — hydration, reads, writes, pending commands, events, and lifecycle
 - `src/client/optimistic.ts` — entity/page state, optimistic patches, rebase, and query-family reconciliation
 - `src/client/repair.ts` — the repair-needed check and repair scheduling
