@@ -11,6 +11,7 @@ import {
 import type { ClientWebSocketLike, ConnectOptions, StreamHandlers, SyncTransport } from '../../src/client/core.ts';
 import { effectClientCodecAdapter } from '../../src/client/effect.ts';
 import { collection, contract, events, lens } from '../../src/contract/index.ts';
+import { effectCodecAdapter } from '../../src/server/effect.ts';
 import {
 	createNodeSseSink,
 	createWsSink,
@@ -30,6 +31,7 @@ import type {
 	ServerImpl,
 	WebSocketLike
 } from '../../src/server/index.ts';
+import { createWebSseSink } from '../../src/server/node-sse.ts';
 import {
 	decodeClientFrame,
 	decodeDeltaBody,
@@ -1990,3 +1992,202 @@ function clientFixture() {
 		}
 	};
 }
+
+it('maps plain non-2xx HTTP responses in httpSseTransport to typed SyncErrors preserving status and message', async () => {
+	const cases = [
+		{
+			status: 401,
+			body: JSON.stringify({ message: 'Session ended.' }),
+			tag: 'Unauthorized',
+			message: 'Session ended.'
+		},
+		{ status: 403, body: JSON.stringify({ message: 'No access.' }), tag: 'Forbidden', message: 'No access.' },
+		{ status: 404, body: '', tag: 'NotFound', message: 'Not found.' },
+		{ status: 409, body: '', tag: 'Conflict', message: 'Conflict.' },
+		{ status: 429, body: '', tag: 'RateLimited', message: 'Too many requests.' },
+		{ status: 500, body: 'Internal error', tag: 'Unavailable', message: 'HTTP 500.' },
+		{ status: 504, body: '<html>Gateway Timeout</html>', tag: 'Unavailable', message: 'HTTP 504.' }
+	] as const;
+	for (const entry of cases) {
+		const transport = httpSseTransport('http://sync.local/api/sync', {
+			fetch: async () => new Response(entry.body, { status: entry.status })
+		});
+		await expect(
+			transport.snapshot({ t: 'req', reqId: `r-${entry.status}`, op: 'snapshot', feed: 'notes', params })
+		).rejects.toMatchObject({ _tag: entry.tag, status: entry.status, message: entry.message });
+	}
+	// 3xx redirect does not throw RangeError; non-2xx with ok:true frame is rejected.
+	const redirectTransport = httpSseTransport('http://sync.local/api/sync', {
+		fetch: async () => new Response('', { status: 302 })
+	});
+	await expect(
+		redirectTransport.snapshot({ t: 'req', reqId: 'r-302', op: 'snapshot', feed: 'notes', params })
+	).rejects.toMatchObject({ _tag: 'Protocol' });
+	const bogus503 = httpSseTransport('http://sync.local/api/sync', {
+		fetch: async () =>
+			new Response(
+				JSON.stringify({ t: 'res', reqId: 'r-503-ok', ok: true, at: 0, epoch: 'e', data: { items: [] } }),
+				{
+					status: 503
+				}
+			)
+	});
+	await expect(
+		bogus503.snapshot({ t: 'req', reqId: 'r-503-ok', op: 'snapshot', feed: 'notes', params })
+	).rejects.toMatchObject({ _tag: 'Unavailable', status: 503 });
+});
+
+it('requires a fresh snapshot on reconnect when a feed sets replay: false', async () => {
+	const noReplayContract = contract({
+		settings: collection('settings', {
+			params: Schema.Struct({ orgId: Schema.String }),
+			item: Schema.Struct({ id: Schema.String }),
+			key: (row) => row.id,
+			replay: false
+		})
+	});
+	const log = txLog();
+	using server = serve(
+		noReplayContract,
+		{
+			settings: {
+				check: () => {},
+				snapshot: () => ({ at: log.head('t1'), items: [], range: {}, next: 'end' }),
+				actions: {}
+			}
+		},
+		{ log, prefix: '/api/sync', codecs: effectCodecAdapter, authenticate: () => principal }
+	);
+	const streamRes = await server.fetch(
+		new Request(
+			`http://sync.local/api/sync/stream?v=${PROTOCOL_VERSION}&clientId=c1&term=1&contractVersion=${noReplayContract.version}&sessionGen=1`,
+			{ headers: { accept: 'text/event-stream' } }
+		)
+	);
+	const reader = streamRes.body!.getReader();
+	let text = '';
+	let welcome: { sessionId: string; term: number } | undefined;
+	while (!welcome) {
+		const chunk = await reader.read();
+		text += new TextDecoder().decode(chunk.value);
+		for (const line of text.split('\n')) {
+			if (line.startsWith('data: ')) {
+				const frame = JSON.parse(line.slice(6));
+				if (frame.t === 'welcome') {
+					welcome = frame;
+				}
+			}
+		}
+	}
+	const controlRes = await server.fetch(
+		new Request(
+			`http://sync.local/api/sync/control?sessionId=${encodeURIComponent(welcome.sessionId)}&term=${welcome.term}`,
+			{
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify([
+					{
+						t: 'sub',
+						add: [
+							{ subId: 's1', gen: 1, feed: 'settings', params: { orgId: 't1' }, at: 0, epoch: log.epoch }
+						]
+					}
+				])
+			}
+		)
+	);
+	const controlBody = (await controlRes.json()) as {
+		ok: boolean;
+		frames: Array<{ t: string; results?: Array<{ subId: string; status: string }> }>;
+	};
+	expect(controlBody.ok).toBe(true);
+	let subResult = controlBody.frames.find((frame) => frame.t === 'subResult');
+	while (!subResult) {
+		const chunk = await reader.read();
+		text += new TextDecoder().decode(chunk.value);
+		for (const line of text.split('\n')) {
+			if (line.startsWith('data: ')) {
+				const frame = JSON.parse(line.slice(6));
+				if (frame.t === 'subResult') {
+					subResult = frame;
+				}
+			}
+		}
+	}
+	expect(subResult.results?.[0]).toMatchObject({ subId: 's1', status: 'snapshot_required' });
+	// Fetching a fresh snapshot grants one attach at that cut without looping, while a later stale reconnect requires a new snapshot.
+	const snapRes = await server.fetch(
+		new Request('http://sync.local/api/sync/settings', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				t: 'req',
+				reqId: 'snap-1',
+				op: 'snapshot',
+				feed: 'settings',
+				params: { orgId: 't1' }
+			})
+		})
+	);
+	const snapBody = (await snapRes.json()) as { ok: boolean; at: number; epoch: string };
+	expect(snapBody.ok).toBe(true);
+	const attachRes = await server.fetch(
+		new Request(
+			`http://sync.local/api/sync/control?sessionId=${encodeURIComponent(welcome.sessionId)}&term=${welcome.term}`,
+			{
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify([
+					{
+						t: 'sub',
+						add: [
+							{
+								subId: 's1',
+								gen: 2,
+								feed: 'settings',
+								params: { orgId: 't1' },
+								at: snapBody.at,
+								epoch: snapBody.epoch
+							}
+						]
+					}
+				])
+			}
+		)
+	);
+	expect(((await attachRes.json()) as { ok: boolean }).ok).toBe(true);
+	let attachResult: { t: string; results?: Array<{ subId: string; gen: number; status: string }> } | undefined;
+	while (!attachResult) {
+		const chunk = await reader.read();
+		text += new TextDecoder().decode(chunk.value);
+		for (const line of text.split('\n')) {
+			if (line.startsWith('data: ')) {
+				const frame = JSON.parse(line.slice(6));
+				if (frame.t === 'subResult' && frame.results?.[0]?.gen === 2) {
+					attachResult = frame;
+				}
+			}
+		}
+	}
+	await reader.cancel();
+	expect(attachResult.results?.[0]).toMatchObject({ subId: 's1', gen: 2, status: 'resumed' });
+});
+
+it('enqueues single pre-encoded SSE chunks in createWebSseSink for router SseFrameCache reuse', async () => {
+	const { response, sink } = createWebSseSink(() => {});
+	expect(typeof sink.writePreEncodedSse).toBe('function');
+	const preEncoded = new TextEncoder().encode('data: {"t":"ping"}\n\n');
+	expect(sink.writePreEncodedSse!(preEncoded)).toBe(true);
+	expect(sink.writeCoalescedDelta('d:s1:1', new TextEncoder().encode('{"ops":[]}'))).toBe(true);
+	sink.close();
+	const reader = response.body!.getReader();
+	const chunks: string[] = [];
+	for (;;) {
+		const next = await reader.read();
+		if (next.done) {
+			break;
+		}
+		chunks.push(new TextDecoder().decode(next.value));
+	}
+	expect(chunks).toEqual([':ok\n\n', 'data: {"t":"ping"}\n\n', 'data: d:s1:1\t{"ops":[]}\n\n']);
+});

@@ -3,8 +3,6 @@ import type { ConnectionSink } from '../core/router.ts';
 import { DEFAULT_MAX_FRAME_BYTES, encodeUtf8, SSE_HEARTBEAT_BYTES, syncError } from '../shared/index.ts';
 
 const SSE_DATA_PREFIX = encodeUtf8('data: ');
-const SSE_TAB = encodeUtf8('\t');
-const SSE_SUFFIX = encodeUtf8('\n\n');
 const SSE_OPEN_BYTES = encodeUtf8(':ok\n\n');
 const sseHeaders = {
 	'content-type': 'text/event-stream; charset=utf-8',
@@ -195,15 +193,12 @@ export function createWebSseSink(
 			onClose();
 		}
 	}
-	function write(...parts: readonly Uint8Array[]): boolean {
+	function write(bytes: Uint8Array): boolean {
 		const target = controller;
-		const bytes = parts.reduce((sum, part) => sum + part.byteLength, 0);
-		if (!target || (target.desiredSize ?? 0) < bytes) {
+		if (!target || (target.desiredSize ?? 0) < bytes.byteLength) {
 			return false;
 		}
-		for (const part of parts) {
-			target.enqueue(part);
-		}
+		target.enqueue(bytes);
 		return true;
 	}
 	const stream = new ReadableStream<Uint8Array>(
@@ -219,9 +214,9 @@ export function createWebSseSink(
 	return {
 		response: new Response(stream, { headers: sseHeaders }),
 		sink: {
-			writeFrame: (json, bytes) => write(SSE_DATA_PREFIX, bytes ?? encodeUtf8(json), SSE_SUFFIX),
-			writeCoalescedDelta: (header, body) =>
-				write(SSE_DATA_PREFIX, encodeUtf8(header), SSE_TAB, body, SSE_SUFFIX),
+			writePreEncodedSse: write,
+			writeFrame: (json, bytes) => write(buildSseFrame(SSE_DATA_PREFIX, bytes ?? encodeUtf8(json))),
+			writeCoalescedDelta: (header, body) => write(buildSseFrame(encodeUtf8(`data: ${header}\t`), body)),
 			writeHeartbeat: () => write(SSE_HEARTBEAT_BYTES),
 			bufferedBytes: () => (controller ? maxPendingBytes - (controller.desiredSize ?? 0) : 0),
 			close(reason) {

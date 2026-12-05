@@ -427,6 +427,36 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #projectLens: LensProjection;
 	readonly #initialEpoch: string;
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
+	readonly #snapshotGrants = new Map<string, number>();
+
+	#grantKey(tenantId: string, scopeKey: string, epoch: string, at: number): string {
+		return `${tenantId}\0${scopeKey}\0${epoch}\0${at}`;
+	}
+
+	#grantSnapshot(tenantId: string, scopeKey: string, epoch: string, at: number): void {
+		const key = this.#grantKey(tenantId, scopeKey, epoch, at);
+		this.#snapshotGrants.set(key, (this.#snapshotGrants.get(key) ?? 0) + 1);
+		if (this.#snapshotGrants.size > 4096) {
+			const oldest = this.#snapshotGrants.keys().next().value;
+			if (oldest !== undefined) {
+				this.#snapshotGrants.delete(oldest);
+			}
+		}
+	}
+
+	#consumeSnapshotGrant(tenantId: string, scopeKey: string, epoch: string, at: number): boolean {
+		const key = this.#grantKey(tenantId, scopeKey, epoch, at);
+		const count = this.#snapshotGrants.get(key) ?? 0;
+		if (count <= 0) {
+			return false;
+		}
+		if (count === 1) {
+			this.#snapshotGrants.delete(key);
+		} else {
+			this.#snapshotGrants.set(key, count - 1);
+		}
+		return true;
+	}
 
 	constructor(
 		contract: Contract<Feeds>,
@@ -577,13 +607,6 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				continue;
 			}
 			const scopeKey = makeScopeKey(feedName, spec.params);
-			const replay =
-				kind !== 'events' && spec.at !== undefined && spec.epoch !== undefined
-					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)
-					: undefined;
-			const resumed = kind === 'events' || replay?.ok === true;
-			const catchingUp = replay?.ok === true && replay.entries.length > 0;
-			const at = replay?.ok ? spec.at! : this.log.head(conn.tenantId);
 			const epoch = this.log.epoch;
 			const classKey = stableJson([
 				scopeKey,
@@ -609,6 +632,19 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				});
 				continue;
 			}
+			const allowsReplay = feed === undefined || !('replay' in feed) || feed.replay !== false;
+			const canResume =
+				allowsReplay ||
+				(spec.at !== undefined &&
+					spec.epoch !== undefined &&
+					this.#consumeSnapshotGrant(conn.tenantId, scopeKey, spec.epoch, spec.at));
+			const replay =
+				kind !== 'events' && canResume && spec.at !== undefined && spec.epoch !== undefined
+					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)
+					: undefined;
+			const resumed = kind === 'events' || replay?.ok === true;
+			const catchingUp = replay?.ok === true && replay.entries.length > 0;
+			const at = replay?.ok ? spec.at! : this.log.head(conn.tenantId);
 			const sub = {
 				conn,
 				subId,
@@ -977,6 +1013,9 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 					checkRevision(row.rev);
 				}
 			}
+			if (feed !== undefined && 'replay' in feed && feed.replay === false) {
+				this.#grantSnapshot(tenantId, scopeKey, replay.epoch, replay.head);
+			}
 			return { ...snapshot, at: replay.head, epoch: replay.epoch, includedMutations: [...included] };
 		}
 		const range = snapshot.range ?? (snapshot.bound === undefined ? undefined : { to: snapshot.bound });
@@ -1057,6 +1096,9 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 						break;
 				}
 			}
+		}
+		if (feed !== undefined && 'replay' in feed && feed.replay === false) {
+			this.#grantSnapshot(tenantId, scopeKey, replay.epoch, replay.head);
 		}
 		return {
 			...snapshot,

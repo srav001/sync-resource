@@ -103,6 +103,41 @@ async function boundedBody(response: Response, maxBytes: number, signal?: AbortS
 	}
 }
 
+function httpStatusError(status: number, raw: string) {
+	let message: string | undefined;
+	if (raw.trimStart().startsWith('{')) {
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (isJsonObject(parsed) && isString(parsed.message) && parsed.message) {
+				message = parsed.message;
+			}
+		} catch {
+			// Ignore non-JSON bodies from upstream proxies.
+		}
+	}
+	switch (status) {
+		case 401:
+			return syncError('Unauthorized', message ?? 'Unauthorized.', { status });
+		case 403:
+			return syncError('Forbidden', message ?? 'Forbidden.', { status });
+		case 404:
+			return syncError('NotFound', message ?? 'Not found.', { status });
+		case 409:
+			return syncError('Conflict', message ?? 'Conflict.', { status });
+		case 429:
+			return syncError('RateLimited', message ?? 'Too many requests.', { status, retryable: true });
+		default:
+			if (status >= 500 && status <= 599) {
+				return syncError('Unavailable', message ?? `HTTP ${status}.`, { status, retryable: status >= 502 });
+			}
+			return syncError(
+				'Protocol',
+				message ?? `Unexpected HTTP sync response (HTTP ${status}).`,
+				status >= 400 && status <= 599 ? { status } : undefined
+			);
+	}
+}
+
 export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
 	const base = baseUrl.replace(/\/+$/u, '');
 	const fetcher = options?.fetch ?? globalThis.fetch.bind(globalThis);
@@ -129,14 +164,21 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 			path += `/jobs/${encodeURIComponent(req.action)}/${encodeURIComponent(req.jobId)}?${query}`;
 			init = { signal };
 		}
-		const raw = await boundedBody(await request(path, init), maxBytes, signal);
-		const frame = decodeFrame(raw, maxBytes);
-		if (
-			frame.t !== 'res' ||
-			(frame.reqId !== req.reqId && (frame.ok || frame.reqId !== '')) ||
-			(frame.ok && (frame.chunkId !== undefined || frame.done !== undefined))
-		) {
-			throw syncError('Protocol', 'Unexpected HTTP sync response.');
+		const response = await request(path, init);
+		const raw = await boundedBody(response, maxBytes, signal);
+		const decoded = decodeServerFrame(raw, maxBytes);
+		const frame = decoded.ok ? decoded.value : undefined;
+		const validRes =
+			frame !== undefined &&
+			frame.t === 'res' &&
+			(frame.reqId === req.reqId || (!frame.ok && frame.reqId === '')) &&
+			!(frame.ok && (frame.chunkId !== undefined || frame.done !== undefined)) &&
+			(response.ok || !frame.ok);
+		if (!validRes) {
+			if (!response.ok) {
+				throw httpStatusError(response.status, raw);
+			}
+			throw decoded.ok ? syncError('Protocol', 'Unexpected HTTP sync response.') : decoded.error;
 		}
 		if (frame.ok && (req.op === 'snapshot' || req.op === 'extend')) {
 			checkItems(itemCount(frame.data), options);
