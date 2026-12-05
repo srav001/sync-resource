@@ -1,58 +1,21 @@
-import { SyncError, syncError, type SyncErrorCode, type SyncErrorOptions } from './protocol.ts';
+import type { SyncError } from './errors.ts';
 
-export class SyncOk<TValue, TError extends SyncError = SyncError> {
-	readonly status = 'ok';
-	readonly value: TValue;
-
-	constructor(value: TValue) {
-		this.value = value;
-	}
-
-	isOk(): this is SyncOk<TValue, TError> {
-		return true;
-	}
-
-	isErr(): this is SyncErr<TValue, TError> {
-		return false;
-	}
+export interface SyncOk<T> {
+	readonly ok: true;
+	readonly value: T;
 }
 
-export class SyncErr<TValue, TError extends SyncError = SyncError> {
-	readonly status = 'error';
-	readonly error: TError;
-
-	constructor(errorValue: TError) {
-		this.error = errorValue;
-	}
-
-	isOk(): this is SyncOk<never, TError> {
-		return false;
-	}
-
-	isErr(): this is SyncErr<TValue, TError> {
-		return true;
-	}
+export interface SyncErr<E> {
+	readonly ok: false;
+	readonly error: E;
 }
 
-export type SyncResult<TValue, TError extends SyncError = SyncError> = SyncOk<TValue, TError> | SyncErr<TValue, TError>;
+export type SyncResult<T, E = SyncError> = SyncOk<T> | SyncErr<E>;
 
-export function ok(): SyncOk<void, never>;
-export function ok<TValue>(value: TValue): SyncOk<TValue, never>;
-export function ok<TValue>(value?: TValue): SyncOk<TValue | void, never> {
-	return new SyncOk(value);
+export function ok<T>(value: T): SyncOk<T> {
+	return { ok: true, value };
 }
 
-export function err(code: SyncErrorCode, message: string, options?: SyncErrorOptions): SyncErr<never, SyncError>;
-export function err<TError extends SyncError>(errorValue: TError): SyncErr<never, TError>;
-export function err(
-	...args:
-		| readonly [errorValue: SyncError]
-		| readonly [code: SyncErrorCode, message: string, options?: SyncErrorOptions]
-): SyncErr<never, SyncError> {
-	if (args.length === 1) {
-		return new SyncErr(args[0]);
-	}
-
-	const [code, message, options] = args;
-	return new SyncErr(syncError(code, message, options));
+export function err<E>(error: E): SyncErr<E> {
+	return { ok: false, error };
 }

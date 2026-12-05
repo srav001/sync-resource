@@ -1,385 +1,657 @@
-import { isFiniteNumber, isRecord, isString } from './guards.ts';
+import { isSyncWireError, syncError } from './errors.ts';
+import type { SyncError, SyncWireError } from './errors.ts';
+import { err, ok } from './result.ts';
+import type { SyncResult } from './result.ts';
+import {
+	appendedUtf8Bytes,
+	byteLengthUtf8,
+	encodeUtf8,
+	isBoolean,
+	isFiniteNumber,
+	isJsonObject,
+	isJsonValue,
+	isString
+} from './stableJson.ts';
+import type { JsonObject, JsonValue, SortKey } from './stableJson.ts';
 
-export const syncErrorCodes = [
-	'validation',
-	'bad_request',
-	'unauthorized',
-	'forbidden',
-	'not_found',
-	'conflict',
-	'payload_too_large',
-	'rate_limited',
-	'aborted',
-	'timeout',
-	'disposed',
-	'internal'
-] as const;
+export const PROTOCOL_VERSION = 3 as const;
+export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
+export const DEFAULT_CREDIT = 64;
 
-export type SyncErrorCode = (typeof syncErrorCodes)[number];
-export type SyncRecoverySource = 'memory' | 'idb' | 'server';
-export type SyncErrorOrigin = 'read' | 'cache' | 'registration' | 'write';
-
-export type SyncErrorRecovery =
-	| { readonly restored: true; readonly source: SyncRecoverySource }
-	| { readonly restored?: false; readonly source?: never };
-
-export interface SyncProtocolError {
-	readonly code: SyncErrorCode;
-	readonly message: string;
-	readonly details?: unknown;
-	readonly recovery?: SyncErrorRecovery;
+interface Handshake {
+	readonly v: 3;
+	readonly contractVersion: string;
+	readonly term: number;
+	readonly sessionGen?: number;
+	readonly maxFrameBytes?: number;
 }
 
-export interface SyncErrorOptions {
-	readonly details?: unknown;
-	readonly cause?: unknown;
-	readonly recovery?: SyncErrorRecovery;
-	readonly origin?: SyncErrorOrigin;
+export interface HelloFrame extends Handshake {
+	readonly t: 'hello';
+	readonly clientId: string;
 }
 
-export class SyncError extends Error implements SyncProtocolError {
-	readonly code: SyncErrorCode;
-	readonly details?: unknown;
-	readonly cause?: unknown;
-	readonly recovery?: SyncErrorRecovery;
-	readonly origin?: SyncErrorOrigin;
-
-	constructor(code: SyncErrorCode, message: string, options?: SyncErrorOptions) {
-		super(message);
-		this.name = 'SyncError';
-		this.code = code;
-		this.details = options?.details;
-		this.cause = options?.cause;
-		this.recovery = options?.recovery;
-		this.origin = options?.origin;
-	}
-
-	toJSON(): SyncProtocolError {
-		return toSyncProtocolError(this);
-	}
+export interface WelcomeFrame extends Required<Handshake> {
+	readonly t: 'welcome';
+	readonly sessionId: string;
+	readonly defaultCredit: number;
+	readonly heartbeatMs: number;
 }
 
-export interface CostMetric {
-	readonly name: string;
-	readonly value: number;
-	readonly unit: string;
+export interface SubRemoveSpec {
+	readonly subId: string;
+	readonly gen: number;
 }
 
-const syncResetReasons = [
-	'retention_gap',
-	'manual',
-	'auth_changed',
-	'schema_changed',
-	'cache_policy_changed',
-	'repair',
-	'replay_failed'
-] as const;
+export interface SubAddSpec extends SubRemoveSpec {
+	readonly feed: string;
+	readonly params: JsonValue;
+	readonly query?: JsonValue;
+	readonly window?: SnapshotWindow;
+	readonly at?: number;
+	readonly epoch?: string;
+	readonly attachedRefs?: Readonly<Record<string, readonly string[]>>;
+}
 
-export type SyncResetReason = (typeof syncResetReasons)[number];
+export interface SubFrame {
+	readonly t: 'sub';
+	readonly add?: readonly SubAddSpec[];
+	readonly remove?: readonly SubRemoveSpec[];
+}
 
-export interface ResetManifest {
+export interface SubResultEntry extends SubRemoveSpec {
+	readonly status: 'resumed' | 'snapshot_required' | 'denied';
+	readonly epoch?: string;
+	readonly at?: number;
+	readonly error?: SyncWireError;
+}
+
+export interface SubResultFrame {
+	readonly t: 'subResult';
+	readonly results: readonly SubResultEntry[];
+}
+
+interface Request {
+	readonly t: 'req';
+	readonly reqId: string;
+}
+
+interface FeedRequest extends Request {
+	readonly feed: string;
+	readonly params: JsonValue;
+}
+
+interface SnapshotWindow {
+	readonly limit?: number;
+	readonly after?: string;
+}
+
+export interface SnapshotReqFrame extends FeedRequest, SnapshotWindow {
+	readonly op: 'snapshot' | 'extend';
+	readonly query?: JsonValue;
+	readonly subId?: string;
+	readonly gen?: number;
+}
+
+export interface ActionReqFrame extends FeedRequest {
+	readonly op: 'action';
+	readonly action: string;
+	readonly input: JsonValue;
+	readonly mutationId: string;
+	readonly attempt: number;
+	readonly clientNamespace: string;
+}
+
+export interface JobStatusReqFrame extends FeedRequest {
+	readonly op: 'jobStatus';
+	readonly action: string;
+	readonly jobId: string;
+}
+
+export interface CancelReqFrame extends Request {
+	readonly op: 'cancel';
+	readonly targetReqId: string;
+}
+
+export type ReqFrame = SnapshotReqFrame | ActionReqFrame | JobStatusReqFrame | CancelReqFrame;
+
+interface ResponseFrame {
+	readonly t: 'res';
+	readonly reqId: string;
+	readonly at?: number;
+}
+
+export interface ResOkFrame extends ResponseFrame {
+	readonly ok: true;
+	readonly data: JsonValue;
+	readonly epoch?: string;
+	readonly chunkId?: number;
+	readonly done?: boolean;
+}
+
+export interface ResErrFrame extends ResponseFrame {
+	readonly ok: false;
+	readonly error: SyncWireError;
+	readonly outcomeUnknown?: boolean;
+	readonly actionError?: JsonValue;
+}
+
+export type ResFrame = ResOkFrame | ResErrFrame;
+
+interface RowRevision {
+	readonly key: string;
+	readonly rev: number;
+}
+
+export type DeltaOp =
+	| (RowRevision &
+			(
+				| {
+						readonly op: 'upsert';
+						readonly row: JsonValue;
+						readonly sortKey?: SortKey;
+						readonly sourceScope?: string;
+				  }
+				| { readonly op: 'remove'; readonly sourceScope?: string }
+				| {
+						readonly op: 'append';
+						readonly field: string;
+						readonly textGen: number;
+						readonly baseOffset: number;
+						readonly chunk: string;
+				  }
+				| { readonly op: 'attachUpsert'; readonly kind: string; readonly row: JsonValue }
+				| { readonly op: 'attachRemove'; readonly kind: string }
+			))
+	| { readonly op: 'advance'; readonly through: number };
+
+export interface DeltaBody {
+	readonly epoch: string;
+	readonly fromExclusive: number;
+	readonly throughInclusive: number;
+	readonly ops: readonly DeltaOp[];
+	readonly includedMutations?: readonly string[];
+}
+
+export interface DeltaFrame extends DeltaBody, SubRemoveSpec {
+	readonly t: 'delta';
+}
+
+export interface EventFrame extends SubRemoveSpec {
+	readonly t: 'event';
+	readonly eventId: string;
+	readonly payload: JsonValue;
+}
+
+const resetReasons = ['gap', 'restart', 'evicted', 'overflow', 'schema', 'manual'] as const;
+const resetReasonSet: ReadonlySet<JsonValue | undefined> = new Set(resetReasons);
+export type ResetReason = (typeof resetReasons)[number];
+
+export interface ResetFrame extends SubRemoveSpec {
+	readonly t: 'reset';
+	readonly reason: ResetReason;
+}
+
+export interface RevokedFrame extends SubRemoveSpec {
+	readonly t: 'revoked';
 	readonly scope: string;
-	readonly reason: SyncResetReason;
-	readonly affectedFamilies?: readonly string[];
-	readonly previousCursor?: string;
-	readonly nextCursor?: string;
-	readonly schemaVersion?: string;
-	readonly authVersion?: string;
-	readonly cachePolicyVersion?: string;
+	readonly reason?: string;
 }
 
-export interface PageLoadedChange<TItem = unknown> {
-	readonly type: 'pageLoaded';
-	readonly items: readonly TItem[];
-	readonly pageCursor?: string;
-	readonly syncCursor?: string;
+export interface AckItem extends SubRemoveSpec {
+	readonly seq: number;
 }
 
-export interface ItemAddedChange<TValue = unknown> {
-	readonly type: 'itemAdded';
-	readonly id: string;
-	readonly value: TValue;
+export interface AckFrame {
+	readonly t: 'ack';
+	readonly items: readonly AckItem[];
 }
 
-export interface ItemUpdatedChange<TValue = unknown, TPatch = unknown> {
-	readonly type: 'itemUpdated';
-	readonly id: string;
-	readonly patch?: TPatch;
-	readonly value?: TValue;
+export interface CreditItem extends SubRemoveSpec {
+	readonly add: number;
+	readonly grantSeq?: number;
 }
 
-// A patch `$append` entry: the string at the path had length `at` (UTF-16 code units) before `text` was appended.
-export interface TextAppend {
-	readonly at: number;
-	readonly text: string;
+export interface CreditFrame {
+	readonly t: 'credit';
+	readonly items: readonly CreditItem[];
 }
 
-export interface ItemDeletedChange<TTombstone = unknown> {
-	readonly type: 'itemDeleted';
-	readonly id: string;
-	readonly tombstone?: TTombstone;
+export interface PingFrame {
+	readonly t: 'ping';
+	readonly ts: number;
 }
 
-export interface ResetChange {
-	readonly type: 'reset';
-	readonly manifest: ResetManifest;
+export interface PongFrame {
+	readonly t: 'pong';
+	readonly ts: number;
 }
 
-export type SyncChange = PageLoadedChange | ItemAddedChange | ItemUpdatedChange | ItemDeletedChange | ResetChange;
+export type ClientWireFrame = HelloFrame | SubFrame | ReqFrame | AckFrame | CreditFrame | PingFrame | PongFrame;
+export type ServerWireFrame =
+	| WelcomeFrame
+	| SubResultFrame
+	| ResFrame
+	| DeltaFrame
+	| EventFrame
+	| ResetFrame
+	| RevokedFrame
+	| PingFrame
+	| PongFrame;
 
-export interface SyncSignal<TPayload = unknown> {
-	readonly type: string;
-	readonly payload: TPayload;
+function isSubId(value: unknown): value is string {
+	return isString(value) && value.length > 0 && !/[,\t\r\n]/u.test(value);
 }
 
-// Where a committed state envelope sits in its scope's log: the log's epoch and the envelope's contiguous sequence
-// number within it (the first envelope of an epoch is 1, an empty scope's head is 0). Positions compare only within
-// one manager key, scope and epoch.
-export type SyncPosition = readonly [epoch: string, seq: number];
-
-export interface SyncEnvelope {
-	readonly managerKey: string;
-	readonly scope: string;
-	readonly cursor: string;
-	readonly pos?: SyncPosition;
-	readonly sourceMutationId?: string;
-	readonly sourceClientId?: string;
-	readonly changes: readonly SyncChange[];
-	readonly signals?: readonly SyncSignal[];
-	readonly reset?: ResetManifest;
-	readonly metrics?: readonly CostMetric[];
-}
-
-export interface SyncHttpOk<TValue> {
-	readonly isOk: true;
-	readonly isError: false;
-	readonly value: TValue;
-	readonly envelope?: SyncEnvelope;
-}
-
-export interface SyncHttpError {
-	readonly isOk: false;
-	readonly isError: true;
-	readonly error: SyncProtocolError;
-}
-
-export type SyncHttpResult<TValue> = SyncHttpOk<TValue> | SyncHttpError;
-
-const syncErrorCodeSet: ReadonlySet<string> = new Set(syncErrorCodes);
-
-export function syncError(code: SyncErrorCode, message: string, options?: SyncErrorOptions): SyncError {
-	return new SyncError(code, message, options);
-}
-
-export function normalizeSyncError(cause: unknown): SyncError {
-	if (isSyncError(cause)) {
-		return cause;
+export function formatSubTarget(subId: string, gen: number): string {
+	if (!isSubId(subId) || !isPosInt(gen)) {
+		throw new RangeError('Invalid subscription target.');
 	}
+	return `${subId}@${gen}`;
+}
 
-	if (isSyncProtocolError(cause)) {
-		return syncError(cause.code, cause.message, { details: cause.details, recovery: cause.recovery });
+export function parseSubTarget(token: string): SubRemoveSpec | undefined {
+	const separator = token.lastIndexOf('@');
+	const subId = token.slice(0, separator);
+	const suffix = token.slice(separator + 1);
+	const gen = Number(suffix);
+	return separator > 0 && /^[1-9][0-9]*$/u.test(suffix) && isPosInt(gen) && isSubId(subId)
+		? { subId, gen }
+		: undefined;
+}
+
+export function encodeCoalescedDelta(targets: readonly string[], bodyJson: string): string {
+	return `${targets.join(',')}\t${bodyJson}`;
+}
+
+export type ParsedWireLine =
+	| { readonly kind: 'coalesced'; readonly targets: readonly string[]; readonly bodyJson: string }
+	| { readonly kind: 'frame'; readonly raw: string };
+
+export function parseWireLine(line: string, maxBytes?: number): ParsedWireLine {
+	if (maxBytes !== undefined && (!isByteLimit(maxBytes) || exceedsBytes(line, maxBytes))) {
+		throw new RangeError('Invalid wire byte limit or payload exceeds its byte limit.');
 	}
-
-	if (cause instanceof Error) {
-		return syncError('internal', cause.message || 'Sync operation failed.', { cause });
+	const separator = line.indexOf('\t');
+	if (separator > 0 && !/^\s*\{/u.test(line)) {
+		return { kind: 'coalesced', targets: line.slice(0, separator).split(','), bodyJson: line.slice(separator + 1) };
 	}
-
-	return syncError('internal', String(cause), { cause });
+	return { kind: 'frame', raw: line };
 }
 
-export function toSyncProtocolError(error: SyncError | SyncProtocolError): SyncProtocolError {
-	return {
-		code: error.code,
-		message: error.message,
-		details: error.details,
-		recovery: error.recovery
-	};
+function isNonNegInt(value: unknown): value is number {
+	return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= 0;
 }
 
-export function syncHttpError(error: SyncError | SyncProtocolError): SyncHttpError {
-	return { isOk: false, isError: true, error: toSyncProtocolError(error) };
+function isPosInt(value: unknown): value is number {
+	return isNonNegInt(value) && value > 0;
 }
 
-export function syncErrorToHttpStatus(error: Pick<SyncProtocolError, 'code'>): number {
-	switch (error.code) {
-		case 'bad_request':
-		case 'validation':
-			return 400;
-		case 'unauthorized':
-			return 401;
-		case 'forbidden':
-			return 403;
-		case 'not_found':
-			return 404;
-		case 'conflict':
-			return 409;
-		case 'payload_too_large':
-			return 413;
-		case 'rate_limited':
-			return 429;
-		case 'aborted':
-			return 499;
-		case 'timeout':
-			return 504;
-		case 'disposed':
-		case 'internal':
-			return 500;
-		default: {
-			const exhaustive: never = error.code;
-			return exhaustive;
-		}
-	}
+function isByteLimit(value: number): boolean {
+	return Number.isFinite(value) && value > 0;
 }
 
-// Several codes share a status; the later, more general one wins (bad_request over validation, internal over disposed).
-export function syncErrorCodeFromHttpStatus(status: number): SyncErrorCode {
+function exceedsBytes(raw: string, maxBytes: number): boolean {
+	return raw.length > maxBytes || byteLengthUtf8(raw) > maxBytes;
+}
+
+function optional(value: JsonValue | undefined, test: (value: JsonValue) => boolean): boolean {
+	return value === undefined || test(value);
+}
+
+function listOf<T>(value: unknown, isItem: (cause: unknown) => cause is T): value is readonly T[] {
+	return Array.isArray(value) && value.every(isItem);
+}
+
+function hasSubTarget({ subId, gen }: JsonObject): boolean {
+	return isSubId(subId) && isPosInt(gen);
+}
+
+function isSubRemove(value: unknown): value is SubRemoveSpec {
+	return isJsonObject(value) && hasSubTarget(value);
+}
+
+function hasWindow({ limit, after }: JsonObject): boolean {
+	return optional(limit, isFiniteNumber) && optional(after, isString);
+}
+
+function isSubAdd(value: unknown): value is SubAddSpec {
 	return (
-		[...syncErrorCodes].reverse().find((code) => syncErrorToHttpStatus({ code }) === status) ??
-		(status >= 500 ? 'internal' : 'bad_request')
+		isJsonObject(value) &&
+		hasSubTarget(value) &&
+		isString(value.feed) &&
+		isJsonValue(value.params) &&
+		optional(value.query, isJsonValue) &&
+		optional(value.at, isNonNegInt) &&
+		(value.at === undefined ? optional(value.epoch, isString) : isString(value.epoch)) &&
+		optional(value.window, (window) => isJsonObject(window) && hasWindow(window)) &&
+		optional(
+			value.attachedRefs,
+			(refs) => isJsonObject(refs) && Object.values(refs).every((ids) => listOf(ids, isString))
+		)
 	);
 }
 
-export function isSyncErrorCode(value: unknown): value is SyncErrorCode {
-	return isString(value) && syncErrorCodeSet.has(value);
+function isSubResult(value: unknown): value is SubResultEntry {
+	return (
+		isJsonObject(value) &&
+		hasSubTarget(value) &&
+		(value.status === 'resumed' || value.status === 'snapshot_required' || value.status === 'denied') &&
+		optional(value.epoch, isString) &&
+		optional(value.at, isNonNegInt) &&
+		optional(value.error, isSyncWireError)
+	);
 }
 
-export function isSyncErrorRecovery(value: unknown): value is SyncErrorRecovery {
-	if (!isRecord(value)) {
-		return false;
-	}
-	if (value.restored === true) {
-		return isSyncRecoverySource(value.source);
-	}
-	if (value.restored === undefined || value.restored === false) {
-		return value.source === undefined;
-	}
-	return false;
+function isAckItem(value: unknown): value is AckItem {
+	return isJsonObject(value) && hasSubTarget(value) && isNonNegInt(value.seq);
 }
 
-export function isSyncProtocolError(value: unknown): value is SyncProtocolError {
-	if (!isRecord(value)) {
-		return false;
-	}
-	if (!isSyncErrorCode(value.code) || !isString(value.message)) {
-		return false;
-	}
-	return value.recovery === undefined || isSyncErrorRecovery(value.recovery);
+function isCreditItem(value: unknown): value is CreditItem {
+	return (
+		isJsonObject(value) && hasSubTarget(value) && isFiniteNumber(value.add) && optional(value.grantSeq, isPosInt)
+	);
 }
 
-export function isSyncError(value: unknown): value is SyncError {
-	return value instanceof SyncError;
-}
-
-export function isResetManifest(value: unknown): value is ResetManifest {
-	if (!isRecord(value)) {
+function isReq(value: JsonObject): boolean {
+	if (!isString(value.reqId)) {
 		return false;
 	}
-	if (
-		!isString(value.scope) ||
-		!isSyncResetReason(value.reason) ||
-		!isOptionalString(value.previousCursor) ||
-		!isOptionalString(value.nextCursor) ||
-		!isOptionalString(value.schemaVersion) ||
-		!isOptionalString(value.authVersion) ||
-		!isOptionalString(value.cachePolicyVersion)
-	) {
+	if (value.op === 'cancel') {
+		return isString(value.targetReqId);
+	}
+	if (!isString(value.feed) || !isJsonValue(value.params)) {
 		return false;
 	}
-	if (value.affectedFamilies === undefined) {
-		return true;
-	}
-	return Array.isArray(value.affectedFamilies) && value.affectedFamilies.every(isString);
-}
-
-export function isSyncChange(value: unknown): value is SyncChange {
-	if (!isRecord(value) || !isString(value.type)) {
-		return false;
-	}
-	switch (value.type) {
-		case 'pageLoaded':
+	switch (value.op) {
+		case 'snapshot':
+		case 'extend':
 			return (
-				Array.isArray(value.items) && isOptionalString(value.pageCursor) && isOptionalString(value.syncCursor)
+				optional(value.query, isJsonValue) &&
+				hasWindow(value) &&
+				optional(value.subId, isSubId) &&
+				optional(value.gen, isPosInt)
 			);
-		case 'itemAdded':
-			return isString(value.id) && 'value' in value;
-		case 'itemUpdated':
-			return isString(value.id);
-		case 'itemDeleted':
-			return isString(value.id);
-		case 'reset':
-			return isResetManifest(value.manifest);
+		case 'action':
+			return (
+				isString(value.action) &&
+				isJsonValue(value.input) &&
+				isString(value.mutationId) &&
+				isPosInt(value.attempt) &&
+				isString(value.clientNamespace)
+			);
+		case 'jobStatus':
+			return isString(value.action) && isString(value.jobId);
 		default:
 			return false;
 	}
 }
 
-export function isSyncSignal(value: unknown): value is SyncSignal {
-	return isRecord(value) && isString(value.type);
-}
-
-export function isSyncEnvelope(value: unknown): value is SyncEnvelope {
-	if (!isRecord(value)) {
+function isRes(value: JsonObject): boolean {
+	if (!isString(value.reqId) || !optional(value.at, isNonNegInt)) {
 		return false;
 	}
-	if (
-		!isString(value.managerKey) ||
-		!isString(value.scope) ||
-		!isString(value.cursor) ||
-		!isOptionalString(value.sourceMutationId) ||
-		!isOptionalString(value.sourceClientId) ||
-		(value.pos !== undefined && !isSyncPosition(value.pos)) ||
-		!Array.isArray(value.changes) ||
-		!value.changes.every(isSyncChange)
-	) {
-		return false;
+	if (value.ok === true) {
+		return (
+			isJsonValue(value.data) &&
+			optional(value.epoch, isString) &&
+			optional(value.chunkId, isNonNegInt) &&
+			(value.done === undefined || (isBoolean(value.done) && isNonNegInt(value.chunkId)))
+		);
 	}
-	if (value.signals !== undefined && (!Array.isArray(value.signals) || !value.signals.every(isSyncSignal))) {
-		return false;
-	}
-	if (value.reset !== undefined && !isResetManifest(value.reset)) {
-		return false;
-	}
-	if (value.metrics !== undefined && (!Array.isArray(value.metrics) || !value.metrics.every(isCostMetric))) {
-		return false;
-	}
-	return true;
+	return (
+		value.ok === false &&
+		isSyncWireError(value.error) &&
+		optional(value.outcomeUnknown, isBoolean) &&
+		optional(value.actionError, isJsonValue)
+	);
 }
 
-export function isSyncPosition(value: unknown): value is SyncPosition {
-	if (!Array.isArray(value) || value.length !== 2 || !isString(value[0])) {
+function isSortPart(value: unknown): value is string | number {
+	return isString(value) || isFiniteNumber(value);
+}
+
+function isDeltaOp(value: unknown): value is DeltaOp {
+	if (!isJsonObject(value)) {
 		return false;
 	}
-	const seq: unknown = value[1];
-	return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0;
-}
-
-export const MAX_BATCH_CONNECTS = 64;
-
-export function isSyncHttpResult<TValue = unknown>(value: unknown): value is SyncHttpResult<TValue> {
-	if (!isRecord(value)) {
+	if (value.op === 'advance') {
+		return isNonNegInt(value.through);
+	}
+	if (!isString(value.key) || !isNonNegInt(value.rev)) {
 		return false;
 	}
-	if (value.isOk === true && value.isError === false) {
-		return value.envelope === undefined || isSyncEnvelope(value.envelope);
+	switch (value.op) {
+		case 'upsert':
+			return (
+				isJsonValue(value.row) &&
+				optional(value.sortKey, (key) => listOf(key, isSortPart)) &&
+				optional(value.sourceScope, isString)
+			);
+		case 'remove':
+			return optional(value.sourceScope, isString);
+		case 'append':
+			return (
+				isString(value.field) &&
+				isNonNegInt(value.textGen) &&
+				isNonNegInt(value.baseOffset) &&
+				isString(value.chunk)
+			);
+		case 'attachUpsert':
+			return isString(value.kind) && isJsonValue(value.row);
+		case 'attachRemove':
+			return isString(value.kind);
+		default:
+			return false;
 	}
-	if (value.isOk === false && value.isError === true) {
-		return isSyncProtocolError(value.error);
+}
+
+function hasDeltaBody(value: JsonObject): boolean {
+	return (
+		isString(value.epoch) &&
+		isNonNegInt(value.fromExclusive) &&
+		isNonNegInt(value.throughInclusive) &&
+		value.throughInclusive >= value.fromExclusive &&
+		listOf(value.ops, isDeltaOp) &&
+		optional(value.includedMutations, (ids) => listOf(ids, isString))
+	);
+}
+
+function isHandshake({ v, contractVersion, term }: JsonObject): boolean {
+	return v === PROTOCOL_VERSION && isString(contractVersion) && isFiniteNumber(term);
+}
+
+type FrameChecks<F extends { readonly t: string }> = Readonly<Record<F['t'], (value: JsonObject) => boolean>>;
+
+function hasTag<F extends { readonly t: string }>(value: unknown, checks: FrameChecks<F>): value is F {
+	if (!isJsonObject(value) || !isString(value.t) || !Object.hasOwn(checks, value.t)) {
+		return false;
 	}
-	return false;
+	return checks[value.t as F['t']](value);
 }
 
-function isSyncRecoverySource(value: unknown): value is SyncRecoverySource {
-	return value === 'memory' || value === 'idb' || value === 'server';
+const heartbeat = ({ ts }: JsonObject) => isFiniteNumber(ts);
+const clientChecks: FrameChecks<ClientWireFrame> = {
+	hello: (value) =>
+		isHandshake(value) &&
+		isString(value.clientId) &&
+		optional(value.sessionGen, isFiniteNumber) &&
+		optional(value.maxFrameBytes, isFiniteNumber),
+	sub: ({ add, remove }) =>
+		optional(add, (items) => listOf(items, isSubAdd)) && optional(remove, (items) => listOf(items, isSubRemove)),
+	req: isReq,
+	ack: ({ items }) => listOf(items, isAckItem),
+	credit: ({ items }) => listOf(items, isCreditItem),
+	ping: heartbeat,
+	pong: heartbeat
+};
+const serverChecks: FrameChecks<ServerWireFrame> = {
+	welcome: (value) =>
+		isHandshake(value) &&
+		isString(value.sessionId) &&
+		isFiniteNumber(value.sessionGen) &&
+		isFiniteNumber(value.maxFrameBytes) &&
+		isFiniteNumber(value.defaultCredit) &&
+		isFiniteNumber(value.heartbeatMs),
+	subResult: ({ results }) => listOf(results, isSubResult),
+	res: isRes,
+	delta: (value) => hasSubTarget(value) && hasDeltaBody(value),
+	event: (value) => hasSubTarget(value) && isString(value.eventId) && isJsonValue(value.payload),
+	reset: (value) => hasSubTarget(value) && resetReasonSet.has(value.reason),
+	revoked: (value) => hasSubTarget(value) && isString(value.scope) && optional(value.reason, isString),
+	ping: heartbeat,
+	pong: heartbeat
+};
+
+function decodeJson<T>(
+	raw: string,
+	maxBytes: number,
+	validate: (cause: unknown) => cause is T
+): SyncResult<T, SyncError> {
+	if (!isByteLimit(maxBytes)) {
+		return err(syncError('Protocol', 'Wire byte limit must be finite and positive.'));
+	}
+	if (exceedsBytes(raw, maxBytes)) {
+		return err(syncError('Protocol', 'Wire payload exceeds its byte limit.'));
+	}
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch (cause) {
+		return err(syncError('Protocol', 'Invalid wire JSON.', { cause }));
+	}
+	return validate(value) ? ok(value) : err(syncError('Protocol', 'Invalid wire payload.'));
 }
 
-function isSyncResetReason(value: unknown): value is SyncResetReason {
-	return syncResetReasons.some((reason) => reason === value);
+export function decodeServerFrame(
+	raw: string,
+	maxBytes = DEFAULT_MAX_FRAME_BYTES
+): SyncResult<ServerWireFrame, SyncError> {
+	return decodeJson(raw, maxBytes, (value): value is ServerWireFrame => hasTag<ServerWireFrame>(value, serverChecks));
 }
 
-function isCostMetric(value: unknown): value is CostMetric {
-	return isRecord(value) && isString(value.name) && isFiniteNumber(value.value) && isString(value.unit);
+export function decodeClientFrame(
+	raw: string,
+	maxBytes = DEFAULT_MAX_FRAME_BYTES
+): SyncResult<ClientWireFrame, SyncError> {
+	return decodeJson(raw, maxBytes, (value): value is ClientWireFrame => hasTag<ClientWireFrame>(value, clientChecks));
 }
 
-function isOptionalString(value: unknown): value is string | undefined {
-	return value === undefined || isString(value);
+export function decodeDeltaBody(raw: string, maxBytes = DEFAULT_MAX_FRAME_BYTES): SyncResult<DeltaBody, SyncError> {
+	return decodeJson(raw, maxBytes, (value): value is DeltaBody => isJsonObject(value) && hasDeltaBody(value));
+}
+
+export function encodeWireFrame(frame: ClientWireFrame | ServerWireFrame): string {
+	return JSON.stringify(frame);
+}
+
+export function encodeSseLine(payload: string): string {
+	return `data: ${payload.replace(/\r\n|[\r\n]/gu, '\ndata: ')}\n\n`;
+}
+
+export function encodeSseBytes(payload: string): Uint8Array {
+	return encodeUtf8(encodeSseLine(payload));
+}
+
+export const SSE_HEARTBEAT_BYTES: Uint8Array = encodeUtf8(':hb\n\n');
+
+export interface SseParserOptions {
+	readonly maxEventBytes?: number;
+}
+
+export class SseParser {
+	readonly #maxEventBytes: number;
+	#line: string[] = [];
+	#lineBytes = 0;
+	#skipLf = false;
+	#data: string[] = [];
+	#dataBytes = 0;
+
+	constructor(options?: SseParserOptions) {
+		const { maxEventBytes = DEFAULT_MAX_FRAME_BYTES } = options ?? {};
+		this.#maxEventBytes = maxEventBytes;
+		if (!isByteLimit(this.#maxEventBytes)) {
+			throw new RangeError('SSE byte limit must be finite and positive.');
+		}
+	}
+
+	push(chunk: string): SyncResult<readonly string[], SyncError> {
+		const events: string[] = [];
+		const endings = /[\r\n]/gu;
+		let offset = 0;
+		while (offset < chunk.length) {
+			if (this.#skipLf && chunk[offset] === '\n') {
+				offset++;
+			}
+			this.#skipLf = false;
+			endings.lastIndex = offset;
+			const ending = endings.exec(chunk);
+			const end = ending?.index ?? chunk.length;
+			if (this.#lineBytes + end - offset > this.#maxEventBytes + 6) {
+				return this.#overflow(events);
+			}
+			if (end > offset) {
+				const fragment = chunk.slice(offset, end);
+				this.#lineBytes += appendedUtf8Bytes(this.#line.at(-1) ?? '', fragment);
+				this.#line.push(fragment);
+			}
+			const first = this.#line[0] ?? '';
+			const prefix =
+				first.length >= 6
+					? first
+					: this.#line
+							.slice(0, 6)
+							.map((part) => part.slice(0, 6))
+							.join('');
+			const dataStart = prefix.startsWith('data:')
+				? prefix[5] === ' '
+					? 6
+					: 5
+				: ending && this.#lineBytes === 4 && prefix === 'data'
+					? 4
+					: 0;
+			const dataBytes = this.#dataBytes + this.#lineBytes - dataStart + Number(this.#data.length > 0);
+			if (this.#lineBytes > this.#maxEventBytes + 6 || (dataStart > 0 && dataBytes > this.#maxEventBytes)) {
+				return this.#overflow(events);
+			}
+			if (!ending) {
+				break;
+			}
+			if (this.#line.length === 0) {
+				if (this.#data.length > 0) {
+					events.push(this.#data.join('\n'));
+					this.#data = [];
+					this.#dataBytes = 0;
+				}
+			} else if (dataStart > 0) {
+				this.#dataBytes = dataBytes;
+				this.#data.push(this.#line.join('').slice(dataStart));
+			}
+			this.#line = [];
+			this.#lineBytes = 0;
+			this.#skipLf = ending[0] === '\r';
+			offset = end + 1;
+		}
+		return ok(events);
+	}
+
+	reset(): void {
+		this.#line = [];
+		this.#lineBytes = 0;
+		this.#skipLf = false;
+		this.#data = [];
+		this.#dataBytes = 0;
+	}
+
+	#overflow(events: string[]): SyncResult<never, SyncError> {
+		this.reset();
+		const details = events.length > 0 ? { events } : undefined;
+		return err(syncError('Protocol', 'SSE event exceeds its byte limit.', { details }));
+	}
+}
+
+export interface Port {
+	readonly send: (message: string) => void;
+	readonly onMessage: (listener: (message: string) => void) => () => void;
+	readonly dispose: () => void;
 }

@@ -3,13 +3,13 @@ import { defineConfig } from 'vite-plus';
 export default defineConfig({
 	pack: {
 		entry: {
-			'client/core': './src/client/core.ts',
-			'client/react': './src/client/react.ts',
-			'client/solid': './src/client/solid.ts',
-			'client/vue': './src/client/vue.ts',
+			contract: './src/contract/index.ts',
+			shared: './src/shared/index.ts',
 			server: './src/server/index.ts',
 			'server/effect': './src/server/effect.ts',
-			shared: './src/shared/index.ts'
+			'client/core': './src/client/core.ts',
+			'client/effect': './src/client/effect.ts',
+			'client/solid': './src/client/solid.ts'
 		},
 		format: 'esm',
 		platform: 'neutral',

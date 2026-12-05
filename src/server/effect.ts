@@ -1,914 +1,861 @@
-import { Cause, Context, Effect, Exit, Layer, Predicate, Scope, Tracer } from 'effect';
-import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
+import { Cause, Context, Effect, Exit, Fiber, Queue, Schema, Scope, Tracer } from 'effect';
 
-import {
-	isSyncError,
-	normalizeSyncError,
-	type AnySchema,
-	type CostMetric,
-	type InferSchemaOutput,
-	type SyncEnvelope,
-	type SyncError,
-	type SyncPosition
-} from '../shared/index.ts';
-import { err, ok, type SyncResult } from '../shared/result.ts';
-import { httpSharedSyncConnect } from './connectBatch.ts';
-import {
-	manager as plainManager,
-	type CreateManagerOptions,
-	type Manager as PlainManager,
-	type ManagerWriteArgs
-} from './manager.ts';
-import {
-	resource as plainResource,
-	executionForCommit,
-	methodKinds,
-	takesOptionsOnly,
-	type MethodKind,
-	type Resource as PlainResource,
-	type ResourceMethodMap
-} from './resource.ts';
-import { httpSharedSyncRelease, httpSharedSyncStream } from './streamMultiplexer.ts';
+import { standardCodecAdapter } from '../contract/index.ts';
 import type {
-	AuthorizeResult,
-	ManagerHttpHandlers,
-	ManagerMutationRecord,
-	ManagerOutbox,
-	ManagerOutboxRead,
-	ManagerTelemetryContext,
-	MethodType,
-	OperationExecution,
-	OperationOptions,
-	ResourceCommitContext,
-	ResourceCommitResult,
-	ResourceHandlerContext,
-	ResourceOk,
-	ResourceOptions,
-	ResourceSignalOk,
-	ResourceStateOk,
-	ResourceTelemetryContext,
-	ScopeHead,
-	ScopeValue,
-	SyncBatchOutput
-} from './types.ts';
+	ActionErr,
+	AnyActionSpec,
+	AnyCollectionContract,
+	AnyFeed,
+	CodecAdapter,
+	CommitResult,
+	Contract,
+	EffectSchemaLike,
+	EventPayloadOf,
+	EventsFeedKeys,
+	FeedItem,
+	FeedParams,
+	HasOutcome,
+	LensContract,
+	OutcomeVal,
+	RuntimeCodec,
+	SnapshotContext,
+	SnapshotResult,
+	Val,
+	ValueSnapshotResult,
+	Wire
+} from '../contract/index.ts';
+import type { SyncLogConfig, TxLogStorageAdapter } from '../core/log.ts';
+import * as Kernel from '../core/server-kernel.ts';
+import type { KernelLimits, PrincipalContext, ResolvedSub } from '../core/server-kernel.ts';
+import { fromWireError, isSyncError, syncError } from '../shared/index.ts';
+import type {
+	ActionReqFrame,
+	HelloFrame,
+	JobStatusReqFrame,
+	JsonValue,
+	ResErrFrame,
+	ResFrame,
+	SnapshotReqFrame,
+	SubAddSpec,
+	SubFrame,
+	SyncError,
+	WelcomeFrame
+} from '../shared/index.ts';
+import {
+	cancelledRequest,
+	createServerLifecycle,
+	httpControls,
+	httpRequest,
+	offerHttpCut,
+	openWebSse,
+	orderedSubscriptions,
+	queryFields,
+	readBody,
+	readLimit,
+	requestError,
+	requestId,
+	responseJson,
+	routeMatcher,
+	websocketDriver
+} from './http.ts';
+import type { DriverLimits, RequestFrame, WebSocketLike } from './http.ts';
+import type { CommitContext, JobStatus, JobStatusContext, LensSnapshot, MutationEmitter } from './index.ts';
+import type { NodeSseResponseLike } from './node-sse.ts';
+import {
+	broadcastCommit,
+	checkNamespace,
+	checkSubScope,
+	codecCache,
+	commitValue,
+	contractLookup,
+	createKernel,
+	jobStatusPlan,
+	lensProjector,
+	collectEmission,
+	persistCommit,
+	prepareReply,
+	resolvedSub,
+	snapshotPlan,
+	snapshotReplyPlan,
+	sourceScopeKey,
+	success,
+	transactionKernel,
+	transactionRunner,
+	verifyJob,
+	wireJson
+} from './shared.ts';
+import type { EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
-const EffectEnvironmentTypeId: unique symbol = Symbol('@sync-resource/effect/environment');
-const PlainResourceTypeId: unique symbol = Symbol.for('@sync-resource/effect/plain-resource');
-const unboundedSignal = new AbortController().signal;
-const managerHttpMethods = [
-	['GET', 'get'],
-	['GET', 'list'],
-	['POST', 'add'],
-	['POST', 'mutate'],
-	['POST', 'delete'],
-	['POST', 'connect']
-] as const;
-
-export type EffectOperationOptions = Omit<OperationOptions, 'signal' | 'environment'>;
-export type EffectResourceSelf = Partial<
-	Record<MethodKind, (...args: readonly unknown[]) => Effect.Effect<unknown, SyncError, never>>
->;
-
-type ResourceCallMap = Partial<
-	Record<MethodKind, (...args: readonly unknown[]) => Promise<SyncResult<unknown, SyncError>>>
->;
-type EffectRuntimeMethod = <TArgs>(
-	args: TArgs,
-	options?: EffectOperationOptions
-) => Effect.Effect<unknown, SyncError, unknown>;
-type EffectRuntimeMethodMap = Partial<Record<MethodKind, EffectRuntimeMethod>>;
-type RuntimeBoundManager = {
-	readonly key: string;
-	readonly params: object;
-	readonly scope: string;
-} & Partial<
-	Record<
-		MethodKind,
-		((options?: EffectOperationOptions) => Effect.Effect<unknown, SyncError, unknown>) | EffectRuntimeMethod
-	>
->;
-
-interface AdaptedResourceDefinition {
-	readonly kind: MethodKind;
-	handler<TArgs>(
-		args: TArgs & { readonly ctx: ResourceHandlerContext; readonly self: ResourceCallMap }
-	): Promise<SyncResult<unknown, SyncError>>;
-	batchHandler?<TArgs>(
-		args: TArgs & { readonly ctx: ResourceHandlerContext }
-	): Promise<SyncResult<unknown, SyncError>>;
+function codecError(cause: unknown): SyncError {
+	return isSyncError(cause)
+		? cause
+		: syncError('Validation', cause instanceof Error ? cause.message : 'Schema validation failed', { cause });
 }
 
-export interface EffectResourceCommit<R> {
-	commit(context: ResourceCommitContext): Effect.Effect<ResourceCommitResult | void, SyncError, R>;
+type ServiceFreeSchema = Schema.Top & EffectSchemaLike<unknown, unknown>;
+type JsonCodec = Schema.toCodecJson<ServiceFreeSchema>;
+
+interface CompiledEffectCodec {
+	readonly decode: ReturnType<typeof Schema.decodeUnknownEffect<JsonCodec>>;
+	readonly encode: ReturnType<typeof Schema.encodeEffect<JsonCodec>>;
 }
-export type EffectResourceHandlerOk<T, R> =
-	| (Omit<ResourceStateOk<T>, 'sourceCommit'> & { readonly sourceCommit?: EffectResourceCommit<R> })
-	| ResourceSignalOk;
+const jsonCodecs = new WeakMap<Schema.Top, CompiledEffectCodec>();
 
-type HandlerValue<T, R> = T | EffectResourceHandlerOk<T, R>;
-type Handler<TArgs, TOutput, R> = (
-	args: TArgs & { readonly ctx: ResourceHandlerContext; readonly self: EffectResourceSelf }
-) => Effect.Effect<HandlerValue<TOutput, R>, SyncError, R>;
-type BatchHandler<TParams extends object, TItem, TOutput, R> = (args: {
-	readonly params: TParams;
-	readonly items: readonly TItem[];
-	readonly ctx: ResourceHandlerContext;
-}) => Effect.Effect<EffectSyncBatchOutput<EffectResourceHandlerOk<TOutput, R>, R>, SyncError, R>;
-
-type EffectSyncBatchOutput<TOutput, R> = Omit<SyncBatchOutput<TOutput>, 'sourceCommit'> & {
-	readonly sourceCommit?: EffectResourceCommit<R>;
-};
-
-declare const EffectMethodTypeId: unique symbol;
-interface EffectMethod<Type, R> {
-	readonly [EffectMethodTypeId]?: { readonly type: Type; readonly requirements: R };
-}
-
-type SchemaField<Key extends 'query' | 'input', T> = [T] extends [never]
-	? { readonly [K in Key]?: never }
-	: { readonly [K in Key]: AnySchema<T> };
-type MethodArgs<TParams extends object, TQuery, TInput> = { readonly params: TParams } & ([TQuery] extends [never]
-	? object
-	: { readonly query: TQuery }) &
-	([TInput] extends [never] ? object : { readonly input: TInput });
-type BatchItem<TQuery, TInput> = ([TQuery] extends [never] ? object : { readonly query: TQuery }) &
-	([TInput] extends [never] ? object : { readonly input: TInput });
-type OutputSchema<TKind extends MethodKind, TOutput> = TKind extends 'get' | 'list'
-	? { readonly output: AnySchema<TOutput> }
-	: { readonly output?: AnySchema<TOutput> };
-
-export type EffectMethodDefinition<
-	TKind extends MethodKind,
-	TParams extends object,
-	TQuery,
-	TInput,
-	TOutput,
-	R
-> = EffectMethod<MethodType<TQuery, TInput, TOutput>, R> & { readonly kind: TKind } & EffectMethodOptions<
-		TKind,
-		TParams,
-		TQuery,
-		TInput,
-		TOutput,
-		R
-	>;
-
-type EffectMethodOptions<TKind extends MethodKind, TParams extends object, TQuery, TInput, TOutput, R> = SchemaField<
-	'query',
-	TQuery
-> &
-	SchemaField<'input', TInput> &
-	OutputSchema<TKind, TOutput> & {
-		readonly handler: Handler<MethodArgs<TParams, TQuery, TInput>, NoInfer<TOutput>, R>;
-		readonly batchHandler?: TKind extends 'add' | 'mutate' | 'delete'
-			? BatchHandler<TParams, BatchItem<TQuery, TInput>, NoInfer<TOutput>, R>
-			: never;
-	};
-
-export type EffectResourceMethodDefinition<TParams extends object = object> =
-	| EffectMethodDefinition<'get', TParams, unknown, never, unknown, unknown>
-	| EffectMethodDefinition<'list', TParams, unknown, never, unknown, unknown>
-	| EffectMethodDefinition<'add', TParams, never, unknown, unknown, unknown>
-	| EffectMethodDefinition<'mutate', TParams, unknown, unknown, unknown, unknown>
-	| EffectMethodDefinition<'delete', TParams, unknown, never, unknown, unknown>;
-export type EffectResourceMethodMap = Partial<Record<MethodKind, { readonly kind: MethodKind }>>;
-
-export interface EffectMethodBuilder<TParams extends object> {
-	get<TOutput, R = never>(
-		definition: EffectMethodOptions<'get', TParams, never, never, TOutput, R>
-	): EffectMethodDefinition<'get', TParams, never, never, TOutput, R>;
-	get<TQuery, TOutput, R = never>(
-		definition: EffectMethodOptions<'get', TParams, TQuery, never, TOutput, R>
-	): EffectMethodDefinition<'get', TParams, TQuery, never, TOutput, R>;
-	list<TOutput, R = never>(
-		definition: EffectMethodOptions<'list', TParams, never, never, TOutput, R>
-	): EffectMethodDefinition<'list', TParams, never, never, TOutput, R>;
-	list<TQuery, TOutput, R = never>(
-		definition: EffectMethodOptions<'list', TParams, TQuery, never, TOutput, R>
-	): EffectMethodDefinition<'list', TParams, TQuery, never, TOutput, R>;
-	add<TInput, TOutput = void, R = never>(
-		definition: EffectMethodOptions<'add', TParams, never, TInput, TOutput, R>
-	): EffectMethodDefinition<'add', TParams, never, TInput, TOutput, R>;
-	mutate<TInput, TOutput = void, R = never>(
-		definition: EffectMethodOptions<'mutate', TParams, never, TInput, TOutput, R>
-	): EffectMethodDefinition<'mutate', TParams, never, TInput, TOutput, R>;
-	mutate<TQuery, TInput, TOutput = void, R = never>(
-		definition: EffectMethodOptions<'mutate', TParams, TQuery, TInput, TOutput, R>
-	): EffectMethodDefinition<'mutate', TParams, TQuery, TInput, TOutput, R>;
-	delete<TOutput = void, R = never>(
-		definition: EffectMethodOptions<'delete', TParams, never, never, TOutput, R>
-	): EffectMethodDefinition<'delete', TParams, never, never, TOutput, R>;
-	delete<TQuery, TOutput = void, R = never>(
-		definition: EffectMethodOptions<'delete', TParams, TQuery, never, TOutput, R>
-	): EffectMethodDefinition<'delete', TParams, TQuery, never, TOutput, R>;
-}
-
-type EffectMethodType<T> = T extends EffectMethod<infer Type, infer _Requirements> ? Type : never;
-
-export interface EffectResourceWriteMethod<TArgs, TOutput, R> {
-	(args: TArgs, options?: EffectOperationOptions): Effect.Effect<ResourceOk<TOutput>, SyncError, R>;
-	(
-		args: readonly TArgs[],
-		options?: EffectOperationOptions
-	): Effect.Effect<SyncBatchOutput<ResourceOk<TOutput>>, SyncError, R>;
-}
-
-type EffectResourceMethod<TParams extends object, T, R> = T extends { readonly kind: infer Kind }
-	? EffectMethodType<T> extends MethodType<infer Query, infer Input, infer Output>
-		? Kind extends 'add' | 'mutate' | 'delete'
-			? EffectResourceWriteMethod<
-					([Query] extends [never] ? object : { readonly query: Query }) &
-						([Input] extends [never] ? object : { readonly input: Input }) & { readonly params: TParams },
-					Output,
-					R
-				>
-			: (
-					args: { readonly params: TParams } & ([Query] extends [never] ? object : { readonly query: Query }),
-					options?: EffectOperationOptions
-				) => Effect.Effect<ResourceOk<Output>, SyncError, R>
-		: never
-	: never;
-
-export type EffectResource<TParams extends object, TMethods extends EffectResourceMethodMap> = {
-	readonly [K in keyof TMethods]: EffectResourceMethod<TParams, TMethods[K], ResourceRequirements<TMethods>>;
-} & {
-	readonly definition: { readonly params: AnySchema<TParams>; readonly methods: TMethods };
-	readonly type: {
-		readonly params: TParams;
-		readonly methods: { readonly [K in keyof TMethods]: EffectMethodType<TMethods[K]> };
-	};
-	readonly [PlainResourceTypeId]: PlainResource<TParams, ResourceMethodMap>;
-};
-
-interface EffectResourceLike {
-	readonly definition: { readonly methods: EffectResourceMethodMap };
-	readonly type: { readonly params: object; readonly methods: unknown };
-	readonly [PlainResourceTypeId]: unknown;
-}
-
-export interface EffectResourceOptions extends Omit<ResourceOptions, 'telemetry' | 'handleError'> {
-	readonly telemetry?: {
-		start?(this: void, context: ResourceTelemetryContext): Effect.Effect<void, SyncError>;
-		success?(
-			this: void,
-			context: ResourceTelemetryContext,
-			metrics: readonly CostMetric[]
-		): Effect.Effect<void, SyncError>;
-		error?(this: void, context: ResourceTelemetryContext, error: SyncError): Effect.Effect<void, SyncError>;
-	};
-	handleError?(this: void, error: SyncError, context: ResourceTelemetryContext): Effect.Effect<void, SyncError>;
-}
-
-const effectMethodBuilder = {
-	get: <TDefinition extends {}>(definition: TDefinition) => ({ kind: 'get', ...definition }),
-	list: <TDefinition extends {}>(definition: TDefinition) => ({ kind: 'list', ...definition }),
-	add: <TDefinition extends {}>(definition: TDefinition) => ({ kind: 'add', ...definition }),
-	mutate: <TDefinition extends {}>(definition: TDefinition) => ({ kind: 'mutate', ...definition }),
-	delete: <TDefinition extends {}>(definition: TDefinition) => ({ kind: 'delete', ...definition })
-} as EffectMethodBuilder<object>;
-
-export function resource<TParamsSchema extends AnySchema<object>, const TMethods extends EffectResourceMethodMap>(
-	params: TParamsSchema,
-	factory: (method: EffectMethodBuilder<InferSchemaOutput<TParamsSchema>>) => TMethods,
-	options?: EffectResourceOptions
-): EffectResource<InferSchemaOutput<TParamsSchema>, TMethods> {
-	const methods = factory(effectMethodBuilder as EffectMethodBuilder<InferSchemaOutput<TParamsSchema>>);
-	const plain = plainResource(params, () => adaptResourceDefinitions(methods), adaptResourceOptions(options));
-	const calls: EffectRuntimeMethodMap = {};
-	for (const kind of methodKinds(methods)) {
-		const call = plain[kind];
-		if (Predicate.isFunction(call)) {
-			const runtimeCall = call as <TArgs>(
-				args: TArgs,
-				options?: OperationOptions
-			) => Promise<SyncResult<unknown, SyncError>>;
-			calls[kind] = <TArgs>(args: TArgs, options?: EffectOperationOptions) =>
-				liftKernel((signal, context) => runtimeCall(args, operationOptions(options, signal, context)));
-		}
+function effectJsonCodec(schema: Schema.Top): CompiledEffectCodec {
+	const cached = jsonCodecs.get(schema);
+	if (cached) {
+		return cached;
 	}
-	return {
-		...calls,
-		definition: { params, methods },
-		type: plain.type,
-		[PlainResourceTypeId]: plain
-	} as EffectResource<InferSchemaOutput<TParamsSchema>, TMethods>;
+	// SAFETY: Contract schemas are constrained to codecs that require no services.
+	const json = Schema.toCodecJson(schema as ServiceFreeSchema);
+	const codec = { decode: Schema.decodeUnknownEffect(json), encode: Schema.encodeEffect(json) };
+	jsonCodecs.set(schema, codec);
+	return codec;
 }
 
-type ResourceParams<T> = T extends { readonly type: { readonly params: infer P extends object } } ? P : never;
-type ResourceDefinitions<T> = T extends { readonly definition: { readonly methods: infer M } } ? M : never;
-type MethodRequirements<T> = T extends { readonly handler: infer THandler }
-	? THandler extends (...args: never[]) => infer TResult
-		? TResult extends Effect.Effect<unknown, SyncError, infer R>
-			? R
-			: never
-		: never
-	: never;
-type ResourceRequirements<TMethods> = MethodRequirements<TMethods[keyof TMethods]>;
-
-export interface EffectManagerWriteMethod<TArgs, TOutput, R> {
-	(args: TArgs, options?: EffectOperationOptions): Effect.Effect<TOutput, SyncError, R>;
-	(args: readonly TArgs[], options?: EffectOperationOptions): Effect.Effect<SyncBatchOutput<TOutput>, SyncError, R>;
-}
-
-type EffectManagerMethod<T, R> =
-	EffectMethodType<T> extends MethodType<infer Query, infer Input, infer Output>
-		? [Query] extends [never]
-			? [Input] extends [never]
-				? (options?: EffectOperationOptions) => Effect.Effect<Output, SyncError, R>
-				: EffectManagerWriteMethod<{ readonly input: Input }, Output, R>
-			: [Input] extends [never]
-				? (
-						args: { readonly query: Query },
-						options?: EffectOperationOptions
-					) => Effect.Effect<Output, SyncError, R>
-				: EffectManagerWriteMethod<{ readonly query: Query; readonly input: Input }, Output, R>
-		: never;
-
-export type EffectBoundManager<TKey extends string, TResource> = {
-	readonly [K in keyof ResourceDefinitions<TResource>]: EffectManagerMethod<
-		ResourceDefinitions<TResource>[K],
-		ResourceRequirements<ResourceDefinitions<TResource>>
-	>;
-} & { readonly key: TKey; readonly params: ResourceParams<TResource>; readonly scope: string };
-
-export interface EffectManager<TKey extends string, TResource, TContext = undefined> {
-	readonly key: TKey;
-	readonly type: {
-		readonly key: TKey;
-		readonly params: ResourceParams<TResource>;
-		readonly methods: TResource extends { readonly type: { readonly methods: infer M } } ? M : never;
-	};
-	readonly http: ManagerHttpHandlers<
-		TContext,
-		ResourceParams<TResource>,
-		TResource extends { readonly type: { readonly methods: infer M } } ? M : never
-	>;
-	readonly _effectRequirements?: () => ResourceRequirements<ResourceDefinitions<TResource>>;
-	bind(params: ResourceParams<TResource>, context?: TContext): EffectBoundManager<TKey, TResource>;
-}
-
-interface EffectOutboxReads<R> {
-	readAfter(this: void, scope: string, cursor: string, limit: number): Effect.Effect<ManagerOutboxRead, SyncError, R>;
-	latestCursor?(this: void, scope: string): Effect.Effect<string | undefined, SyncError, R>;
-	head?(this: void, scope: string): Effect.Effect<ScopeHead | undefined, SyncError, R>;
-}
-export interface EffectManagerOutbox<R> extends EffectOutboxReads<R> {
-	append(this: void, envelope: SyncEnvelope): Effect.Effect<SyncPosition | void, SyncError, R>;
-}
-export interface EffectManagerPersistence<R> extends EffectOutboxReads<R> {
-	readMutation(
-		this: void,
-		scope: string,
-		mutationId: string
-	): Effect.Effect<ManagerMutationRecord | undefined, SyncError, R>;
-	recordMutation(this: void, record: ManagerMutationRecord): Effect.Effect<SyncPosition | void, SyncError, R>;
-}
-export interface EffectManagerRealtimeBus<R> {
-	publish(this: void, envelope: SyncEnvelope): Effect.Effect<void, SyncError, R>;
-	subscribe(
-		this: void,
-		scope: string,
-		onEnvelope: (envelope: SyncEnvelope) => void
-	): Effect.Effect<void, SyncError, R | Scope.Scope>;
-}
-
-export interface CreateEffectManagerOptions<TKey extends string, TResource, TContext, R> {
-	readonly key: TKey;
-	readonly resource: TResource;
-	readonly authorize: (
-		context: TContext | undefined,
-		params: ResourceParams<TResource>
-	) => Effect.Effect<AuthorizeResult, SyncError, R>;
-	scope(params: ResourceParams<TResource>): ScopeValue;
-	readonly maxPayloadBytes?: number;
-	readonly replayLimit?: number;
-	orderKeys?(this: void, params: ResourceParams<TResource>, args: ManagerWriteArgs): readonly string[];
-	readonly outbox?: EffectManagerOutbox<R>;
-	readonly persistence?: EffectManagerPersistence<R>;
-	readonly realtimeBus?: EffectManagerRealtimeBus<R>;
-	readonly telemetry?: {
-		start?(this: void, context: ManagerTelemetryContext): Effect.Effect<void, SyncError, R>;
-		success?(
-			this: void,
-			context: ManagerTelemetryContext,
-			metrics: readonly CostMetric[]
-		): Effect.Effect<void, SyncError, R>;
-		error?(this: void, context: ManagerTelemetryContext, error: SyncError): Effect.Effect<void, SyncError, R>;
-	};
-	readonly stream?: {
-		readonly heartbeatMs?: number;
-		readonly idleTtlMs?: number;
-		readonly maxConnectionsPerIp?: number;
-		readonly maxEventBytes?: number;
-		onScopeIdle?(this: void, scope: string): Effect.Effect<void, SyncError, R>;
-	};
-	handleError?(this: void, error: SyncError, context: ManagerTelemetryContext): Effect.Effect<void, SyncError, R>;
-}
-
-export function manager<TKey extends string, TResource extends EffectResourceLike, TContext = undefined, R = never>(
-	options: CreateEffectManagerOptions<TKey, TResource, TContext, R>
-): Effect.Effect<EffectManager<TKey, TResource, TContext>, never, R> {
-	return Effect.contextWith((context: Context.Context<R>) =>
-		Effect.sync(() => {
-			// Startup scopes and parent spans must not leak into later manager calls.
-			const base: Context.Context<R> = Context.omit(Scope.Scope, Tracer.ParentSpan)(context) as never;
-			const plain: PlainManager<
-				TKey,
-				PlainResource<object, ResourceMethodMap>,
-				TContext,
-				ResourceParams<TResource>
-			> = plainManager(adaptManagerOptions(options, base) as never);
-			return wrapManager(plain, options.resource, base);
-		})
+function runCodec<A>(operation: () => A | Promise<A>): Effect.Effect<A, SyncError> {
+	return Effect.flatMap(Effect.try({ try: operation, catch: codecError }), (result) =>
+		result instanceof Promise ? Effect.tryPromise({ try: () => result, catch: codecError }) : Effect.succeed(result)
 	);
 }
 
-export interface EffectManagerHttp<TContext, TParams, R = never> {
-	readonly http: ManagerHttpHandlers<TContext, TParams>;
-	readonly _effectRequirements?: () => R;
-}
-export interface EffectManagerRoutesOptions<TContext, TParams, TError = never, R = never, ManagerR = never> {
-	readonly manager: EffectManagerHttp<TContext, TParams, ManagerR>;
-	readonly path: `/${string}`;
-	readonly params: (request: HttpServerRequest.HttpServerRequest) => Effect.Effect<TParams, TError, R>;
-	readonly context?: (request: HttpServerRequest.HttpServerRequest) => Effect.Effect<TContext, TError, R>;
-}
-
-export function httpSharedSyncStreamRoute(path: `/${string}`): HttpRouter.Route<never, never> {
-	return HttpRouter.route('POST', path, (request) => webHandler(request, httpSharedSyncStream));
-}
-
-export function httpSharedSyncReleaseRoute(path: `/${string}`): HttpRouter.Route<never, never> {
-	return HttpRouter.route('POST', path, (request) => webHandler(request, httpSharedSyncRelease));
-}
-
-export function httpSharedSyncConnectRoute(path: `/${string}`): Layer.Layer<never, never, HttpRouter.HttpRouter> {
-	return HttpRouter.use((router) =>
-		router.add('POST', path, (request) =>
-			Effect.gen(function* () {
-				const context = yield* Effect.context();
-				const dispatch = HttpEffect.toWebHandler(router.asHttpEffect());
-				return yield* webHandler(request, (webRequest) =>
-					httpSharedSyncConnect(webRequest, (subRequest) => dispatch(subRequest, context))
-				);
-			})
-		)
-	);
-}
-
-export function managerHttpRoutes<TContext, TParams, TError = never, R = never, ManagerR = never>(
-	options: EffectManagerRoutesOptions<TContext, TParams, TError, R, ManagerR>
-): readonly HttpRouter.Route<TError, R | ManagerR>[] {
-	return managerHttpMethods.flatMap(([method, name]) => {
-		const handler = options.manager.http[name];
-		if (!handler) {
-			return [];
+export function decodeWithEffect<S>(
+	schema: S,
+	wire: JsonValue,
+	adapter: CodecAdapter = effectCodecAdapter
+): Effect.Effect<Val<S>, SyncError> {
+	return Effect.suspend(() => {
+		if (adapter !== effectCodecAdapter || !Schema.isSchema(schema)) {
+			return runCodec(() => adapter.compile(schema).decode(wire));
 		}
-		return HttpRouter.route(method, `${options.path}/${name}` as `/${string}`, (request) =>
+		return effectJsonCodec(schema)
+			.decode(wire)
+			.pipe(
+				Effect.mapError(codecError),
+				Effect.map((value) => value as Val<S>)
+			);
+	});
+}
+
+export function encodeWithEffect<S>(
+	schema: S,
+	value: Val<S>,
+	adapter: CodecAdapter = effectCodecAdapter
+): Effect.Effect<JsonValue, SyncError> {
+	return Effect.suspend(() =>
+		adapter === effectCodecAdapter && Schema.isSchema(schema)
+			? effectJsonCodec(schema).encode(value).pipe(Effect.mapError(codecError))
+			: runCodec(() => adapter.compile(schema).encode(value)).pipe(
+					Effect.flatMap((wire) => Effect.try({ try: () => wireJson(wire), catch: codecError }))
+				)
+	);
+}
+
+export const effectCodecAdapter: CodecAdapter = {
+	compile<S>(schema: S): RuntimeCodec<Wire<S>, Val<S>> {
+		if (!Schema.isSchema(schema)) {
+			return standardCodecAdapter.compile(schema);
+		}
+		return {
+			decode: (wire) => Effect.runPromise(decodeWithEffect<S>(schema, wire)),
+			encode: (value) =>
+				Effect.runPromise(Effect.map(encodeWithEffect<S>(schema, value), (wire) => wire as Wire<S>))
+		};
+	}
+};
+
+interface CheckContext<P> {
+	readonly params: P;
+	readonly principal: PrincipalContext;
+}
+
+interface ActionContext<P, I> extends CheckContext<P> {
+	readonly input: I;
+}
+
+type ActionImpl<P, A extends AnyActionSpec, Emit, R> = {
+	readonly check: (ctx: ActionContext<P, Val<A['input']>>) => Effect.Effect<void, SyncError | ActionErr<A>, R>;
+	readonly commit: (
+		ctx: CommitContext<P, Val<A['input']>, Emit>
+	) => Effect.Effect<CommitResult<A>, SyncError | ActionErr<A>, R>;
+} & (HasOutcome<A> extends true
+	? { readonly status: (ctx: JobStatusContext<P>) => Effect.Effect<JobStatus<OutcomeVal<A>>, SyncError, R> }
+	: { readonly status?: never });
+
+type FeedImpl<F extends AnyFeed, Feeds extends Record<string, AnyFeed>, R> = {
+	readonly check: (ctx: CheckContext<FeedParams<F>>) => Effect.Effect<void, SyncError, R>;
+} & (F extends AnyCollectionContract
+	? {
+			readonly speculativeRead?: boolean;
+			readonly snapshot: (
+				ctx: SnapshotContext<F['params'], F['query']> & CheckContext<FeedParams<F>>
+			) => Effect.Effect<SnapshotResult<F['item'], F['meta'], NonNullable<F['attached']>>, SyncError, R>;
+			readonly actions: {
+				readonly [A in keyof F['actions']]: ActionImpl<
+					FeedParams<F>,
+					F['actions'][A],
+					MutationEmitter<FeedItem<F>, NonNullable<F['attached']>, Feeds>,
+					R
+				>;
+			};
+		}
+	: F extends { readonly _kind: 'value' }
+		? {
+				readonly speculativeRead?: boolean;
+				readonly snapshot: (
+					ctx: CheckContext<FeedParams<F>>
+				) => Effect.Effect<ValueSnapshotResult<F['item']>, SyncError, R>;
+				readonly actions: {
+					readonly [A in keyof F['actions']]: ActionImpl<
+						FeedParams<F>,
+						F['actions'][A],
+						MutationEmitter<FeedItem<F>, never, Feeds> & {
+							readonly set: (item: FeedItem<F>, rev?: number) => void;
+						},
+						R
+					>;
+				};
+			}
+		: F extends LensContract<string, AnyCollectionContract, infer P, infer I>
+			? {
+					readonly scopes: (ctx: CheckContext<Val<P>>) => Effect.Effect<readonly string[], SyncError, R>;
+					readonly snapshot?: (
+						ctx: SnapshotContext<P, undefined> & CheckContext<Val<P>>
+					) => Effect.Effect<LensSnapshot<I>, SyncError, R>;
+				}
+			: {
+					readonly scopes?: (
+						ctx: CheckContext<FeedParams<F>>
+					) => Effect.Effect<readonly string[], SyncError, R>;
+				});
+
+export type ServerImplEffect<Feeds extends Record<string, AnyFeed>, R = never> = {
+	readonly [K in keyof Feeds]: FeedImpl<Feeds[K], Feeds, R>;
+};
+
+export type EffectReq<Impl> =
+	Impl extends Effect.Effect<infer _A, infer _E, infer R>
+		? R
+		: Impl extends (...args: never[]) => infer Returned
+			? EffectReq<Returned>
+			: Impl extends object
+				? { [K in keyof Impl]-?: EffectReq<Impl[K]> }[keyof Impl]
+				: never;
+
+export interface ServeEffectOptions<Feeds extends Record<string, AnyFeed>, RAuth = never> {
+	readonly log: SyncLogConfig<Feeds>;
+	readonly codecs?: CodecAdapter;
+	readonly authenticate: (request: Request) => Effect.Effect<PrincipalContext, SyncError, RAuth>;
+	readonly prefix?: string;
+	readonly limits?: KernelLimits & DriverLimits;
+}
+
+export interface EffectSyncServer<Feeds extends Record<string, AnyFeed>> {
+	readonly contract: Contract<Feeds>;
+	readonly kernel: Kernel.ServerKernel<Feeds>;
+	readonly handleRequestEffect: (request: Request) => Effect.Effect<Response>;
+	readonly fetch: (request: Request) => Promise<Response>;
+	readonly handleNodeSse: (
+		res: NodeSseResponseLike,
+		principal: PrincipalContext,
+		hello: HelloFrame
+	) => { readonly connId: string; readonly welcome: WelcomeFrame };
+	readonly attachWebSocket: (
+		ws: WebSocketLike,
+		principal: PrincipalContext
+	) => {
+		readonly onMessage: (raw: string) => Promise<void>;
+		readonly onClose: () => void;
+		readonly connId: string;
+	};
+	readonly publish: <EK extends EventsFeedKeys<Feeds>>(
+		feed: EK,
+		scope: string,
+		payload: EventPayloadOf<Feeds[EK]>
+	) => Effect.Effect<void, SyncError>;
+	readonly publishActor: (tenantId: string, actorId: string, payload: JsonValue) => Effect.Effect<void>;
+	readonly revokeScope: (principalId: string, scopeKey: string, reason?: string) => Effect.Effect<void>;
+	readonly startHeartbeat: () => Effect.Effect<void>;
+	readonly stopHeartbeat: () => Effect.Effect<void>;
+	readonly stats: () => Effect.Effect<ReturnType<Kernel.ServerKernel['stats']>>;
+	readonly dispose: () => Effect.Effect<void>;
+}
+
+interface ReadContext<D> extends CheckContext<D> {
+	readonly query?: D;
+	readonly limit: number;
+	readonly after?: string;
+}
+
+interface RuntimeAction<D, R> {
+	readonly check: (ctx: ActionContext<D, D>) => Effect.Effect<void, D, R>;
+	readonly commit: (ctx: CommitContext<D, D, RuntimeEmit>) => Effect.Effect<D, D, R>;
+	readonly status?: (ctx: JobStatusContext<D>) => Effect.Effect<JobStatus<D>, SyncError, R>;
+}
+
+interface RuntimeFeed<D, R> {
+	readonly check: (ctx: CheckContext<D>) => Effect.Effect<void, SyncError, R>;
+	readonly scopes?: (ctx: CheckContext<D>) => Effect.Effect<readonly string[], SyncError, R>;
+	readonly snapshot?: (ctx: ReadContext<D>) => Effect.Effect<RuntimeSnapshot, SyncError, R>;
+	readonly speculativeRead?: boolean;
+	readonly actions?: Readonly<Record<string, RuntimeAction<D, R>>>;
+}
+
+function unavailable(cause: unknown): SyncError {
+	return isSyncError(cause) ? cause : syncError('Unavailable', 'Synchronization failed', { cause });
+}
+
+function syncStep<A>(operation: () => A): Effect.Effect<A, SyncError> {
+	return Effect.try({ try: operation, catch: unavailable });
+}
+
+function catchDefects<A, E, R, B, E2, R2>(
+	effect: Effect.Effect<A, E, R>,
+	recover: (cause: Cause.Cause<E>) => Effect.Effect<B, E2, R2>
+): Effect.Effect<A | B, E2, R | R2> {
+	return Effect.catchCause(effect, (cause) => (Cause.hasInterruptsOnly(cause) ? Effect.interrupt : recover(cause)));
+}
+
+type TransactionTurn<A> =
+	| { readonly tx: TxLogStorageAdapter; readonly finish: (exit: Exit.Exit<A, SyncError>) => void }
+	| { readonly result: Exit.Exit<A, SyncError> };
+
+function runTransaction<A, R>(
+	withTransaction: NonNullable<TxLogStorageAdapter['withTransaction']>,
+	work: (tx: TxLogStorageAdapter) => Effect.Effect<A, SyncError, R>
+): Effect.Effect<A, SyncError, R> {
+	return Effect.gen(function* () {
+		// SAFETY: Each adapter attempt runs in the caller fiber; only the adapter can confirm the commit.
+		const turns = yield* Queue.unbounded<TransactionTurn<A>>();
+		Promise.resolve()
+			.then(() =>
+				withTransaction(
+					(tx) =>
+						new Promise<A>((resolve, reject) => {
+							Queue.offerUnsafe(turns, {
+								tx,
+								finish(exit) {
+									if (Exit.isSuccess(exit)) {
+										resolve(exit.value);
+									} else {
+										reject(Cause.squash(exit.cause));
+									}
+								}
+							});
+						})
+				)
+			)
+			.then(
+				(value) => Queue.offerUnsafe(turns, { result: Exit.succeed(value) }),
+				(cause: unknown) => Queue.offerUnsafe(turns, { result: Exit.fail(unavailable(cause)) })
+			);
+		while (true) {
+			const turn = yield* Queue.take(turns);
+			if ('result' in turn) {
+				return yield* turn.result;
+			}
+			turn.finish(yield* Effect.exit(Effect.suspend(() => work(turn.tx))));
+		}
+	});
+}
+
+function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
+	contract: Contract<Feeds>,
+	implementations: Readonly<Record<string, RuntimeFeed<unknown, R>>>,
+	options: ServeEffectOptions<NoInfer<Feeds>, R>,
+	context: Context.Context<Exclude<R, Scope.Scope | Tracer.ParentSpan>>
+): EffectSyncServer<Feeds> {
+	const adapter = options.codecs ?? effectCodecAdapter;
+	const codec = codecCache(adapter);
+	const replayCodec: typeof codec = (schema) =>
+		adapter === effectCodecAdapter && Schema.isSchema(schema)
+			? {
+					decode: (value) => Effect.runSync(effectJsonCodec(schema).decode(value)),
+					encode: (value) => Effect.runSync(effectJsonCodec(schema).encode(value))
+				}
+			: codec(schema);
+	const kernel = createKernel(contract, options.log, options.limits, lensProjector(replayCodec));
+	const { router, log, limits } = kernel;
+	const withTransaction = transactionRunner(log);
+	const transactions = new Map<string, number>();
+	const lifecycle = createServerLifecycle(kernel);
+	const subscriptions = orderedSubscriptions(kernel);
+	const match = routeMatcher(options.prefix, limits.maxFrameBytes);
+	const { lookup, actionFor, eventFeed, publishFeed } = contractLookup<
+		RuntimeAction<unknown, R>,
+		RuntimeFeed<unknown, R>
+	>(contract, implementations);
+
+	function withServices<A, E>(operation: Effect.Effect<A, E, R>): Effect.Effect<A, E> {
+		const provide = Effect.contextWith((current: Context.Context<never>) => {
+			// SAFETY: Startup services and the current request context supply R.
+			return Effect.provideContext(operation, Context.merge(context, current) as Context.Context<R>);
+		});
+		return Effect.contextWith((current: Context.Context<never>) =>
+			Context.getOption(current, Scope.Scope)._tag === 'Some' ? provide : Effect.scoped(provide)
+		);
+	}
+
+	function decode(schema: AnyActionSpec['input'], value: JsonValue): Effect.Effect<unknown, SyncError> {
+		return adapter === effectCodecAdapter && Schema.isSchema(schema)
+			? Effect.mapError(effectJsonCodec(schema).decode(value), codecError)
+			: runCodec(() => codec(schema).decode(value));
+	}
+
+	function encode<T>(schema: AnyActionSpec['input'], value: T): Effect.Effect<JsonValue, SyncError> {
+		return adapter === effectCodecAdapter && Schema.isSchema(schema)
+			? Effect.mapError(effectJsonCodec(schema).encode(value), codecError)
+			: Effect.flatMap(
+					runCodec(() => codec(schema).encode(value)),
+					(wire) => syncStep(() => wireJson(wire))
+				);
+	}
+
+	const encodePlan = Effect.fnUntraced(function* <T>(plan: EncodePlan<T>) {
+		let step = plan.next();
+		while (!step.done) {
+			step = plan.next(yield* encode(step.value.schema, step.value.value));
+		}
+		return step.value;
+	});
+
+	function resolution(
+		principal: PrincipalContext,
+		spec: SubAddSpec,
+		revoked: readonly string[]
+	): Effect.Effect<ResolvedSub, never, R> {
+		return catchDefects(
 			Effect.gen(function* () {
-				const params = yield* options.params(request);
-				const context = options.context ? yield* options.context(request) : undefined;
-				const effectContext = yield* Effect.context<R | ManagerR>();
-				return yield* webHandler(request, (webRequest) =>
-					handler({
-						request: webRequest,
-						params,
-						context,
-						options: { environment: effectEnvironment(effectContext) }
+				const actor = checkSubScope(spec, revoked);
+				if (actor) {
+					return actor;
+				}
+				readLimit(spec, options.limits);
+				const { feed, handler } = lookup(spec.feed);
+				const ctx = { principal, params: yield* decode(feed.params, spec.params) };
+				yield* handler.check(ctx);
+				if (feed._kind === 'collection' && feed.query !== undefined) {
+					yield* decode(feed.query, spec.query ?? null);
+				}
+				const scopes =
+					(feed._kind === 'lens' || feed._kind === 'events') && handler.scopes
+						? yield* handler.scopes(ctx)
+						: undefined;
+				return resolvedSub(principal, spec, revoked, scopes);
+			}),
+			(cause) =>
+				Effect.succeed({
+					subId: spec.subId,
+					gen: spec.gen,
+					denied: requestError('', Cause.squash(cause)).error
+				})
+		);
+	}
+
+	const applySub = Effect.fnUntraced(function* (
+		connId: string,
+		principal: PrincipalContext,
+		frame: SubFrame,
+		revoked: readonly string[] = []
+	) {
+		lifecycle.ensureOpen();
+		const { policyGen } = kernel.validateTerm(connId);
+		const resolved = yield* Effect.forEach(frame.add ?? [], (sub) => resolution(principal, sub, revoked));
+		return subscriptions.stage(connId, kernel.handleSub(connId, frame, resolved, Date.now(), policyGen));
+	});
+
+	const snapshot = Effect.fnUntraced(function* (
+		frame: SnapshotReqFrame,
+		principal: PrincipalContext,
+		namespace?: string
+	) {
+		const { feed, handler } = lookup(frame.feed);
+		const read = handler.snapshot;
+		if (!read || feed._kind === 'events') {
+			return yield* Effect.fail(syncError('NotFound', 'Feed has no snapshot'));
+		}
+		const limit = readLimit(frame, options.limits);
+		const ctx = {
+			principal,
+			limit,
+			after: frame.after,
+			params: yield* decode(feed.params, frame.params),
+			query:
+				feed._kind === 'collection' && feed.query !== undefined
+					? yield* decode(feed.query, frame.query ?? null)
+					: undefined
+		};
+		const checked = Effect.suspend(() => handler.check(ctx));
+		const reading = Effect.suspend(() => read(ctx));
+		let sourceScopes: readonly string[] | undefined;
+		let data: RuntimeSnapshot;
+		if (feed._kind !== 'lens' && handler.speculativeRead) {
+			[, data] = yield* Effect.all([checked, reading], { concurrency: 'unbounded' });
+		} else {
+			yield* checked;
+			if (feed._kind === 'lens' && handler.scopes) {
+				sourceScopes = yield* handler.scopes(ctx);
+			}
+			data = yield* reading;
+		}
+		const wire = yield* encodePlan(snapshotPlan(feed, data));
+		const replay = snapshotReplyPlan(kernel, feed, frame, principal, wire, namespace, sourceScopes, ctx.query);
+		let step = replay.next();
+		while (!step.done) {
+			step = replay.next(yield* decode(step.value.schema, step.value.wire));
+		}
+		return step.value;
+	});
+
+	function actionFailure(
+		reqId: string,
+		spec: AnyActionSpec,
+		cause: unknown,
+		committing = false
+	): Effect.Effect<ResErrFrame> {
+		if (isSyncError(cause)) {
+			return Effect.succeed(requestError(reqId, cause));
+		}
+		const fallback = requestError(
+			reqId,
+			committing ? syncError('OutcomeUnknown', 'Mutation outcome is unknown', { cause }) : cause
+		);
+		return spec.error === undefined
+			? Effect.succeed(fallback)
+			: Effect.match(encode(spec.error, cause), {
+					onFailure: () => fallback,
+					onSuccess: (actionError) => ({
+						...requestError(reqId, syncError(committing ? 'Conflict' : 'Forbidden', 'Action rejected')),
+						actionError
 					})
+				});
+	}
+
+	const status = Effect.fnUntraced(function* (frame: JobStatusReqFrame, principal: PrincipalContext) {
+		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
+		if (spec.outcome === undefined || !action.status) {
+			return yield* Effect.fail(syncError('NotFound', 'Action has no durable status'));
+		}
+		const ctx = { principal, params: yield* decode(feed.params, frame.params) };
+		yield* handler.check(ctx);
+		verifyJob(log, principal.tenantId, frame.jobId, frame);
+		const result = yield* action.status({ ...ctx, jobId: frame.jobId });
+		return success(frame.reqId, yield* encodePlan(jobStatusPlan(spec.outcome, result)));
+	});
+
+	const mutate = Effect.fnUntraced(function* (frame: ActionReqFrame, principal: PrincipalContext) {
+		const { feed, spec, action } = actionFor(frame.feed, frame.action);
+		const { reqId, mutationId, attempt, clientNamespace } = frame;
+		if (!mutationId || !clientNamespace) {
+			return yield* Effect.fail(
+				syncError('Validation', 'A mutation requires a mutation ID and client namespace')
+			);
+		}
+		checkNamespace(principal, clientNamespace);
+		const sourceScope = sourceScopeKey(principal.tenantId, feed.name, frame.params);
+		const ctx = {
+			principal,
+			params: yield* decode(feed.params, frame.params),
+			input: yield* decode(spec.input, frame.input)
+		};
+		const checked = yield* Effect.matchEffect(
+			Effect.suspend(() => action.check(ctx)),
+			{
+				onFailure: (error) => actionFailure(reqId, spec, error),
+				onSuccess: () => Effect.succeed(undefined)
+			}
+		);
+		if (checked) {
+			return checked;
+		}
+		let rollback: ResErrFrame | undefined;
+		const execute = Effect.fnUntraced(function* (
+			mutations: Kernel.ServerKernel,
+			transaction?: TxLogStorageAdapter
+		): Effect.fn.Return<
+			{ readonly response: ResFrame } & Partial<Omit<ReturnType<typeof persistCommit>, 'response'>>,
+			SyncError,
+			R
+		> {
+			rollback = undefined;
+			const prep = mutations.prepareMutation(principal, frame, spec);
+			if (prep.kind !== 'execute') {
+				return { response: prepareReply(reqId, prep, requestError) };
+			}
+			const { key } = prep;
+			const changes = collectEmission(feed, principal.tenantId, sourceScope, eventFeed);
+			const result = yield* Effect.catchCause(
+				Effect.gen(function* () {
+					const committed = yield* Effect.matchEffect(
+						Effect.suspend(() =>
+							action.commit({
+								...ctx,
+								emit: changes.emit,
+								mutationId,
+								attempt,
+								clientNamespace,
+								transaction
+							})
+						),
+						{
+							onFailure: (error) => actionFailure(reqId, spec, error, true),
+							onSuccess: (value) => Effect.succeed({ value })
+						}
+					);
+					changes.close();
+					if ('error' in committed) {
+						return { response: committed };
+					}
+					const job = commitValue(spec.outcome !== undefined, committed.value);
+					const output = spec.output === undefined ? undefined : yield* encode(spec.output, job.output);
+					const drafts = yield* Effect.forEach(changes.ops, (op) =>
+						'op' in op ? Effect.succeed(op) : encodePlan(op)
+					);
+					const emitted = yield* Effect.forEach(changes.events, encodePlan);
+					return persistCommit(
+						mutations,
+						key,
+						frame,
+						principal,
+						sourceScope,
+						drafts,
+						emitted,
+						output,
+						job.jobId
+					);
+				}),
+				(cause) =>
+					Effect.sync(() => {
+						changes.close();
+						return {
+							response: requestError(
+								reqId,
+								syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause })
+							)
+						};
+					})
+			);
+			if (!result.response.ok) {
+				if (transaction) {
+					rollback = result.response;
+					return yield* Effect.fail(fromWireError(result.response.error));
+				}
+				mutations.finishMutation(key, {
+					status: 'failed',
+					error: result.response.error,
+					actionError: result.response.actionError,
+					now: Date.now()
+				});
+			}
+			return result;
+		});
+
+		const committed = yield* Effect.uninterruptible(
+			Effect.gen(function* () {
+				const actor = JSON.stringify([principal.tenantId, principal.actorId]);
+				const pending = transactions.get(actor) ?? 0;
+				if (withTransaction) {
+					if (pending >= limits.maxPendingWritesPerPrincipal) {
+						return {
+							response: requestError(reqId, syncError('RateLimited', 'Too many pending mutations'))
+						};
+					}
+					transactions.set(actor, pending + 1);
+				}
+				try {
+					const result = withTransaction
+						? yield* runTransaction(withTransaction, (tx) =>
+								execute(transactionKernel(kernel, tx, withTransaction), tx)
+							).pipe(
+								Effect.catch((cause) =>
+									Effect.succeed({ response: rollback ?? requestError(reqId, cause) })
+								)
+							)
+						: yield* execute(kernel);
+					if ('entry' in result && result.entry && result.events) {
+						const { entry, events } = result;
+						// SAFETY: Schedule publication before restoring interruption, but do not run it in the commit fiber.
+						const publication = yield* Effect.forkDetach(
+							Effect.sync(() => broadcastCommit(kernel, entry, events))
+						);
+						return { response: result.response, publication };
+					}
+					return { response: result.response };
+				} finally {
+					if (withTransaction) {
+						const remaining = (transactions.get(actor) ?? 1) - 1;
+						if (remaining === 0) {
+							transactions.delete(actor);
+						} else {
+							transactions.set(actor, remaining);
+						}
+					}
+				}
+			})
+		);
+		if (committed.publication) {
+			yield* Fiber.join(committed.publication);
+		}
+		return committed.response;
+	});
+
+	function request(
+		principal: PrincipalContext,
+		frame: RequestFrame,
+		namespace?: string
+	): Effect.Effect<ResFrame, never, R> {
+		return catchDefects(
+			Effect.suspend(() => {
+				lifecycle.ensureOpen();
+				switch (frame.op) {
+					case 'snapshot':
+					case 'extend':
+						return snapshot(frame, principal, checkNamespace(principal, namespace));
+					case 'action':
+						return mutate(frame, principal);
+					case 'jobStatus':
+						return status(frame, principal);
+				}
+			}),
+			(cause) => Effect.succeed(requestError(frame.reqId, Cause.squash(cause)))
+		);
+	}
+
+	const routeRequest = Effect.fnUntraced(function* (incoming: Request) {
+		let reqId = '';
+		return yield* catchDefects(
+			Effect.gen(function* () {
+				const route = match(incoming);
+				lifecycle.ensureOpen();
+				const principal = yield* options.authenticate(incoming);
+				if (route.route === 'stream') {
+					return openWebSse(kernel, incoming, route.url, principal);
+				}
+				const read = Effect.tryPromise({
+					try: (signal) => readBody(incoming, limits.maxFrameBytes, signal),
+					catch: unavailable
+				});
+				if (route.route === 'control') {
+					const control = httpControls(kernel, incoming, route.url, principal, yield* read);
+					for (const frame of control.frames) {
+						switch (frame.t) {
+							case 'sub':
+								subscriptions.reply(
+									control.session,
+									yield* applySub(control.session, control.principal, frame)
+								);
+								break;
+							case 'ack':
+								subscriptions.confirm(control.session, subscriptions.ack(control.session, frame));
+								break;
+							case 'credit':
+								subscriptions.credit(control.session, frame);
+								break;
+						}
+					}
+					return Response.json({ ok: true, frames: [] });
+				}
+				const body = route.post ? yield* read : queryFields(route.url.searchParams);
+				reqId = requestId(body);
+				const { frame, namespace } = httpRequest(route, incoming, body, reqId);
+				const result = yield* request(principal, frame, namespace);
+				offerHttpCut(kernel, subscriptions, principal, frame, result, namespace);
+				return responseJson(result);
+			}),
+			(cause) => Effect.succeed(responseJson(requestError(reqId, Cause.squash(cause))))
+		);
+	});
+
+	function handleRequestEffect(incoming: Request): Effect.Effect<Response> {
+		return Effect.withFiber((fiber) =>
+			Effect.suspend(() => {
+				const { signal } = incoming;
+				if (signal.aborted) {
+					return Effect.succeed(responseJson(requestError('', cancelledRequest())));
+				}
+				const abort = () => fiber.interruptUnsafe();
+				signal.addEventListener('abort', abort, { once: true });
+				return Effect.ensuring(
+					withServices(routeRequest(incoming)),
+					Effect.sync(() => signal.removeEventListener('abort', abort))
 				);
 			})
 		);
+	}
+
+	const run = <A>(effect: Effect.Effect<A, never, R>, signal?: AbortSignal) =>
+		Effect.runPromise(withServices(effect), { signal });
+	const attachWebSocket = websocketDriver(
+		kernel,
+		lifecycle,
+		subscriptions,
+		(principal, frame, namespace, signal) => run(request(principal, frame, namespace), signal),
+		(connId, principal, frame, revoked, signal) => run(applySub(connId, principal, frame, revoked), signal),
+		options.limits
+	);
+	return {
+		contract,
+		kernel,
+		handleRequestEffect,
+		attachWebSocket,
+		fetch: (incoming) =>
+			Effect.runPromise(handleRequestEffect(incoming)).catch((cause: unknown) => {
+				if (!incoming.signal.aborted) {
+					throw cause;
+				}
+				return responseJson(requestError('', cancelledRequest()));
+			}),
+		handleNodeSse: lifecycle.handleNodeSse,
+		publish: (key, scope, payload) =>
+			Effect.gen(function* () {
+				const feed = yield* syncStep(() => {
+					lifecycle.ensureOpen();
+					return publishFeed(String(key), scope);
+				});
+				const value = yield* encode(feed.event, payload);
+				router.broadcastEvent(scope, crypto.randomUUID(), value);
+			}),
+		publishActor: (tenantId, actorId, payload) =>
+			Effect.sync(() => {
+				kernel.publishActorEvent(tenantId, actorId, payload);
+			}),
+		revokeScope: (principalId, scopeKey, reason) =>
+			Effect.sync(() => kernel.revokeScope(principalId, scopeKey, reason)),
+		startHeartbeat: () => Effect.sync(lifecycle.startHeartbeat),
+		stopHeartbeat: () => Effect.sync(lifecycle.stopHeartbeat),
+		stats: () => Effect.sync(() => kernel.stats()),
+		dispose: () => Effect.sync(lifecycle.dispose)
+	};
+}
+
+export function serveEffect<
+	Feeds extends Record<string, AnyFeed>,
+	Impl extends ServerImplEffect<NoInfer<Feeds>, unknown>,
+	RAuth
+>(
+	contract: Contract<Feeds>,
+	impl: Impl,
+	options: ServeEffectOptions<NoInfer<Feeds>, RAuth>
+): Effect.Effect<EffectSyncServer<Feeds>, never, RAuth | EffectReq<Impl>> {
+	type Requirements = RAuth | EffectReq<Impl>;
+	return Effect.map(Effect.context<Requirements>(), (context) => {
+		// SAFETY: Lookup keeps each handler paired with the schemas from its own contract entry.
+		const handlers = impl as Readonly<Record<string, RuntimeFeed<unknown, Requirements>>>;
+		return createEffectServer(contract, handlers, options, Context.omit(Scope.Scope, Tracer.ParentSpan)(context));
 	});
 }
 
-function adaptResourceDefinitions(methods: EffectResourceMethodMap): ResourceMethodMap {
-	const adapted: ResourceMethodMap = {};
-	for (const kind of methodKinds(methods)) {
-		const definition = methods[kind] as EffectResourceMethodDefinition;
-		const { batchHandler, ...plainDefinition } = definition;
-		const adaptedDefinition: AdaptedResourceDefinition = {
-			...plainDefinition,
-			handler: <TArgs>(
-				args: TArgs & {
-					readonly ctx: ResourceHandlerContext;
-					readonly self: ResourceCallMap;
-				}
-			) =>
-				lowerResourceHandler(
-					Effect.suspend(() => definition.handler({ ...args, self: wrapSelf(args.self, methods) } as never)),
-					args.ctx
-				)
-		};
-		if (batchHandler) {
-			adaptedDefinition.batchHandler = (args: { readonly ctx: ResourceHandlerContext }) =>
-				lowerResourceHandler(
-					Effect.suspend(() => batchHandler(args as never)),
-					args.ctx
-				);
-		}
-		adapted[kind] = adaptedDefinition;
-	}
-	return adapted;
-}
-
-function adaptResourceOptions(options: EffectResourceOptions | undefined): ResourceOptions | undefined {
-	if (!options) {
-		return undefined;
-	}
-	const context = Context.empty();
-	const telemetry = options.telemetry;
-	const start = telemetry?.start;
-	const success = telemetry?.success;
-	const error = telemetry?.error;
-	const handleError = options.handleError;
-	const run = <A>(make: () => Effect.Effect<A, SyncError>, execution: OperationExecution) =>
-		runHook(Effect.suspend(make), context, execution.signal);
-	const runFinal = <A>(make: () => Effect.Effect<A, SyncError>) => runHook(Effect.suspend(make), context);
-	return {
-		name: options.name,
-		telemetry: telemetry
-			? {
-					start: start ? (value) => run(() => start(value), value) : undefined,
-					success: success ? (value, metrics) => run(() => success(value, metrics), value) : undefined,
-					error: error ? (value, errorValue) => runFinal(() => error(value, errorValue)) : undefined
-				}
-			: undefined,
-		handleError: handleError ? (errorValue, value) => runFinal(() => handleError(errorValue, value)) : undefined
-	};
-}
-
-function adaptManagerOptions<TKey extends string, TResource extends EffectResourceLike, TContext, R>(
-	options: CreateEffectManagerOptions<TKey, TResource, TContext, R>,
-	base: Context.Context<R>
-): CreateManagerOptions<TKey, ResourceParams<TResource>, PlainResource<object, ResourceMethodMap>, TContext> {
-	const outbox = options.outbox;
-	const persistence = options.persistence;
-	const realtimeBus = options.realtimeBus;
-	const telemetry = options.telemetry;
-	const telemetryStart = telemetry?.start;
-	const telemetrySuccess = telemetry?.success;
-	const telemetryError = telemetry?.error;
-	const stream = options.stream;
-	const onScopeIdle = stream?.onScopeIdle;
-	const handleError = options.handleError;
-	const run = <A>(make: () => Effect.Effect<A, SyncError, R>, execution?: OperationExecution) =>
-		runHook(Effect.suspend(make), contextFromEnvironment(execution?.environment, base), execution?.signal);
-	const runFinal = <A>(make: () => Effect.Effect<A, SyncError, R>, execution?: OperationExecution) =>
-		runHook(Effect.suspend(make), contextFromEnvironment(execution?.environment, base));
-	const adaptReads = (outbox: EffectOutboxReads<R>): Omit<ManagerOutbox, 'append'> => {
-		const latestCursor = outbox.latestCursor;
-		const head = outbox.head;
-		return {
-			readAfter: (scope, cursor, limit, execution) =>
-				run(() => outbox.readAfter(scope, cursor, limit), execution),
-			latestCursor: latestCursor && ((scope, execution) => run(() => latestCursor(scope), execution)),
-			head: head && ((scope, execution) => run(() => head(scope), execution))
-		};
-	};
-	return {
-		...options,
-		resource: options.resource[PlainResourceTypeId] as PlainResource<object, ResourceMethodMap>,
-		authorize: (context, params, execution) => run(() => options.authorize(context, params), execution),
-		outbox: outbox && {
-			...adaptReads(outbox),
-			append: (envelope, execution) => runFinal(() => outbox.append(envelope), execution)
-		},
-		persistence: persistence
-			? {
-					...adaptReads(persistence),
-					readMutation: (scope, mutationId, execution) =>
-						run(() => persistence.readMutation(scope, mutationId), execution),
-					recordMutation: (record, execution) => runFinal(() => persistence.recordMutation(record), execution)
-				}
-			: undefined,
-		realtimeBus: realtimeBus
-			? {
-					publish: (envelope) => run(() => realtimeBus.publish(envelope)),
-					subscribe: (scope, onEnvelope, execution) =>
-						subscribeScoped(
-							Effect.suspend(() => realtimeBus.subscribe(scope, onEnvelope)),
-							base,
-							execution?.signal
-						)
-				}
-			: undefined,
-		telemetry: telemetry
-			? {
-					start: telemetryStart ? (value) => run(() => telemetryStart(value), value) : undefined,
-					success: telemetrySuccess
-						? (value, metrics) => run(() => telemetrySuccess(value, metrics), value)
-						: undefined,
-					error: telemetryError
-						? (value, errorValue) => runFinal(() => telemetryError(value, errorValue), value)
-						: undefined
-				}
-			: undefined,
-		stream: stream
-			? {
-					...stream,
-					onScopeIdle: onScopeIdle
-						? (scope) => {
-								run(() => onScopeIdle(scope))
-									.catch((cause: unknown) => {
-										if (!handleError) {
-											return;
-										}
-										return run(() =>
-											handleError(normalizeSyncError(cause), {
-												manager: options.key,
-												method: 'stream.onScopeIdle',
-												scope,
-												signal: unboundedSignal,
-												environment: effectEnvironment(base)
-											})
-										);
-									})
-									.catch(() => undefined);
-							}
-						: undefined
-				}
-			: undefined,
-		handleError: handleError
-			? (errorValue, value) => runFinal(() => handleError(errorValue, value), value)
-			: undefined
-	};
-}
-
-function wrapManager<TKey extends string, TResource extends EffectResourceLike, TContext, R>(
-	plain: PlainManager<TKey, PlainResource<object, ResourceMethodMap>, TContext, ResourceParams<TResource>>,
-	resourceValue: TResource,
-	base: Context.Context<R>
-): EffectManager<TKey, TResource, TContext> {
-	// Contexts are immutable, so the merge of the manager context with a repeated caller context is built once.
-	const merged = new WeakMap<object, Context.Context<unknown>>();
-	const withBase = (caller: Context.Context<unknown>): Context.Context<unknown> => {
-		const cached = merged.get(caller);
-		if (cached) {
-			return cached;
-		}
-		const context = Context.merge(base, caller);
-		merged.set(caller, context);
-		return context;
-	};
-	const http: Partial<ManagerHttpHandlers<TContext, ResourceParams<TResource>>> = {};
-	for (const [, name] of managerHttpMethods) {
-		const handler = plain.http[name];
-		if (!handler) {
-			continue;
-		}
-		http[name] = (args) => {
-			const caller = contextFromEnvironment(args.options?.environment, Context.empty());
-			return handler({
-				...args,
-				options: {
-					...args.options,
-					environment: effectEnvironment(Context.merge(base, caller))
-				}
-			});
-		};
-	}
-	return {
-		key: plain.key,
-		type: plain.type as EffectManager<TKey, TResource, TContext>['type'],
-		http: http as EffectManager<TKey, TResource, TContext>['http'],
-		bind(params, context) {
-			const bound = plain.bind(params, context);
-			const wrapped: RuntimeBoundManager = { key: bound.key, params: bound.params, scope: bound.scope };
-			for (const kind of methodKinds(resourceValue.definition.methods)) {
-				const call = bound[kind];
-				if (!Predicate.isFunction(call)) {
-					continue;
-				}
-				wrapped[kind] = liftCall(
-					call as ResourceCallMap[MethodKind] & {},
-					takesOptionsOnly(kind, resourceValue.definition.methods[kind]),
-					withBase
-				);
-			}
-			return wrapped as EffectBoundManager<TKey, TResource>;
-		}
-	};
-}
-
-function wrapSelf(self: ResourceCallMap, methods: EffectResourceMethodMap): EffectResourceSelf {
-	const wrapped: EffectResourceSelf = {};
-	for (const kind of methodKinds(methods)) {
-		const call = self[kind];
-		if (!call) {
-			continue;
-		}
-		wrapped[kind] = liftCall(call, takesOptionsOnly(kind, methods[kind]), (context) => context) as never;
-	}
-	return wrapped;
-}
-
-async function lowerResourceHandler(
-	effect: Effect.Effect<unknown, SyncError, unknown>,
-	ctx: ResourceHandlerContext
-): Promise<SyncResult<unknown, SyncError>> {
-	// Plain callers have no Effect Context; Effect callers pass theirs through the private environment.
-	const context = contextFromEnvironment<unknown>(ctx.environment, Context.empty() as Context.Context<unknown>);
-	const result = await lowerEffect(effect, context, ctx.signal);
-	return result.isErr() ? result : ok(wrapSourceCommit(result.value, context, ctx.signal));
-}
-
-function wrapSourceCommit<TValue>(value: TValue, context: Context.Context<unknown>, signal: AbortSignal) {
-	if (
-		!Predicate.isObject(value) ||
-		!Predicate.isObject(value.sourceCommit) ||
-		!Predicate.isFunction(value.sourceCommit.commit)
-	) {
-		return value;
-	}
-	const commit = value.sourceCommit.commit as (
-		ctx: ResourceCommitContext
-	) => Effect.Effect<ResourceCommitResult | void, SyncError, unknown>;
-	return {
-		...value,
-		sourceCommit: {
-			commit: (ctx: ResourceCommitContext) => {
-				const commitSignal = executionForCommit(ctx)?.signal ?? signal;
-				return lowerEffect(
-					Effect.suspend(() => commit(ctx)),
-					context,
-					commitSignal
-				);
-			}
-		}
-	};
-}
-
-async function lowerEffect<A, R>(
-	effect: Effect.Effect<A, SyncError, R>,
-	context: Context.Context<R>,
-	signal?: AbortSignal
-): Promise<SyncResult<A, SyncError>> {
-	const exit = await Effect.runPromiseExitWith(context)(effect, signal ? { signal } : undefined);
-	if (Exit.isSuccess(exit)) {
-		return ok(exit.value);
-	}
-	const failure = syncErrorFromCause(exit.cause);
-	if (failure) {
-		return err(failure);
-	}
-	throw new EffectHandlerDefect(exit.cause);
-}
-
-// A method that takes only options is called with them alone; every other method takes its arguments first.
-function liftCall(
-	call: (...args: readonly unknown[]) => Promise<SyncResult<unknown, SyncError>>,
-	optionsOnly: boolean,
-	contextOf: (caller: Context.Context<unknown>) => Context.Context<unknown>
-): (...args: readonly unknown[]) => Effect.Effect<unknown, SyncError, unknown> {
-	return (...args) =>
-		liftKernel((signal, caller) => {
-			const options = operationOptions(
-				args[optionsOnly ? 0 : 1] as EffectOperationOptions | undefined,
-				signal,
-				contextOf(caller)
-			);
-			return optionsOnly ? call(options) : call(args[0], options);
-		});
-}
-
-function liftKernel<A>(
-	run: (signal: AbortSignal, context: Context.Context<unknown>) => Promise<SyncResult<A, SyncError>>
-): Effect.Effect<A, SyncError, unknown> {
-	return Effect.contextWith((context: Context.Context<unknown>) =>
-		Effect.callback((resume, signal) => {
-			const pending = run(signal, context).then(
-				(result) => resume(resultToEffect(result)),
-				(cause) => resume(Effect.die(cause))
-			);
-			return Effect.promise(() =>
-				pending.then(
-					() => undefined,
-					() => undefined
-				)
-			);
-		})
+export function serveEffectScoped<
+	Feeds extends Record<string, AnyFeed>,
+	Impl extends ServerImplEffect<NoInfer<Feeds>, unknown>,
+	RAuth
+>(
+	contract: Contract<Feeds>,
+	impl: Impl,
+	options: ServeEffectOptions<NoInfer<Feeds>, RAuth>
+): Effect.Effect<EffectSyncServer<Feeds>, never, Scope.Scope | RAuth | EffectReq<Impl>> {
+	return Effect.acquireRelease(
+		Effect.tap(serveEffect(contract, impl, options), (server) => server.startHeartbeat()),
+		(server) => server.dispose()
 	);
-}
-function resultToEffect<A>(result: SyncResult<A, SyncError>): Effect.Effect<A, SyncError> {
-	if (result.isOk()) {
-		return Effect.succeed(result.value);
-	}
-	return result.error.cause instanceof EffectHandlerDefect
-		? Effect.failCause(result.error.cause.effectCause)
-		: Effect.fail(result.error);
-}
-
-function syncErrorFromCause(cause: Cause.Cause<SyncError>): SyncError | undefined {
-	if (cause.reasons.length !== 1) {
-		return undefined;
-	}
-	const reason = cause.reasons[0];
-	return reason && Cause.isFailReason(reason) && isSyncError(reason.error) ? reason.error : undefined;
-}
-
-async function runHook<A, R>(
-	effect: Effect.Effect<A, SyncError, R>,
-	context: Context.Context<R>,
-	signal?: AbortSignal
-): Promise<A> {
-	const result = await lowerEffect(effect, context, signal);
-	if (result.isErr()) {
-		throw result.error;
-	}
-	return result.value;
-}
-
-async function subscribeScoped<R>(
-	effect: Effect.Effect<void, SyncError, R | Scope.Scope>,
-	context: Context.Context<R>,
-	signal?: AbortSignal
-): Promise<() => Promise<void>> {
-	return runHook(
-		Effect.flatMap(Scope.make(), (scope) =>
-			Effect.as(
-				Effect.onError(Scope.provide(scope)(effect), () => Scope.close(scope, Exit.void)),
-				() => runHook(Scope.close(scope, Exit.void), Context.empty())
-			)
-		),
-		context,
-		signal
-	);
-}
-
-function operationOptions(
-	options: EffectOperationOptions | undefined,
-	signal: AbortSignal,
-	context: Context.Context<unknown>
-): OperationOptions {
-	return {
-		...options,
-		signal,
-		environment: effectEnvironment(context)
-	};
-}
-
-interface EffectEnvironment<R> {
-	readonly [EffectEnvironmentTypeId]: true;
-	readonly context: Context.Context<R>;
-}
-
-function effectEnvironment<R>(context: Context.Context<R>): EffectEnvironment<R> {
-	return { [EffectEnvironmentTypeId]: true, context };
-}
-
-function contextFromEnvironment<R, TEnvironment = unknown>(
-	environment: TEnvironment,
-	fallback: Context.Context<R>
-): Context.Context<R> {
-	// Only private branded envelopes can restore a caller Context.
-	const value = environment as EffectEnvironment<R> | undefined;
-	return value?.[EffectEnvironmentTypeId] === true ? value.context : fallback;
-}
-
-class EffectHandlerDefect extends Error {
-	readonly effectCause: Cause.Cause<SyncError>;
-
-	constructor(effectCause: Cause.Cause<SyncError>) {
-		const squashed = Cause.squash(effectCause);
-		super(squashed instanceof Error ? squashed.message : String(squashed));
-		this.effectCause = effectCause;
-	}
-}
-
-function webHandler(
-	request: HttpServerRequest.HttpServerRequest,
-	handler: (request: Request) => Promise<Response>
-): Effect.Effect<HttpServerResponse.HttpServerResponse> {
-	return Effect.gen(function* () {
-		const controller = new AbortController();
-		const webRequest = yield* Effect.orDie(HttpServerRequest.toWeb(request, { signal: controller.signal }));
-		const response = yield* Effect.callback<Response>((resume, signal) => {
-			const abort = () => controller.abort();
-			signal.addEventListener('abort', abort, { once: true });
-			const pending = Promise.resolve()
-				.then(() => handler(webRequest))
-				.then(
-					(response) => resume(Effect.succeed(response)),
-					(cause) => resume(Effect.die(cause))
-				)
-				.finally(() => signal.removeEventListener('abort', abort));
-			return Effect.promise(() =>
-				pending.then(
-					() => undefined,
-					() => undefined
-				)
-			);
-		});
-		if (response.headers.get('content-type')?.startsWith('text/event-stream')) {
-			return HttpServerResponse.fromWeb(response);
-		}
-		// fromWeb wraps the body in an Effect Stream, which costs far more than buffering a bounded JSON body.
-		const body = yield* Effect.promise(() => response.text());
-		return HttpServerResponse.text(body, {
-			status: response.status,
-			headers: response.headers,
-			contentType: response.headers.get('content-type') ?? undefined
-		});
-	});
 }

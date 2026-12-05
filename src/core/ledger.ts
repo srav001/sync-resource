@@ -1,0 +1,653 @@
+import type { Tx } from '../contract/index.ts';
+import { isJsonObject, normalizeSyncError, syncError } from '../shared/index.ts';
+import type { JsonObject, JsonValue, SyncError } from '../shared/index.ts';
+import { authoritativeRow, bumpRow, flattenRow, VALUE_KEY } from './replica.ts';
+import type { RowRecord, ScopeReplica } from './replica.ts';
+
+export type RecordedPatchOp =
+	| { readonly kind: 'put'; readonly key: string; readonly row: JsonValue }
+	| { readonly kind: 'patch'; readonly key: string; readonly fields: JsonObject }
+	| { readonly kind: 'remove'; readonly key: string };
+
+export type PendingMutationState = 'queued' | 'in_flight' | 'acked_waiting_coverage' | 'settled' | 'failed';
+
+export interface PendingMutation {
+	readonly mutationId: string;
+	readonly clientNamespace: string;
+	readonly feedName: string;
+	readonly scopeKey: string;
+	readonly actionName: string;
+	readonly params: JsonValue;
+	readonly input: JsonValue;
+	readonly retry: 'safe' | 'unsafe';
+	attempt: number;
+	state: PendingMutationState;
+	ackAt?: number;
+	ackEpoch?: string;
+	readonly conflictKeys: readonly string[];
+	createdKeys: Set<string>;
+	readKeys: Set<string>;
+	writtenKeys: Set<string>;
+	patchOps: RecordedPatchOp[];
+	readonly applyFn?: (tx: Tx<JsonValue>, input: JsonValue, ctx: { readonly now: number }) => void;
+	readonly keyFn?: (row: JsonValue) => string;
+	readonly isValue: boolean;
+	readonly createdAt: number;
+}
+
+export interface MutationSpec extends Omit<
+	PendingMutation,
+	| 'attempt'
+	| 'state'
+	| 'ackAt'
+	| 'ackEpoch'
+	| 'createdKeys'
+	| 'readKeys'
+	| 'writtenKeys'
+	| 'patchOps'
+	| 'conflictKeys'
+> {
+	readonly conflictKeys?: readonly string[];
+}
+
+export type MutationReceipt =
+	| { readonly ok: true; readonly at?: number; readonly epoch?: string }
+	| { readonly ok: false };
+
+export interface MutationFailure {
+	readonly mutationId: string;
+	readonly error: SyncError;
+}
+
+export interface LedgerChanges {
+	readonly affectedKeys: ReadonlySet<string>;
+	readonly cancelled: readonly MutationFailure[];
+}
+
+interface Entry {
+	readonly mutation: PendingMutation;
+	readonly order: number;
+	writes: Map<string, RowRecord | null>;
+	covered: boolean;
+	snapshotOverlap?: { at: number; epoch: string };
+}
+
+interface ScopeEntries {
+	readonly entries: Set<Entry>;
+	readonly dependencies: Map<string, Set<Entry>>;
+	readonly writers: Map<string, Set<Entry>>;
+	readonly conflicts: Map<string, Set<Entry>>;
+}
+
+function index(indexed: Map<string, Set<Entry>>, keys: Iterable<string>, entry: Entry, add: boolean): void {
+	for (const key of keys) {
+		let entries = indexed.get(key);
+		if (add) {
+			if (!entries) {
+				entries = new Set();
+				indexed.set(key, entries);
+			}
+			entries.add(entry);
+		} else if (entries?.delete(entry) && !entries.size) {
+			indexed.delete(key);
+		}
+	}
+}
+
+function pushOrdered(queue: Entry[], entry: Entry): void {
+	let child = queue.length;
+	while (child > 0) {
+		const parent = (child - 1) >> 1;
+		if (queue[parent]!.order <= entry.order) {
+			break;
+		}
+		queue[child] = queue[parent]!;
+		child = parent;
+	}
+	queue[child] = entry;
+}
+
+function shiftOrdered(queue: Entry[]): Entry {
+	const first = queue[0]!;
+	const last = queue.pop()!;
+	if (queue.length) {
+		let parent = 0;
+		for (let child = 1; child < queue.length; child = parent * 2 + 1) {
+			if (queue[child + 1] && queue[child + 1]!.order < queue[child]!.order) {
+				child++;
+			}
+			if (last.order <= queue[child]!.order) {
+				break;
+			}
+			queue[parent] = queue[child]!;
+			parent = child;
+		}
+		queue[parent] = last;
+	}
+	return first;
+}
+
+function executeApply(entry: Entry, read: (key: string) => RowRecord | null | undefined): void {
+	const mutation = entry.mutation;
+	const writes = new Map<string, RowRecord | null>();
+	const replay = entry.snapshotOverlap ? mutation.patchOps : undefined;
+	const reads = new Set<string>();
+	const callerReadKeys = new Set<string>();
+	const created: string[] = [];
+	const ops: RecordedPatchOp[] = [];
+	let open = true;
+	const get = (key: string) => {
+		if (!open) {
+			throw syncError('Protocol', 'Optimistic transaction is closed.');
+		}
+		reads.add(key);
+		return writes.has(key) ? writes.get(key) : read(key);
+	};
+	const tx: Tx<JsonValue> = {
+		get(key) {
+			const row = get(key);
+			callerReadKeys.add(key);
+			return row ? flattenRow(row) : undefined;
+		},
+		put(row) {
+			const key = mutation.isValue ? VALUE_KEY : mutation.keyFn?.(row);
+			if (key === undefined) {
+				throw syncError('Protocol', 'Optimistic put requires a row key.');
+			}
+			const previous = get(key);
+			if (!replay && (!previous || !callerReadKeys.has(key))) {
+				created.push(key);
+			}
+			writes.set(key, { key, row, rev: previous?.rev ?? 0, sourceScope: previous?.sourceScope });
+			ops.push({ kind: 'put', key, row });
+		},
+		patch(key, fields) {
+			const previous = get(key) ?? (replay ? entry.writes.get(key) : undefined);
+			if (previous && isJsonObject(previous.row) && isJsonObject(fields)) {
+				const ropes = previous.ropes && new Map(previous.ropes);
+				const textGenerations = new Map(
+					previous.textGenerations instanceof Map
+						? previous.textGenerations
+						: Object.entries(previous.textGenerations ?? {})
+				);
+				for (const field of Object.keys(fields)) {
+					ropes?.delete(field);
+					textGenerations.delete(field);
+				}
+				writes.set(key, { ...previous, row: { ...previous.row, ...fields }, ropes, textGenerations });
+				ops.push({ kind: 'patch', key, fields });
+			}
+		},
+		remove(key) {
+			get(key);
+			writes.set(key, null);
+			ops.push({ kind: 'remove', key });
+		}
+	};
+	try {
+		if (replay) {
+			// EDGE_CASE: An unnamed snapshot may already include this write; replay its concrete effect until the receipt disambiguates it.
+			for (const op of replay) {
+				switch (op.kind) {
+					case 'patch':
+						tx.patch(op.key, op.fields);
+						break;
+					case 'remove':
+						tx.remove(op.key);
+						break;
+					case 'put':
+						tx.put(op.row);
+						break;
+				}
+			}
+		} else {
+			mutation.applyFn?.(tx, mutation.input, { now: mutation.createdAt });
+		}
+	} finally {
+		open = false;
+	}
+	entry.writes = writes;
+	if (replay) {
+		return;
+	}
+	for (const key of created) {
+		mutation.createdKeys.add(key);
+	}
+	mutation.readKeys = reads;
+	mutation.writtenKeys = new Set(writes.keys());
+	mutation.patchOps = ops;
+}
+
+function setOverlay(
+	replica: ScopeReplica,
+	key: string,
+	row: RowRecord | null | undefined,
+	affected: Set<string>
+): void {
+	if (replica.overlayRows.get(key) !== row) {
+		if (row === undefined) {
+			replica.overlayRows.delete(key);
+		} else {
+			replica.overlayRows.set(key, row);
+		}
+		affected.add(key);
+		bumpRow(replica, key);
+	}
+}
+
+export class PendingLedger {
+	readonly #entries = new Map<string, Entry>();
+	readonly #scopes = new Map<string, ScopeEntries>();
+	#order = 0;
+
+	readonly maxPendingWrites: number;
+
+	constructor(maxPendingWrites = 256) {
+		this.maxPendingWrites = maxPendingWrites;
+	}
+
+	enqueue(
+		spec: MutationSpec,
+		replica: ScopeReplica
+	): { readonly mutation: PendingMutation; readonly affectedKeys: ReadonlySet<string> } {
+		if (this.#entries.size >= this.maxPendingWrites) {
+			throw syncError('RateLimited', 'Too many pending writes.');
+		}
+		if (this.#entries.has(spec.mutationId)) {
+			throw syncError('Conflict', 'Mutation already pending.');
+		}
+		const mutation: PendingMutation = {
+			...spec,
+			conflictKeys: [...new Set(spec.conflictKeys)],
+			state: 'queued',
+			attempt: 0,
+			createdKeys: new Set(),
+			readKeys: new Set(),
+			writtenKeys: new Set(),
+			patchOps: []
+		};
+		const entry: Entry = { mutation, order: ++this.#order, writes: new Map(), covered: false };
+		executeApply(entry, (key) =>
+			replica.overlayRows.has(key) ? replica.overlayRows.get(key) : authoritativeRow(replica, key)
+		);
+		let scope = this.#scopes.get(mutation.scopeKey);
+		if (!scope) {
+			scope = { entries: new Set(), dependencies: new Map(), writers: new Map(), conflicts: new Map() };
+			this.#scopes.set(mutation.scopeKey, scope);
+		}
+		this.#entries.set(mutation.mutationId, entry);
+		scope.entries.add(entry);
+		this.#index(scope, entry, true);
+		const affectedKeys = new Set<string>();
+		for (const [key, row] of entry.writes) {
+			setOverlay(replica, key, row, affectedKeys);
+		}
+		return { mutation, affectedKeys };
+	}
+
+	nextDispatchable(): readonly PendingMutation[] {
+		const explicit = new Set<string>();
+		const exclusiveScopes = new Set<string>();
+		const occupiedScopes = new Set<string>();
+		const ready: PendingMutation[] = [];
+		const tentative = new Map<string, Set<string>>();
+		const lock = (mutation: PendingMutation) => {
+			occupiedScopes.add(mutation.scopeKey);
+			if (mutation.createdKeys.size) {
+				const keys = tentative.get(mutation.scopeKey) ?? new Set<string>();
+				for (const key of mutation.createdKeys) {
+					keys.add(key);
+				}
+				tentative.set(mutation.scopeKey, keys);
+			}
+			if (!mutation.conflictKeys.length) {
+				exclusiveScopes.add(mutation.scopeKey);
+			}
+			for (const key of mutation.conflictKeys) {
+				explicit.add(key);
+			}
+		};
+		for (const { mutation } of this.#entries.values()) {
+			if (mutation.state === 'in_flight' || mutation.state === 'settled') {
+				lock(mutation);
+			}
+		}
+		for (const { mutation } of this.#entries.values()) {
+			if (mutation.state !== 'queued') {
+				continue;
+			}
+			const creates = tentative.get(mutation.scopeKey);
+			if (
+				!exclusiveScopes.has(mutation.scopeKey) &&
+				(!creates || ![...mutation.readKeys, ...mutation.writtenKeys].some((key) => creates.has(key))) &&
+				(mutation.conflictKeys.length
+					? !mutation.conflictKeys.some((key) => explicit.has(key))
+					: !occupiedScopes.has(mutation.scopeKey))
+			) {
+				ready.push(mutation);
+			}
+			lock(mutation);
+		}
+		return ready;
+	}
+
+	markInFlight(mutationId: string): number {
+		const mutation = this.#entries.get(mutationId)?.mutation;
+		if (mutation?.state !== 'queued') {
+			throw syncError('Conflict', 'Mutation is not queued.');
+		}
+		mutation.state = 'in_flight';
+		return ++mutation.attempt;
+	}
+
+	markRetryAfterReconnect(): void {
+		for (const { mutation } of this.#entries.values()) {
+			if (mutation.state === 'in_flight' || mutation.state === 'settled') {
+				mutation.state = 'queued';
+			}
+		}
+	}
+
+	onReceipt(mutationId: string, receipt: MutationReceipt, replica: ScopeReplica): LedgerChanges {
+		const entry = this.#entries.get(mutationId);
+		const scope = this.#scopes.get(replica.scopeKey);
+		const dirty = new Map<string, number>();
+		const cancelled: MutationFailure[] = [];
+		if (
+			!scope ||
+			!entry ||
+			entry.mutation.scopeKey !== replica.scopeKey ||
+			entry.mutation.attempt === 0 ||
+			entry.mutation.state === 'acked_waiting_coverage'
+		) {
+			return { affectedKeys: new Set(), cancelled };
+		}
+		const { mutation } = entry;
+		if (receipt.ok) {
+			mutation.ackAt = receipt.at;
+			mutation.ackEpoch = receipt.epoch;
+			if (
+				!entry.covered &&
+				mutation.writtenKeys.size > 0 &&
+				receipt.at !== undefined &&
+				!this.#hasCoverage(replica, mutation)
+			) {
+				mutation.state = 'acked_waiting_coverage';
+				const overlap = entry.snapshotOverlap;
+				if (
+					overlap &&
+					(receipt.at > overlap.at || (receipt.epoch !== undefined && receipt.epoch !== overlap.epoch))
+				) {
+					entry.snapshotOverlap = undefined;
+					for (const key of mutation.writtenKeys) {
+						dirty.set(key, entry.order - 1);
+					}
+				}
+			} else {
+				this.#remove(scope, entry, 'settled', dirty);
+			}
+		} else {
+			this.#remove(scope, entry, 'failed', dirty);
+			const failed = [entry];
+			for (const creator of failed) {
+				for (const key of creator.mutation.createdKeys) {
+					for (const candidates of [scope.dependencies.get(key), scope.conflicts.get(key)]) {
+						for (const dependent of candidates ?? []) {
+							const pending = dependent.mutation;
+							if (
+								dependent.order > creator.order &&
+								pending.state === 'queued' &&
+								pending.attempt === 0
+							) {
+								this.#remove(scope, dependent, 'failed', dirty);
+								failed.push(dependent);
+								cancelled.push({
+									mutationId: pending.mutationId,
+									error: syncError('Conflict', 'Dependent create failed')
+								});
+							}
+						}
+					}
+				}
+			}
+		}
+		return this.#rebase(replica, scope, dirty, cancelled);
+	}
+
+	reconcileCoverage(
+		replica: ScopeReplica,
+		changedRows: Iterable<string> = [],
+		includedMutations: readonly string[] = [],
+		snapshot?: { readonly at: number; readonly epoch: string }
+	): LedgerChanges {
+		const scope = this.#scopes.get(replica.scopeKey);
+		if (!scope) {
+			return { affectedKeys: new Set(), cancelled: [] };
+		}
+		const dirty = new Map([...changedRows].map((key) => [key, 0]));
+
+		const included = new Set(includedMutations);
+		for (const entry of scope.entries) {
+			const { mutation } = entry;
+			if (entry.covered || mutation.attempt === 0) {
+				continue;
+			}
+			const acked = mutation.state === 'acked_waiting_coverage';
+			if (included.has(mutation.mutationId) || (acked && this.#hasCoverage(replica, mutation))) {
+				this.#remove(scope, entry, 'settled', dirty, acked);
+			} else if (
+				snapshot &&
+				(!acked ||
+					(mutation.ackAt! <= snapshot.at && (!mutation.ackEpoch || mutation.ackEpoch === snapshot.epoch))) &&
+				[...mutation.writtenKeys].some((key) => dirty.get(key) === 0)
+			) {
+				entry.snapshotOverlap = snapshot;
+			}
+		}
+		return this.#rebase(replica, scope, dirty, []);
+	}
+
+	rebaseRows(replica: ScopeReplica, changedRows: ReadonlySet<string>): LedgerChanges {
+		const scope = this.#scopes.get(replica.scopeKey);
+		return scope
+			? this.#rebase(replica, scope, new Map([...changedRows].map((key) => [key, 0])), [])
+			: { affectedKeys: new Set(), cancelled: [] };
+	}
+
+	projectPickLens(sourceScopeKey: string, pickFields: readonly PropertyKey[]): readonly RecordedPatchOp[] {
+		const pick = (row: JsonValue) =>
+			Object.fromEntries(
+				isJsonObject(row)
+					? pickFields.flatMap((key) => {
+							const field = String(key);
+							return Object.hasOwn(row, field) ? [[field, row[field]!]] : [];
+						})
+					: []
+			);
+		const ops: RecordedPatchOp[] = [];
+		for (const entry of this.#scopes.get(sourceScopeKey)?.entries ?? []) {
+			if (entry.covered) {
+				continue;
+			}
+			for (const op of entry.mutation.patchOps) {
+				if (op.kind === 'remove') {
+					ops.push(op);
+				} else if (op.kind === 'put') {
+					ops.push({ ...op, row: pick(op.row) });
+				} else {
+					const fields = pick(op.fields);
+					if (Object.keys(fields).length) {
+						ops.push({ ...op, fields });
+					}
+				}
+			}
+		}
+		return ops;
+	}
+
+	purgeScope(scopeKey: string, replica: ScopeReplica): LedgerChanges {
+		const scope = this.#scopes.get(scopeKey);
+		const cancelled: MutationFailure[] = [];
+		for (const entry of scope?.entries ?? []) {
+			entry.mutation.state = 'failed';
+			this.#entries.delete(entry.mutation.mutationId);
+			cancelled.push({
+				mutationId: entry.mutation.mutationId,
+				error: syncError('Revoked', 'Scope access revoked.')
+			});
+		}
+		this.#scopes.delete(scopeKey);
+		const affectedKeys = new Set(replica.overlayRows.keys());
+		replica.overlayRows.clear();
+		for (const key of affectedKeys) {
+			bumpRow(replica, key);
+		}
+		return { affectedKeys, cancelled };
+	}
+
+	#hasCoverage(replica: ScopeReplica, mutation: PendingMutation): boolean {
+		const windows = [...replica.windows.values()].filter((window) => window.status !== 'revoked');
+		if (!windows.length) {
+			return true;
+		}
+		const affected = windows.filter(
+			(window) => window.isValue || window.ids.some((key) => mutation.writtenKeys.has(key))
+		);
+		const { ackAt, ackEpoch } = mutation;
+		const retired = ackEpoch !== undefined && replica.pastEpochs.has(ackEpoch);
+		return (
+			ackAt !== undefined &&
+			(retired ? windows : affected.length ? affected : windows).every(
+				(window) =>
+					window.authorized &&
+					window.status === 'live' &&
+					!window.debt &&
+					window.epoch === replica.epoch &&
+					(retired || ((!ackEpoch || ackEpoch === window.epoch) && window.at >= ackAt))
+			)
+		);
+	}
+
+	#index(scope: ScopeEntries, entry: Entry, add: boolean): void {
+		index(scope.dependencies, entry.mutation.readKeys, entry, add);
+		index(scope.dependencies, entry.mutation.writtenKeys, entry, add);
+		index(scope.writers, entry.mutation.writtenKeys, entry, add);
+		index(scope.conflicts, entry.mutation.conflictKeys, entry, add);
+	}
+
+	#remove(
+		scope: ScopeEntries,
+		entry: Entry,
+		state: 'failed' | 'settled',
+		dirty: Map<string, number>,
+		forget = true
+	): void {
+		if (!entry.covered) {
+			this.#index(scope, entry, false);
+			for (const key of entry.writes.keys()) {
+				dirty.set(key, Math.min(dirty.get(key) ?? Infinity, entry.order));
+			}
+			entry.covered = true;
+			entry.writes.clear();
+		}
+		entry.mutation.state = state;
+		if (forget) {
+			this.#entries.delete(entry.mutation.mutationId);
+			scope.entries.delete(entry);
+			if (!scope.entries.size) {
+				this.#scopes.delete(entry.mutation.scopeKey);
+			}
+		}
+	}
+
+	#latest(scope: ScopeEntries, key: string): Entry | undefined {
+		let latest: Entry | undefined;
+		for (const entry of scope.writers.get(key) ?? []) {
+			if (!latest || entry.order > latest.order) {
+				latest = entry;
+			}
+		}
+		return latest;
+	}
+
+	#refresh(replica: ScopeReplica, scope: ScopeEntries, keys: Iterable<string>): ReadonlySet<string> {
+		const affected = new Set<string>();
+		for (const key of keys) {
+			setOverlay(replica, key, this.#latest(scope, key)?.writes.get(key), affected);
+		}
+		return affected;
+	}
+
+	#rebase(
+		replica: ScopeReplica,
+		scope: ScopeEntries,
+		dirty: Map<string, number>,
+		cancelled: MutationFailure[]
+	): LedgerChanges {
+		const pending: Entry[] = [];
+		const scheduled = new Set<Entry>();
+		const frontiers = new Map<string, number>();
+		const cursors = new Map<string, { remaining: Entry[]; latest?: Entry }>();
+		const rebased = new Map<string, Entry>();
+		const read = (key: string, before: number) => {
+			let cursor = cursors.get(key);
+			if (!cursor) {
+				cursor = { remaining: [...(scope.writers.get(key) ?? [])].sort((a, b) => b.order - a.order) };
+				cursors.set(key, cursor);
+			}
+			while ((cursor.remaining.at(-1)?.order ?? Infinity) < before) {
+				const writer = cursor.remaining.pop()!;
+				if (writer.writes.has(key)) {
+					cursor.latest = writer;
+				}
+			}
+			const updated = rebased.get(key);
+			const latest = updated && updated.order > (cursor.latest?.order ?? 0) ? updated : cursor.latest;
+			return latest ? latest.writes.get(key) : authoritativeRow(replica, key);
+		};
+		const schedule = (key: string, after: number) => {
+			if (after >= (frontiers.get(key) ?? Infinity)) {
+				return;
+			}
+			frontiers.set(key, after);
+			for (const dependent of scope.dependencies.get(key) ?? []) {
+				if (dependent.order > after && !scheduled.has(dependent)) {
+					scheduled.add(dependent);
+					pushOrdered(pending, dependent);
+				}
+			}
+		};
+		for (const [key, after] of dirty) {
+			schedule(key, after);
+		}
+		while (pending.length) {
+			const entry = shiftOrdered(pending);
+			const oldKeys = entry.mutation.writtenKeys;
+			this.#index(scope, entry, false);
+			try {
+				executeApply(entry, (key) => read(key, entry.order));
+				this.#index(scope, entry, true);
+			} catch (cause) {
+				entry.writes.clear();
+				entry.mutation.writtenKeys = new Set();
+				entry.mutation.patchOps = [];
+				this.#index(scope, entry, true);
+				if (entry.mutation.state === 'queued' && entry.mutation.attempt === 0) {
+					this.#remove(scope, entry, 'failed', dirty);
+					cancelled.push({
+						mutationId: entry.mutation.mutationId,
+						error: normalizeSyncError(cause, 'Conflict')
+					});
+				}
+			}
+			for (const key of entry.mutation.writtenKeys) {
+				rebased.set(key, entry);
+			}
+			for (const key of new Set([...oldKeys, ...entry.mutation.writtenKeys])) {
+				dirty.set(key, Math.min(dirty.get(key) ?? Infinity, entry.order));
+				schedule(key, entry.order);
+			}
+		}
+		return { affectedKeys: this.#refresh(replica, scope, dirty.keys()), cancelled };
+	}
+}

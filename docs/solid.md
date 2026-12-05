@@ -1,74 +1,64 @@
-# Solid Adapter
+# Solid 1.9 adapter
 
-Read [Complete usage and API](./usage.md) first. The Solid adapter creates the same client store and preserves the same
-configuration, actions, `SyncResult` values, cache behavior, optimistic updates, replay, repair, and finality. It only
-translates reactive reads into Solid accessors and attaches disposal to the Solid owner.
+Use `sync-resource/client/solid` with handles from the Promise client (`sync-resource/client/core`). Connect once for the
+signed-in app. Create reactive handles inside a component or a Solid root.
 
-## Create
+## Collection windows
 
-```ts
-import { createSolidStore } from 'sync-resource/client/solid';
+Render membership with `ids()`. Create each `row(id)` accessor once under the owner that renders that row.
 
-import type { NotesManager } from './notesManager.js';
+```tsx
+import { For } from 'solid-js';
+import { useWindow } from 'sync-resource/client/solid';
 
-const notes = createSolidStore<NotesManager>(config);
+function Articles() {
+	const window = useWindow(() => app.articles({ board: 'main' }).window({ limit: 25 }));
+
+	return (
+		<>
+			<p>{window.status()}</p>
+			<ul>
+				<For each={window.ids()}>
+					{(id) => {
+						const row = window.row(id);
+						return <li>{row()?.text}</li>;
+					}}
+				</For>
+			</ul>
+			<button disabled={!window.hasMore()} onClick={() => window.extend().catch(reportError)}>
+				Load more
+			</button>
+		</>
+	);
+}
 ```
 
-Pass the same optional reconcile factory shown in the [core usage guide](./usage.md#reconcile-defaults) as the second
-argument.
+Here `app` is a connected client and `reportError` is the app's error handler. `meta()` reads window metadata,
+`hasMore()` reports whether another page is available, and `refresh()` requests a fresh snapshot.
 
-## API Translation
+- `ids()` tracks membership and order; `row(id)()` tracks one row. Rendering this way keeps the list and unaffected
+  rows from rerunning during append streaming when membership and order stay unchanged.
+- For a collection with attachments, `attached(kind, id)()` tracks one attached row. Create that accessor once under
+  its consuming owner, just like `row(id)`.
+- Do not turn `ids()` into an array of eagerly read rows in the parent. That makes the parent depend on every row.
 
-| Core JavaScript        | Solid                  |
-| ---------------------- | ---------------------- |
-| `store.snapshot()`     | `store.snapshot()`     |
-| `store.data()`         | `store.data()`         |
-| `store.items()`        | `store.items()`        |
-| `store.listMeta()`     | `store.listMeta()`     |
-| `store.pages()`        | `store.pages()`        |
-| `store.pending()`      | `store.pending()`      |
-| `store.error()`        | `store.error()`        |
-| `store.isHydrating()`  | `store.isHydrating()`  |
-| `store.isRefreshing()` | `store.isRefreshing()` |
-| `store.isPending()`    | `store.isPending()`    |
-| `store.list(query)`    | `store.list(query)`    |
-
-These reads are Solid accessors. List-handle `items()`, `meta()`, and `pages()` are accessors too. One store change updates every
-accessor in a single Solid batch, so a computation reading several of them runs once and sees a consistent state.
-
-Actions remain ordinary methods:
+## Values and events
 
 ```ts
-await notes.hydrate();
-await notes.refresh();
-await notes.loadMore();
-await notes.add(args);
-await notes.mutate(args);
-await notes.delete(args);
+import { useEvents, useValue } from 'sync-resource/client/solid';
+
+const settings = useValue(() => app.settings({ board: 'main' }).open());
+const notices = useEvents(() => app.notices({ board: 'main' }).on(showNotice));
 ```
 
-Only methods defined by the manager type are exposed.
+`settings.value()` reads the current value and can be `undefined` before the first snapshot. `status()` and `refresh()`
+are also available. `useEvents` returns the event subscription handle; notifications are best effort, not state.
 
 ## Ownership
 
-Create the store inside a component, context provider, or `createRoot`. The adapter registers Solid cleanup and
-automatically disposes the core store with that owner. Manual `dispose()` remains idempotent.
+The opener runs once. If scope params or the query change, remount under a new owner to dispose the old handle.
+Solid's `onCleanup` releases windows, value handles, and event subscriptions automatically, and row/attachment
+observers are released with their own consuming owners. This does not dispose the shared connection: its owner should
+dispose `app.$client` when the app shuts down or the signed-in identity changes.
 
-A product-neutral `WorkspaceSyncProvider` can own one registry for an `$accountId/$workspaceId` route:
-
-- Create each workspace-singleton store on first use under the provider's Solid owner.
-- Reuse the Context value across child-route remounts; repeated `hydrate()` calls share or reuse the store's attempt.
-- Dispose and clear workspace-owned references when the route changes. This does not delete persisted cache.
-
-Keep entity-keyed, temporary session, account-wide, and global stores in their own lifecycle boundaries.
-
-## Core Access
-
-Use `notes.core` for typed signals and advanced subscriptions:
-
-```ts
-const unsubscribe = notes.core.on.signal('presence-changed', handlePresence);
-onCleanup(unsubscribe);
-```
-
-Do not duplicate synchronization logic in Solid components.
+See [Usage](./usage.md) for contracts, actions, caching, and transports.

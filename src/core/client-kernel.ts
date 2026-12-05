@@ -1,0 +1,912 @@
+import { ACTOR_FEED_NAME } from '../contract/index.ts';
+import type { AnyFeed, Contract } from '../contract/index.ts';
+import {
+	byteLengthUtf8,
+	decodeDeltaBody,
+	decodeServerFrame,
+	DEFAULT_CREDIT,
+	DEFAULT_MAX_FRAME_BYTES,
+	fromWireError,
+	parseSubTarget,
+	stableJson,
+	syncError
+} from '../shared/index.ts';
+import type {
+	ClientWireFrame,
+	DeltaBody,
+	EventFrame,
+	JsonValue,
+	ResFrame,
+	ServerWireFrame,
+	SortKey,
+	SortRange,
+	SubAddSpec,
+	SyncError
+} from '../shared/index.ts';
+import { EventPresenter } from './leader.ts';
+import { PendingLedger } from './ledger.ts';
+import type { LedgerChanges, MutationSpec, PendingMutation } from './ledger.ts';
+import { authoritativeRow, createWindow, flattenRow, ReplicaStore, sameIds, VALUE_KEY } from './replica.ts';
+import type { ReplicaChanges, ReplicaFeedConfig, RowRecord, Snapshot, WindowState } from './replica.ts';
+
+interface CachedRow {
+	readonly row: JsonValue;
+	readonly rev: number;
+	readonly sortKey?: SortKey;
+	readonly sourceScope?: string;
+	readonly textGenerations?: Readonly<Record<string, number>>;
+}
+
+export interface CachedWindowRecord {
+	readonly contractVersion: string;
+	readonly principalKey: string;
+	readonly feedName: string;
+	readonly scopeKey: string;
+	readonly queryKey: string;
+	readonly epoch: string;
+	readonly checkpoint: number;
+	readonly accessGen?: number;
+	readonly ids: readonly string[];
+	readonly rows: Readonly<Record<string, CachedRow>>;
+	readonly range: SortRange;
+	readonly bound?: SortKey;
+	readonly next: string;
+	readonly meta?: JsonValue;
+	readonly attached?: Readonly<Record<string, Readonly<Record<string, CachedRow>>>>;
+}
+
+export interface CacheAdapter {
+	load(key: string): Promise<CachedWindowRecord | undefined>;
+	saveAtomic(key: string, record: CachedWindowRecord, expectedContractVersion: string): Promise<boolean>;
+	delete(key: string): Promise<void>;
+	clearAll(): Promise<void>;
+}
+
+interface Presenter {
+	shouldPresentEvent(eventId: string, mode: 'one' | 'all', activeSubscriberTabs: readonly string[]): boolean;
+}
+
+export interface ClientKernelOptions {
+	readonly tabId: string;
+	readonly maxPendingWrites?: number;
+	readonly hasCache?: boolean;
+	readonly presenter?: Presenter;
+	readonly principalKey?: string;
+}
+
+export interface OpenWindowSpec {
+	readonly feedName: string;
+	readonly params: JsonValue;
+	readonly query?: JsonValue;
+	readonly scopeKey?: string;
+	readonly queryKey?: string;
+	readonly limit?: number;
+	readonly after?: string;
+	readonly tabs?: 'one' | 'all';
+	readonly config?: ReplicaFeedConfig;
+}
+
+interface CacheCheckpoint {
+	readonly subId: string;
+	readonly gen: number;
+	readonly epoch: string;
+	readonly accessGen: number;
+}
+
+export type ClientCommand =
+	| { readonly type: 'send'; readonly frame: ClientWireFrame }
+	| { readonly type: 'needSnapshot'; readonly subId: string; readonly gen: number; readonly repairGen: number }
+	| (CacheCheckpoint & { readonly type: 'saveCache' })
+	| {
+			readonly type: 'evictCache';
+			readonly scopeKey: string;
+			readonly contractVersion: string;
+			readonly principalKey?: string;
+			readonly accessGen: number;
+			readonly retiredEpoch?: string;
+	  }
+	| { readonly type: 'mutationReceipt'; readonly mutationId: string; readonly response: ResFrame }
+	| { readonly type: 'mutationFailed'; readonly mutationId: string; readonly error: SyncError }
+	| { readonly type: 'response' }
+	| { readonly type: 'error'; readonly error: SyncError };
+
+type Listener = () => void;
+type EventListener = (payload: JsonValue, event: EventFrame) => void;
+
+interface Subscription {
+	readonly window: WindowState;
+	readonly params: JsonValue;
+	readonly tabs: 'one' | 'all';
+	readonly events: boolean;
+	remainingCredit: number;
+}
+
+interface WindowListenerState {
+	readonly ids: readonly string[];
+	readonly status: WindowState['status'];
+	readonly meta?: JsonValue;
+	readonly debt: boolean;
+	readonly next: string;
+}
+
+interface WindowListeners {
+	readonly listeners: Set<Listener>;
+	previous: WindowListenerState;
+}
+
+function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): () => void {
+	const listeners = registry.get(key) ?? new Set<T>();
+	listeners.add(listener);
+	registry.set(key, listeners);
+	return () => {
+		if (listeners.delete(listener) && !listeners.size && registry.get(key) === listeners) {
+			registry.delete(key);
+		}
+	};
+}
+
+function notify(listeners: Iterable<Listener>): void {
+	for (const listener of listeners) {
+		listener();
+	}
+}
+
+function cacheRow(row: RowRecord): CachedRow {
+	const generations = new Map(
+		row.textGenerations instanceof Map ? row.textGenerations : Object.entries(row.textGenerations ?? {})
+	);
+	for (const [field, rope] of row.ropes ?? []) {
+		generations.set(field, rope.textGen);
+	}
+	return {
+		row: flattenRow(row),
+		rev: row.rev,
+		sortKey: row.sortKey,
+		sourceScope: row.sourceScope,
+		textGenerations: generations.size ? Object.fromEntries(generations) : undefined
+	};
+}
+
+export class ClientKernel {
+	readonly replica = new ReplicaStore();
+	readonly ledger: PendingLedger;
+	readonly #subscriptions = new Map<string, Subscription>();
+	readonly #windowListeners = new Map<string, WindowListeners>();
+	readonly #rowListeners = new Map<string, Set<Listener>>();
+	readonly #attachedListeners = new Map<string, Set<Listener>>();
+	readonly #eventListeners = new Map<string, Set<EventListener>>();
+	readonly #requests = new Map<string, PendingMutation>();
+	readonly #accessGens = new Map<string, number>();
+	readonly #presenter: Presenter;
+	readonly #commands: ClientCommand[] = [];
+	#seq = 0;
+	#reqSeq = 0;
+	#defaultCredit = DEFAULT_CREDIT;
+	#maxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
+	#session?: string;
+
+	readonly contract: Contract<Record<string, AnyFeed>>;
+	readonly options: ClientKernelOptions;
+
+	constructor(contract: Contract<Record<string, AnyFeed>>, options: ClientKernelOptions) {
+		this.contract = contract;
+		this.options = options;
+		this.ledger = new PendingLedger(options.maxPendingWrites);
+		this.#presenter = options.presenter ?? new EventPresenter(options.tabId);
+	}
+
+	get defaultCredit(): number {
+		return this.#defaultCredit;
+	}
+
+	drainCommands(): readonly ClientCommand[] {
+		return this.#commands.splice(0).filter((command) => {
+			if (command.type === 'needSnapshot' || command.type === 'saveCache') {
+				const window = this.#active(command.subId, command.gen)?.window;
+				if (!window) {
+					return false;
+				}
+				return command.type === 'needSnapshot'
+					? window.debt && window.repairGen === command.repairGen
+					: window.authorized &&
+							window.epoch === command.epoch &&
+							this.#accessGen(window.scopeKey) === command.accessGen;
+			}
+			return (
+				command.type !== 'send' ||
+				command.frame.t !== 'req' ||
+				command.frame.op !== 'action' ||
+				this.#requests.has(command.frame.reqId)
+			);
+		});
+	}
+
+	openWindow(spec: OpenWindowSpec): WindowState {
+		const feed = this.contract.feedByName.get(spec.feedName)?.feed;
+		if (!feed && spec.feedName !== ACTOR_FEED_NAME) {
+			throw syncError('Protocol', `Unknown feed "${spec.feedName}".`);
+		}
+		const subId = `${this.options.tabId}.${++this.#seq}`;
+		const { feedName, params, query, limit, after } = spec;
+		const events = !feed || feed._kind === 'events';
+		const identity = {
+			subId,
+			gen: 1,
+			feedName,
+			query,
+			limit,
+			after,
+			isValue: feed?._kind === 'value',
+			scopeKey: spec.scopeKey ?? `${feedName}\0${stableJson(params)}`,
+			queryKey: spec.queryKey ?? stableJson([query ?? null, limit ?? null, after ?? null])
+		};
+		const window = events ? createWindow(identity) : this.replica.openWindow(identity);
+		window.status = 'loading';
+		window.config = spec.config ?? (feed?._kind === 'collection' ? (feed as ReplicaFeedConfig) : undefined);
+		this.#subscriptions.set(subId, {
+			window,
+			params,
+			tabs: spec.tabs ?? 'all',
+			remainingCredit: this.#defaultCredit,
+			events
+		});
+		return window;
+	}
+
+	registerWindow(subId: string): void {
+		const sub = this.#subscriptions.get(subId);
+		if (this.#session !== undefined && sub && sub.window.status !== 'revoked') {
+			this.#send({ t: 'sub', add: [this.#manifestEntry(sub)] });
+		}
+	}
+
+	closeWindow(subId: string): void {
+		const sub = this.#subscriptions.get(subId);
+		if (!sub) {
+			return;
+		}
+		if (this.#session !== undefined && sub.window.status !== 'revoked') {
+			this.#send({ t: 'sub', remove: [{ subId, gen: sub.window.gen }] });
+		}
+		this.#subscriptions.delete(subId);
+		this.#windowListeners.delete(subId);
+		this.#eventListeners.delete(subId);
+		const { window } = sub;
+		const replica = this.replica.replicas.get(window.scopeKey);
+		const update = this.replica.closeWindow(subId);
+		if (replica && update) {
+			this.#notify(window.scopeKey, update, this.ledger.reconcileCoverage(replica, update.changedRowKeys));
+			this.replica.releaseUnused(replica);
+		}
+	}
+
+	manifest(): readonly SubAddSpec[] {
+		return [...this.#subscriptions.values()]
+			.filter(({ window }) => window.status !== 'revoked')
+			.map((sub) => this.#manifestEntry(sub));
+	}
+
+	nextRequestId(): string {
+		return `${this.options.tabId}.r${++this.#reqSeq}`;
+	}
+
+	disconnected(): void {
+		this.#session = undefined;
+		this.#requests.clear();
+		for (let i = this.#commands.length - 1; i >= 0; i--) {
+			const command = this.#commands[i];
+			if (command?.type === 'send' || command?.type === 'needSnapshot') {
+				this.#commands.splice(i, 1);
+			}
+		}
+		this.ledger.markRetryAfterReconnect();
+	}
+
+	enqueueMutation(spec: MutationSpec): PendingMutation {
+		const replica = this.replica.getOrCreateReplica(spec.feedName, spec.scopeKey, spec.isValue);
+		if (replica.windows.size && [...replica.windows.values()].every((window) => window.status === 'revoked')) {
+			throw syncError('Revoked', 'Scope access revoked.');
+		}
+		try {
+			const { mutation, affectedKeys } = this.ledger.enqueue(spec, replica);
+			this.#dispatch();
+			this.#notify(spec.scopeKey, undefined, { affectedKeys, cancelled: [] });
+			return mutation;
+		} finally {
+			this.replica.releaseUnused(replica);
+		}
+	}
+
+	onReceipt(mutationId: string, response: ResFrame): void {
+		const mutation = this.#requests.get(response.reqId);
+		if (!mutation || mutation.mutationId !== mutationId || (response.ok && response.done === false)) {
+			return;
+		}
+		this.#requests.delete(response.reqId);
+		const replica = this.replica.getOrCreateReplica(mutation.feedName, mutation.scopeKey, mutation.isValue);
+		const changes = this.ledger.onReceipt(mutationId, response, replica);
+		this.replica.releaseUnused(replica);
+		this.#commands.push({ type: 'mutationReceipt', mutationId, response });
+		this.#dispatch();
+		this.#notify(mutation.scopeKey, undefined, changes);
+	}
+
+	subscribeWindowIds(subId: string, listener: Listener): () => void {
+		const window = this.#subscriptions.get(subId)?.window;
+		if (!window) {
+			return () => {};
+		}
+		const state = this.#windowListeners.get(subId) ?? {
+			listeners: new Set<Listener>(),
+			previous: this.#windowView(window)
+		};
+		this.#windowListeners.set(subId, state);
+		state.listeners.add(listener);
+		return () => {
+			if (
+				state.listeners.delete(listener) &&
+				!state.listeners.size &&
+				this.#windowListeners.get(subId) === state
+			) {
+				this.#windowListeners.delete(subId);
+			}
+		};
+	}
+
+	subscribeRow(scopeKey: string, rowKey: string, listener: Listener): () => void {
+		return subscribe(this.#rowListeners, stableJson([scopeKey, rowKey]), listener);
+	}
+
+	subscribeAttached(scopeKey: string, kind: string, rowKey: string, listener: Listener): () => void {
+		return subscribe(this.#attachedListeners, stableJson([scopeKey, kind, rowKey]), listener);
+	}
+
+	subscribeEvents(subId: string, listener: EventListener): () => void {
+		return subscribe(this.#eventListeners, subId, listener);
+	}
+
+	handleLine(raw: string): void {
+		const limit = this.#maxFrameBytes;
+		const separator = raw.charCodeAt(0) === 123 ? -1 : raw.indexOf('\t');
+		if (separator <= 0) {
+			const frame = decodeServerFrame(raw, limit);
+			if (frame.ok) {
+				this.handleFrame(frame.value);
+			} else {
+				this.#commands.push({ type: 'error', error: frame.error });
+			}
+			return;
+		}
+		if (raw.length > limit) {
+			this.#commands.push({
+				type: 'error',
+				error: syncError('Protocol', 'Wire payload exceeds its byte limit.')
+			});
+			return;
+		}
+		const header = raw.slice(0, separator);
+		const body = decodeDeltaBody(raw.slice(separator + 1), limit - 1 - byteLengthUtf8(header));
+		if (!body.ok) {
+			this.#commands.push({ type: 'error', error: body.error });
+			return;
+		}
+		const notifications = new Set<Listener>();
+		for (const token of new Set(header.split(','))) {
+			const target = parseSubTarget(token);
+			if (target) {
+				this.#delta(target.subId, target.gen, body.value, notifications);
+			}
+		}
+		notify(notifications);
+	}
+
+	handleFrame(frame: ServerWireFrame): void {
+		switch (frame.t) {
+			case 'welcome': {
+				if (frame.contractVersion !== this.contract.version) {
+					this.disconnected();
+					this.#commands.push({
+						type: 'error',
+						error: syncError('Protocol', 'Server contract version mismatch.')
+					});
+					break;
+				}
+				const session = stableJson([frame.term, frame.sessionId, frame.sessionGen]);
+				if (session === this.#session) {
+					break;
+				}
+				this.disconnected();
+				this.#session = session;
+				this.#defaultCredit = Math.max(1, Math.floor(frame.defaultCredit));
+				this.#maxFrameBytes = Math.max(1, Math.min(DEFAULT_MAX_FRAME_BYTES, frame.maxFrameBytes));
+				for (const sub of this.#subscriptions.values()) {
+					sub.remainingCredit = this.#defaultCredit;
+				}
+				const add = this.manifest();
+				if (add.length) {
+					this.#send({ t: 'sub', add });
+				}
+				this.#dispatch();
+				break;
+			}
+			case 'subResult':
+				for (const entry of frame.results) {
+					const sub = this.#active(entry.subId, entry.gen);
+					if (!sub) {
+						continue;
+					}
+					const { window } = sub;
+					if (entry.status === 'denied') {
+						this.#revokeScope(window.scopeKey, entry.error?.message);
+						if (entry.error) {
+							this.#commands.push({ type: 'error', error: fromWireError(entry.error) });
+						}
+					} else if (sub.events) {
+						window.status = 'live';
+						this.#notifyWindow(window);
+					} else if (
+						entry.status !== 'resumed' ||
+						window.debt ||
+						entry.epoch === undefined ||
+						window.epoch !== entry.epoch ||
+						entry.at === undefined ||
+						window.at < entry.at
+					) {
+						this.#needSnapshot(sub);
+					} else if (!window.authorized) {
+						window.status = 'live';
+						this.#transition(window);
+					}
+				}
+				break;
+			case 'delta': {
+				const listeners = new Set<Listener>();
+				this.#delta(frame.subId, frame.gen, frame, listeners);
+				notify(listeners);
+				break;
+			}
+			case 'reset': {
+				const sub = this.#active(frame.subId, frame.gen);
+				if (sub) {
+					this.#needSnapshot(sub);
+				}
+				break;
+			}
+			case 'revoked': {
+				const sub = this.#active(frame.subId, frame.gen);
+				if (sub) {
+					this.#revokeScope(sub.window.scopeKey, frame.reason);
+				}
+				break;
+			}
+			case 'event': {
+				const sub = this.#active(frame.subId, frame.gen);
+				const listeners = this.#eventListeners.get(frame.subId);
+				if (
+					sub &&
+					listeners?.size &&
+					this.#presenter.shouldPresentEvent(frame.eventId, sub.tabs, [this.options.tabId])
+				) {
+					for (const listener of Array.from(listeners)) {
+						listener(frame.payload, frame);
+					}
+				}
+				break;
+			}
+			case 'res': {
+				const mutation = this.#requests.get(frame.reqId);
+				if (mutation) {
+					this.onReceipt(mutation.mutationId, frame);
+				}
+				break;
+			}
+			case 'ping':
+				this.#send({ t: 'pong', ts: frame.ts });
+				break;
+			case 'pong':
+				break;
+		}
+	}
+
+	applySnapshot(subId: string, gen: number, snapshot: Snapshot, expectedRepairGen?: number): boolean {
+		const sub = this.#active(subId, gen);
+		return sub && !sub.events ? this.#applyPage(sub, snapshot, false, expectedRepairGen) : false;
+	}
+
+	applyExtend(subId: string, gen: number, page: Snapshot): boolean {
+		const sub = this.#active(subId, gen);
+		return sub && !sub.events ? this.#applyPage(sub, page, true) : false;
+	}
+
+	hydrateFromCache(
+		subId: string,
+		cached: CachedWindowRecord
+	):
+		| { readonly accepted: true }
+		| { readonly accepted: false; readonly reason: 'version_mismatch' | 'identity_mismatch' | 'obsolete' } {
+		if (cached.contractVersion !== this.contract.version) {
+			return { accepted: false, reason: 'version_mismatch' };
+		}
+		const sub = this.#subscriptions.get(subId);
+		if (!sub || sub.events || (cached.accessGen ?? 0) < this.#accessGen(cached.scopeKey)) {
+			return { accepted: false, reason: 'obsolete' };
+		}
+		const { window } = sub;
+		if (
+			window.feedName !== cached.feedName ||
+			window.scopeKey !== cached.scopeKey ||
+			window.queryKey !== cached.queryKey ||
+			(this.options.principalKey !== undefined && cached.principalKey !== this.options.principalKey)
+		) {
+			return { accepted: false, reason: 'identity_mismatch' };
+		}
+		const items: RowRecord[] = [];
+		for (const key of cached.ids) {
+			const row = Object.hasOwn(cached.rows, key) ? cached.rows[key] : undefined;
+			if (!row) {
+				return { accepted: false, reason: 'obsolete' };
+			}
+			items.push({ ...row, key });
+		}
+		const attached = Object.fromEntries(
+			Object.entries(cached.attached ?? {}).map(([kind, rows]) => [
+				kind,
+				Object.entries(rows).map(([key, row]) => ({ ...row, key }))
+			])
+		);
+		const update = this.replica.hydrate(subId, window.gen, { ...cached, items, attached, at: cached.checkpoint });
+		if (!update) {
+			return { accepted: false, reason: 'obsolete' };
+		}
+		this.#accessGens.set(window.scopeKey, cached.accessGen ?? 0);
+		this.#transition(window, update);
+		return { accepted: true };
+	}
+
+	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
+		const window = this.replica.windowsBySubId.get(subId);
+		if (
+			!this.options.hasCache ||
+			!window?.authorized ||
+			window.status !== 'live' ||
+			window.debt ||
+			window.epoch === undefined
+		) {
+			return undefined;
+		}
+		const replica = this.replica.replicas.get(window.scopeKey)!;
+		const accessGen = this.#accessGen(window.scopeKey);
+		if (
+			replica.epoch !== window.epoch ||
+			replica.at > window.at ||
+			(this.options.principalKey !== undefined && principalKey !== this.options.principalKey) ||
+			(expected &&
+				(expected.subId !== subId ||
+					expected.gen !== window.gen ||
+					expected.epoch !== window.epoch ||
+					expected.accessGen !== accessGen))
+		) {
+			return undefined;
+		}
+		const ids = window.isValue ? (replica.valueRow ? [VALUE_KEY] : []) : [...window.ids];
+		const rows = new Map<string, CachedRow>();
+		for (const key of ids) {
+			const row = authoritativeRow(replica, key);
+			if (!row) {
+				return undefined;
+			}
+			rows.set(key, cacheRow(row));
+		}
+		const attached = new Map<string, Readonly<Record<string, CachedRow>>>();
+		for (const [kind, refs] of window.attachedRefs) {
+			const records = new Map<string, CachedRow>();
+			for (const key of refs) {
+				const row = replica.attached.get(kind)?.get(key);
+				if (row) {
+					records.set(key, { row: row.row, rev: row.rev });
+				}
+			}
+			attached.set(kind, Object.fromEntries(records));
+		}
+		return {
+			contractVersion: this.contract.version,
+			principalKey,
+			feedName: window.feedName,
+			scopeKey: window.scopeKey,
+			queryKey: window.queryKey,
+			epoch: window.epoch,
+			checkpoint: window.at,
+			accessGen,
+			ids,
+			rows: Object.fromEntries(rows),
+			range: window.range,
+			bound: window.bound,
+			next: window.next,
+			meta: window.meta,
+			attached: Object.fromEntries(attached)
+		};
+	}
+
+	#manifestEntry({ window, params, events }: Subscription): SubAddSpec {
+		const usable = !window.debt && window.epoch !== undefined;
+		return {
+			subId: window.subId,
+			gen: window.gen,
+			feed: window.feedName,
+			params,
+			query: window.query,
+			window: window.isValue || events ? undefined : { limit: window.limit, after: window.after },
+			at: usable ? window.at : undefined,
+			epoch: usable ? window.epoch : undefined,
+			attachedRefs:
+				usable && window.attachedRefs.size
+					? Object.fromEntries([...window.attachedRefs].map(([kind, refs]) => [kind, [...refs]]))
+					: undefined
+		};
+	}
+
+	#active(subId: string, gen: number): Subscription | undefined {
+		const sub = this.#subscriptions.get(subId);
+		return sub?.window.gen === gen && sub.window.status !== 'revoked' ? sub : undefined;
+	}
+
+	#send(frame: ClientWireFrame): void {
+		this.#commands.push({ type: 'send', frame });
+	}
+
+	#dispatch(): void {
+		if (this.#session === undefined) {
+			return;
+		}
+		for (const mutation of this.ledger.nextDispatchable()) {
+			const { mutationId, clientNamespace, feedName, actionName, params, input } = mutation;
+			const attempt = this.ledger.markInFlight(mutationId);
+			const reqId = `${this.options.tabId}.m${++this.#reqSeq}`;
+			this.#requests.set(reqId, mutation);
+			this.#send({
+				t: 'req',
+				op: 'action',
+				reqId,
+				mutationId,
+				clientNamespace,
+				feed: feedName,
+				action: actionName,
+				params,
+				input,
+				attempt
+			});
+		}
+	}
+
+	#needSnapshot(sub: Subscription): void {
+		const { window } = sub;
+		if (sub.events) {
+			window.gen++;
+			window.status = 'loading';
+			this.registerWindow(window.subId);
+			this.#notifyWindow(window);
+			return;
+		}
+		const changed = this.replica.applyReset(window.subId, window.gen);
+		this.#requestSnapshot(window);
+		if (changed) {
+			this.#notifyWindow(window);
+		}
+	}
+
+	#requestSnapshot({ subId, gen, repairGen }: WindowState): void {
+		this.#commands.push({ type: 'needSnapshot', subId, gen, repairGen });
+	}
+
+	#accessGen(scopeKey: string): number {
+		return this.#accessGens.get(scopeKey) ?? 0;
+	}
+
+	#evictCache(scopeKey: string, retiredEpoch?: string): void {
+		const accessGen = this.#accessGen(scopeKey) + 1;
+		this.#accessGens.set(scopeKey, accessGen);
+		if (this.options.hasCache) {
+			this.#commands.push({
+				type: 'evictCache',
+				scopeKey,
+				contractVersion: this.contract.version,
+				principalKey: this.options.principalKey,
+				accessGen,
+				retiredEpoch
+			});
+		}
+	}
+
+	#revokeScope(scopeKey: string, reason?: string): void {
+		const replica = this.replica.replicas.get(scopeKey);
+		const listeners = new Set<Listener>();
+		const remove: { subId: string; gen: number }[] = [];
+		for (const { window, events } of this.#subscriptions.values()) {
+			if (window.scopeKey !== scopeKey || window.status === 'revoked') {
+				continue;
+			}
+			if (events) {
+				window.status = 'revoked';
+				window.revokedReason = reason;
+			} else {
+				this.#collect(
+					scopeKey,
+					this.replica.applyRevoked(window.subId, window.gen, reason),
+					undefined,
+					listeners
+				);
+			}
+			this.#collectWindow(window, listeners);
+			remove.push({ subId: window.subId, gen: window.gen });
+		}
+		for (const [reqId, mutation] of this.#requests) {
+			if (mutation.scopeKey === scopeKey) {
+				this.#requests.delete(reqId);
+			}
+		}
+		this.#evictCache(scopeKey);
+		if (remove.length && this.#session !== undefined) {
+			this.#send({ t: 'sub', remove });
+		}
+		if (replica) {
+			this.#collect(scopeKey, undefined, this.ledger.purgeScope(scopeKey, replica), listeners);
+		}
+		this.#dispatch();
+		notify(listeners);
+	}
+
+	#delta(subId: string, gen: number, delta: DeltaBody, listeners: Set<Listener>): void {
+		const sub = this.#active(subId, gen);
+		if (!sub || sub.events) {
+			return;
+		}
+		const { window } = sub;
+		const update = this.replica.applyDelta(subId, gen, delta);
+		sub.remainingCredit--;
+		if (update?.needsRepair) {
+			this.#requestSnapshot(window);
+		}
+		if (sub.remainingCredit * 2 < this.#defaultCredit) {
+			if (!sub.window.debt) {
+				this.#send({ t: 'ack', items: [{ subId, gen, seq: sub.window.at }] });
+			}
+			this.#send({ t: 'credit', items: [{ subId, gen, add: this.#defaultCredit - sub.remainingCredit }] });
+			sub.remainingCredit = this.#defaultCredit;
+		}
+		if (update) {
+			this.#transition(window, update, listeners);
+		}
+	}
+
+	#applyPage(sub: Subscription, page: Snapshot, extend: boolean, expectedRepairGen?: number): boolean {
+		const { window } = sub;
+		const { subId, gen, scopeKey } = window;
+		const priorEpoch = this.replica.replicas.get(scopeKey)?.epoch;
+		const update = extend
+			? this.replica.applyExtend(subId, gen, page)
+			: this.replica.applySnapshot(subId, gen, page, undefined, expectedRepairGen);
+		if (!update) {
+			return false;
+		}
+		if (priorEpoch !== undefined && priorEpoch !== page.epoch) {
+			this.#evictCache(scopeKey, priorEpoch);
+		}
+		if (!extend && this.#session !== undefined) {
+			// EDGE_CASE: Reset unlinks the server slot; restart replay at the installed cut.
+			window.gen++;
+			sub.remainingCredit = this.#defaultCredit;
+			this.registerWindow(subId);
+		}
+		for (const id of update.changedWindows) {
+			const sibling = this.replica.windowsBySubId.get(id);
+			if (sibling && sibling !== window && sibling.debt) {
+				this.#requestSnapshot(sibling);
+			}
+		}
+		this.#transition(window, update, undefined, page.at);
+		return true;
+	}
+
+	#transition(window: WindowState, update?: ReplicaChanges, batch?: Set<Listener>, snapshotAt?: number): void {
+		const { subId, gen, epoch, scopeKey } = window;
+		const replica = this.replica.replicas.get(scopeKey)!;
+		let ledger: LedgerChanges | undefined;
+		if (!update?.needsRepair && epoch !== undefined) {
+			if (window.authorized && this.options.hasCache) {
+				this.#commands.push({ type: 'saveCache', subId, gen, epoch, accessGen: this.#accessGen(scopeKey) });
+			}
+			ledger =
+				window.authorized || update?.coveredMutations.length
+					? this.ledger.reconcileCoverage(
+							replica,
+							update?.changedRowKeys,
+							update?.coveredMutations,
+							snapshotAt === undefined ? undefined : { at: snapshotAt, epoch }
+						)
+					: update && this.ledger.rebaseRows(replica, update.changedRowKeys);
+		}
+		const listeners = batch ?? new Set<Listener>();
+		this.#collect(scopeKey, update, ledger, listeners);
+		if (!update) {
+			this.#collectWindow(window, listeners);
+		}
+		if (!batch) {
+			notify(listeners);
+		}
+	}
+
+	#windowView(window: WindowState): WindowListenerState {
+		return {
+			ids: this.replica.readWindowIds(window.subId),
+			status: window.status,
+			debt: window.debt,
+			meta: window.meta,
+			next: window.next
+		};
+	}
+
+	#collectWindow(window: WindowState, listeners: Set<Listener>): void {
+		const registered = this.#windowListeners.get(window.subId);
+		if (!registered) {
+			return;
+		}
+		const next = this.#windowView(window);
+		const previous = registered.previous;
+		registered.previous = next;
+		if (
+			previous.status !== next.status ||
+			previous.debt !== next.debt ||
+			previous.next !== next.next ||
+			!sameIds(previous.ids, next.ids) ||
+			(previous.meta !== next.meta &&
+				(previous.meta === undefined ||
+					next.meta === undefined ||
+					stableJson(previous.meta) !== stableJson(next.meta)))
+		) {
+			for (const listener of registered.listeners) {
+				listeners.add(listener);
+			}
+		}
+	}
+
+	#notifyWindow(window: WindowState): void {
+		const listeners = new Set<Listener>();
+		this.#collectWindow(window, listeners);
+		notify(listeners);
+	}
+
+	#collect(
+		scopeKey: string,
+		update: ReplicaChanges | undefined,
+		ledger: LedgerChanges | undefined,
+		listeners: Set<Listener>
+	): void {
+		for (const { mutationId, error } of ledger?.cancelled ?? []) {
+			this.#commands.push({ type: 'mutationFailed', mutationId, error });
+		}
+		for (const key of new Set([...(update?.changedRowKeys ?? []), ...(ledger?.affectedKeys ?? [])])) {
+			for (const listener of this.#rowListeners.get(stableJson([scopeKey, key])) ?? []) {
+				listeners.add(listener);
+			}
+		}
+		for (const { kind, key } of update?.changedAttached ?? []) {
+			for (const listener of this.#attachedListeners.get(stableJson([scopeKey, kind, key])) ?? []) {
+				listeners.add(listener);
+			}
+		}
+		const windows = this.replica.replicas.get(scopeKey)?.windows;
+		const candidates = ledger?.affectedKeys.size ? windows?.keys() : update?.changedWindows;
+		for (const subId of candidates ?? []) {
+			const window = windows?.get(subId);
+			if (window) {
+				this.#collectWindow(window, listeners);
+			}
+		}
+	}
+
+	#notify(scopeKey: string, update?: ReplicaChanges, ledger?: LedgerChanges): void {
+		const listeners = new Set<Listener>();
+		this.#collect(scopeKey, update, ledger, listeners);
+		notify(listeners);
+	}
+}

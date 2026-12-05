@@ -1,0 +1,786 @@
+import {
+	applyAppendToRope,
+	compareSortKeys,
+	createRope,
+	flattenRope,
+	inRange,
+	isJsonObject,
+	isString
+} from '../shared/index.ts';
+import type { DeltaBody, DeltaOp, JsonValue, SortKey, SortRange, TextRope } from '../shared/index.ts';
+
+export interface RowRecord {
+	readonly key: string;
+	readonly row: JsonValue;
+	readonly rev: number;
+	readonly sortKey?: SortKey;
+	readonly sourceScope?: string;
+	readonly ropes?: ReadonlyMap<string, TextRope>;
+	readonly textGenerations?: Map<string, number> | Readonly<Record<string, number>>;
+}
+
+export interface AttachedRecord {
+	readonly kind: string;
+	readonly key: string;
+	readonly row: JsonValue;
+	readonly rev: number;
+	refs: number;
+}
+
+export type WindowStatus = 'idle' | 'loading' | 'live' | 'repairing' | 'revoked';
+
+export interface WindowState {
+	readonly subId: string;
+	gen: number;
+	readonly feedName: string;
+	readonly scopeKey: string;
+	readonly queryKey: string;
+	readonly query?: JsonValue;
+	readonly isValue: boolean;
+	readonly limit?: number;
+	readonly after?: string;
+	ids: readonly string[];
+	range: SortRange;
+	bound?: SortKey;
+	next: string;
+	meta?: JsonValue;
+	readonly attachedRefs: Map<string, Set<string>>;
+	epoch?: string;
+	at: number;
+	pageAt: number;
+	readonly debt: boolean;
+	status: WindowStatus;
+	revokedReason?: string;
+	config?: ReplicaFeedConfig;
+	repairGen: number;
+	readonly authorized: boolean;
+}
+
+export interface WindowSpec extends Pick<
+	WindowState,
+	'subId' | 'gen' | 'feedName' | 'scopeKey' | 'queryKey' | 'query' | 'isValue' | 'limit' | 'after'
+> {}
+
+export interface ScopeReplica {
+	readonly feedName: string;
+	readonly scopeKey: string;
+	readonly isValue: boolean;
+	epoch?: string;
+	at: number;
+	readonly rows: Map<string, RowRecord>;
+	readonly overlayRows: Map<string, RowRecord | null>;
+	readonly pastEpochs: Set<string>;
+	readonly tombstones: Map<string, { rev: number; at: number }>;
+	valueAbsentAt?: number;
+	prunedThrough: number;
+	readonly rowRevisions: Map<string, number>;
+	readonly attached: Map<string, Map<string, AttachedRecord>>;
+	readonly windows: Map<string, WindowState>;
+	valueRow?: RowRecord;
+}
+
+export interface ReplicaFeedConfig {
+	readonly sort?: (row: JsonValue) => SortKey;
+	readonly match?: (query: JsonValue | undefined, row: JsonValue) => boolean | 'server-filtered';
+}
+
+export interface Snapshot {
+	readonly epoch: string;
+	readonly at: number;
+	readonly items: readonly RowRecord[];
+	readonly range?: SortRange;
+	readonly bound?: SortKey;
+	readonly next?: string;
+	readonly meta?: JsonValue;
+	readonly attached?: Readonly<Record<string, readonly RowRecord[]>>;
+	readonly includedMutations?: readonly string[];
+}
+
+export interface AttachedKey {
+	readonly kind: string;
+	readonly key: string;
+}
+
+export interface ReplicaChanges {
+	readonly needsRepair: boolean;
+	readonly coveredMutations: readonly string[];
+	readonly changedRowKeys: ReadonlySet<string>;
+	readonly changedAttached: readonly AttachedKey[];
+	readonly changedWindows: ReadonlySet<string>;
+}
+
+class Changes implements ReplicaChanges {
+	readonly changedRowKeys = new Set<string>();
+	readonly changedAttached: AttachedKey[] = [];
+	readonly changedWindows = new Set<string>();
+	coveredMutations: readonly string[] = [];
+	needsRepair = false;
+}
+
+export const VALUE_KEY = '$value';
+
+export function flattenRow(record: RowRecord): JsonValue {
+	if (!record.ropes?.size || !isJsonObject(record.row)) {
+		return record.row;
+	}
+	return {
+		...record.row,
+		...Object.fromEntries([...record.ropes].map(([field, rope]) => [field, flattenRope(rope)]))
+	};
+}
+
+export function authoritativeRow(replica: ScopeReplica, key: string): RowRecord | undefined {
+	return replica.isValue ? (key === VALUE_KEY ? replica.valueRow : undefined) : replica.rows.get(key);
+}
+
+let rowRevision = 0;
+
+export function bumpRow(replica: ScopeReplica, key: string): void {
+	if (authoritativeRow(replica, key) || replica.overlayRows.has(key)) {
+		replica.rowRevisions.set(key, ++rowRevision);
+	} else {
+		replica.rowRevisions.delete(key);
+	}
+}
+
+export function sameIds(a: readonly string[], b: readonly string[]): boolean {
+	return a === b || (a.length === b.length && a.every((key, index) => key === b[index]));
+}
+
+function repair(window: WindowState): void {
+	window.repairGen++;
+	window.status = 'repairing';
+}
+
+export function createWindow(spec: WindowSpec): WindowState {
+	return {
+		...spec,
+		ids: [],
+		range: {},
+		next: 'end',
+		attachedRefs: new Map(),
+		at: 0,
+		pageAt: 0,
+		get debt() {
+			return this.status === 'repairing';
+		},
+		get authorized() {
+			return this.status === 'live';
+		},
+		status: 'idle',
+		repairGen: 0
+	};
+}
+
+function append(record: RowRecord, op: Extract<DeltaOp, { readonly op: 'append' }>): RowRecord | undefined {
+	const existing = record.ropes?.get(op.field);
+	const initial = isJsonObject(record.row) && Object.hasOwn(record.row, op.field) ? record.row[op.field] : undefined;
+	let rope: TextRope;
+	try {
+		const generations = record.textGenerations;
+		const knownGen =
+			generations instanceof Map
+				? generations.get(op.field)
+				: generations && Object.hasOwn(generations, op.field)
+					? generations[op.field]
+					: undefined;
+		rope = existing ?? createRope(isString(initial) && op.textGen <= (knownGen ?? 0) ? initial : '', knownGen ?? 0);
+	} catch (cause) {
+		if (cause instanceof RangeError) {
+			return undefined;
+		}
+		throw cause;
+	}
+	const update = applyAppendToRope(rope, op);
+	if (!update.ok) {
+		return update.reason === 'stale_gen' ? record : undefined;
+	}
+	if (!update.changed) {
+		return op.rev > record.rev ? { ...record, rev: op.rev } : record;
+	}
+	const ropes = new Map(record.ropes);
+	ropes.set(op.field, update.rope);
+	return { ...record, rev: op.rev, ropes };
+}
+
+function extendRange(left: SortRange, right: SortRange): SortRange {
+	const edge = (side: 'from' | 'to', direction: 1 | -1) => {
+		const a = left[side];
+		const b = right[side];
+		const inclusive = side === 'from' ? 'fromInclusive' : 'toInclusive';
+		if (!a || !b) {
+			return {};
+		}
+		const order = direction * compareSortKeys(a, b);
+		return {
+			[side]: order <= 0 ? a : b,
+			[inclusive]:
+				order === 0
+					? left[inclusive] !== false || right[inclusive] !== false
+					: (order < 0 ? left : right)[inclusive]
+		};
+	};
+	return { ...edge('from', 1), ...edge('to', -1) };
+}
+
+export class ReplicaStore {
+	readonly replicas = new Map<string, ScopeReplica>();
+	readonly windowsBySubId = new Map<string, WindowState>();
+
+	getOrCreateReplica(feedName: string, scopeKey: string, isValue: boolean): ScopeReplica {
+		let replica = this.replicas.get(scopeKey);
+		if (!replica) {
+			replica = {
+				feedName,
+				scopeKey,
+				isValue,
+				at: 0,
+				rows: new Map(),
+				overlayRows: new Map(),
+				pastEpochs: new Set(),
+				tombstones: new Map(),
+				prunedThrough: 0,
+				rowRevisions: new Map(),
+				attached: new Map(),
+				windows: new Map()
+			};
+			this.replicas.set(scopeKey, replica);
+		}
+		return replica;
+	}
+
+	openWindow(spec: WindowSpec): WindowState {
+		this.closeWindow(spec.subId);
+		const replica = this.getOrCreateReplica(spec.feedName, spec.scopeKey, spec.isValue);
+		const window = createWindow(spec);
+		this.windowsBySubId.set(window.subId, window);
+		replica.windows.set(window.subId, window);
+		return window;
+	}
+
+	closeWindow(subId: string): ReplicaChanges | undefined {
+		const window = this.windowsBySubId.get(subId);
+		if (!window) {
+			return;
+		}
+		const replica = this.replicas.get(window.scopeKey)!;
+		const c = new Changes();
+		this.#replaceAttached(replica, window, undefined, false, c);
+		this.windowsBySubId.delete(subId);
+		replica.windows.delete(subId);
+		this.#prune(replica, c);
+		this.releaseUnused(replica);
+		return this.#finish(replica, c);
+	}
+
+	releaseUnused(replica: ScopeReplica): void {
+		if (!replica.windows.size && !replica.overlayRows.size && this.replicas.get(replica.scopeKey) === replica) {
+			this.replicas.delete(replica.scopeKey);
+		}
+	}
+
+	applySnapshot(
+		subId: string,
+		gen: number,
+		snapshot: Snapshot,
+		feedConfig?: ReplicaFeedConfig,
+		expectedRepairGen?: number
+	): ReplicaChanges | undefined {
+		return this.#applyPage(subId, gen, snapshot, feedConfig, false, false, expectedRepairGen);
+	}
+
+	hydrate(
+		subId: string,
+		gen: number,
+		snapshot: Snapshot,
+		feedConfig?: ReplicaFeedConfig
+	): ReplicaChanges | undefined {
+		return this.#applyPage(subId, gen, snapshot, feedConfig, false, true);
+	}
+
+	applyExtend(
+		subId: string,
+		gen: number,
+		page: Snapshot,
+		feedConfig?: ReplicaFeedConfig
+	): ReplicaChanges | undefined {
+		return this.#applyPage(subId, gen, page, feedConfig, true, false);
+	}
+
+	#applyPage(
+		subId: string,
+		gen: number,
+		page: Snapshot,
+		config: ReplicaFeedConfig | undefined,
+		extend: boolean,
+		cached: boolean,
+		expectedRepairGen?: number
+	): ReplicaChanges | undefined {
+		const window = this.#activeWindow(subId, gen);
+		if (
+			!window ||
+			(expectedRepairGen !== undefined && expectedRepairGen !== window.repairGen) ||
+			!Number.isSafeInteger(page.at) ||
+			page.at < 0 ||
+			(extend && (window.debt || window.status !== 'live' || window.epoch !== page.epoch)) ||
+			(cached && (window.debt || window.epoch !== undefined)) ||
+			(window.epoch === page.epoch && page.at < Math.max(window.at, window.pageAt))
+		) {
+			return undefined;
+		}
+		const replica = this.replicas.get(window.scopeKey)!;
+		const c = new Changes();
+		const past = replica.pastEpochs;
+		if (
+			past.has(page.epoch) ||
+			(replica.epoch === page.epoch && page.at < replica.prunedThrough) ||
+			(cached && replica.epoch !== undefined && replica.epoch !== page.epoch)
+		) {
+			return undefined;
+		}
+		if (replica.epoch !== undefined && replica.epoch !== page.epoch) {
+			past.add(replica.epoch);
+			replica.valueAbsentAt = undefined;
+			for (const key of replica.rows.keys()) {
+				c.changedRowKeys.add(key);
+			}
+			if (replica.valueRow) {
+				c.changedRowKeys.add(VALUE_KEY);
+			}
+			replica.rows.clear();
+			replica.rowRevisions.clear();
+			replica.valueRow = undefined;
+			replica.tombstones.clear();
+			for (const sibling of replica.windows.values()) {
+				this.#replaceAttached(replica, sibling, undefined, false, c);
+				if (sibling !== window && sibling.status !== 'revoked') {
+					sibling.ids = [];
+					sibling.meta = undefined;
+					repair(sibling);
+					c.changedWindows.add(sibling.subId);
+				}
+			}
+			replica.at = replica.prunedThrough = 0;
+		}
+		window.config = config ?? window.config;
+		if (window.isValue) {
+			const row = page.items[0];
+			if (row && page.at > (replica.valueAbsentAt ?? -1)) {
+				this.#installPageRow(replica, { ...row, key: VALUE_KEY }, c);
+			} else if (!row && !cached && replica.at <= page.at) {
+				replica.valueAbsentAt = page.at;
+				this.#commit(replica, VALUE_KEY, null, c);
+			}
+		} else {
+			const tombstones = replica.tombstones;
+			const ids = new Set(extend ? window.ids : []);
+			for (const row of page.items) {
+				this.#installPageRow(replica, row, c);
+				if (row.rev > (tombstones.get(row.key)?.rev ?? -Infinity)) {
+					ids.add(row.key);
+				}
+			}
+			this.#setIds(window, extend ? this.#sorted(ids, replica, window.config ?? {}, false) : [...ids], c);
+			window.range = extend ? extendRange(window.range, page.range ?? {}) : (page.range ?? {});
+			window.bound = page.bound;
+			window.next = page.next ?? 'end';
+			if (!extend || page.meta !== undefined) {
+				window.meta = page.meta;
+			}
+			this.#replaceAttached(replica, window, page.attached, extend, c);
+		}
+		window.epoch = replica.epoch = page.epoch;
+		window.pageAt = page.at;
+		// EDGE_CASE: A newer suffix does not prove the loaded prefix through that cut.
+		if (!extend) {
+			window.at = page.at;
+		}
+		replica.at = Math.max(replica.at, page.at);
+		window.status = cached ? 'loading' : 'live';
+		c.changedWindows.add(subId);
+		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
+	}
+
+	applyDelta(
+		subId: string,
+		gen: number,
+		delta: DeltaBody,
+		feedConfig?: ReplicaFeedConfig
+	): ReplicaChanges | undefined {
+		const window = this.#activeWindow(subId, gen);
+		if (!window || window.debt) {
+			return undefined;
+		}
+		const c = new Changes();
+		const replica = this.replicas.get(window.scopeKey)!;
+		if (window.epoch === delta.epoch && delta.throughInclusive <= window.at) {
+			return undefined;
+		}
+		if (
+			window.at !== delta.fromExclusive ||
+			window.epoch !== delta.epoch ||
+			replica.epoch !== delta.epoch ||
+			delta.throughInclusive < delta.fromExclusive
+		) {
+			repair(window);
+			c.changedWindows.add(subId);
+			c.needsRepair = true;
+			return c;
+		}
+		const config = feedConfig ?? window.config ?? {};
+		const tombstones = replica.tombstones;
+		const staged = new Map<string, RowRecord | null>();
+		const removals = new Map<string, number>();
+		const attachments: Extract<DeltaOp, { op: 'attachUpsert' | 'attachRemove' }>[] = [];
+		let ids: Set<string> | undefined;
+		for (const op of delta.ops) {
+			if (op.op === 'attachUpsert' || op.op === 'attachRemove') {
+				attachments.push(op);
+				continue;
+			}
+			if (op.op === 'advance') {
+				continue;
+			}
+			if (replica.isValue && delta.throughInclusive <= (replica.valueAbsentAt ?? -1)) {
+				continue;
+			}
+			const key = replica.isValue ? VALUE_KEY : op.key;
+			const current = staged.has(key) ? staged.get(key) : authoritativeRow(replica, key);
+			const tombstone = removals.get(key) ?? tombstones.get(key)?.rev ?? -Infinity;
+			if (op.op === 'remove') {
+				if (!replica.isValue && op.rev >= tombstone && op.rev >= (current?.rev ?? -Infinity)) {
+					(ids ??= new Set(window.ids)).delete(key);
+				}
+				if (op.rev > tombstone && op.rev >= (current?.rev ?? -Infinity)) {
+					staged.set(key, null);
+					removals.set(key, op.rev);
+				}
+			} else if (op.rev <= tombstone) {
+				continue;
+			} else if (op.op === 'upsert') {
+				const row = current && current.rev >= op.rev ? current : { ...op, key };
+				const belongs = replica.isValue || this.#fits(window, row, config, true);
+				if (belongs || current) {
+					staged.set(key, row);
+				}
+				if (!replica.isValue && (belongs || current)) {
+					ids ??= new Set(window.ids);
+					if (belongs) {
+						ids.add(key);
+					} else {
+						ids.delete(key);
+					}
+				}
+			} else {
+				if (!current && !replica.isValue && !(ids?.has(key) ?? window.ids.includes(key))) {
+					continue;
+				}
+				if (op.rev < (current?.rev ?? -Infinity)) {
+					continue;
+				}
+				const row = current && append(current, op);
+				if (!row) {
+					repair(window);
+					c.changedWindows.add(subId);
+					c.needsRepair = true;
+					return c;
+				}
+				staged.set(key, row);
+			}
+		}
+		for (const [key, rev] of removals) {
+			tombstones.set(key, { rev, at: delta.throughInclusive });
+		}
+		const removed = new Set<string>();
+		for (const [key, row] of staged) {
+			this.#commit(replica, key, row, c);
+			if (row === null) {
+				removed.add(key);
+			}
+		}
+		if (!replica.isValue) {
+			if (ids) {
+				this.#setIds(window, this.#sorted(ids, replica, config, false), c);
+			}
+			if (removed.size) {
+				for (const sibling of replica.windows.values()) {
+					if (sibling !== window) {
+						this.#setIds(
+							sibling,
+							sibling.ids.filter((key) => !removed.has(key)),
+							c
+						);
+					}
+				}
+			}
+			for (const op of attachments) {
+				if (op.op === 'attachUpsert') {
+					this.#attach(replica, window, op.kind, op, c);
+				} else if (op.op === 'attachRemove') {
+					const row = replica.attached.get(op.kind)?.get(op.key);
+					if (row && op.rev >= row.rev) {
+						this.#detach(replica, window, op.kind, op.key, c);
+					}
+				}
+			}
+		}
+		window.at = delta.throughInclusive;
+		replica.at = Math.max(replica.at, window.at);
+		return this.#finish(replica, c, delta.includedMutations);
+	}
+
+	applyReset(subId: string, gen: number): boolean {
+		const window = this.#activeWindow(subId, gen);
+		if (!window) {
+			return false;
+		}
+		repair(window);
+		return true;
+	}
+
+	applyRevoked(subId: string, gen: number, reason?: string): ReplicaChanges | undefined {
+		const window = this.#activeWindow(subId, gen);
+		if (!window) {
+			return undefined;
+		}
+		const replica = this.replicas.get(window.scopeKey)!;
+		const c = new Changes();
+		window.status = 'revoked';
+		window.revokedReason = reason;
+		window.ids = [];
+		window.meta = undefined;
+		window.bound = undefined;
+		window.range = {};
+		window.next = 'end';
+		window.at = window.pageAt = 0;
+		window.epoch = undefined;
+		this.#replaceAttached(replica, window, undefined, false, c);
+		this.#prune(replica, c);
+		if (![...replica.windows.values()].some((sibling) => sibling.status !== 'revoked')) {
+			replica.at = replica.prunedThrough = 0;
+			replica.epoch = undefined;
+			replica.pastEpochs.clear();
+			replica.valueAbsentAt = undefined;
+		}
+		c.changedWindows.add(subId);
+		return this.#finish(replica, c);
+	}
+
+	#prune(replica: ScopeReplica, c: Changes): void {
+		const retained = new Set<string>();
+		let oldest = Infinity;
+		for (const window of replica.windows.values()) {
+			if (window.status !== 'revoked') {
+				oldest = Math.min(oldest, window.at);
+				for (const key of window.ids) {
+					retained.add(key);
+				}
+				if (window.isValue) {
+					retained.add(VALUE_KEY);
+				}
+			}
+		}
+		for (const key of replica.rows.keys()) {
+			if (!retained.has(key)) {
+				this.#commit(replica, key, null, c);
+			}
+		}
+		if (!retained.has(VALUE_KEY)) {
+			this.#commit(replica, VALUE_KEY, null, c);
+		}
+		for (const [key, tombstone] of replica.tombstones) {
+			if (!retained.has(key) && oldest >= tombstone.at) {
+				replica.tombstones.delete(key);
+				replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
+			}
+		}
+	}
+
+	readRow(scopeKey: string, id: string): JsonValue | undefined {
+		const replica = this.replicas.get(scopeKey);
+		if (!replica) {
+			return undefined;
+		}
+		const row = this.#row(replica, id, true);
+		return row ? flattenRow(row) : undefined;
+	}
+
+	readValue(scopeKey: string): JsonValue | undefined {
+		return this.readRow(scopeKey, VALUE_KEY);
+	}
+
+	readAttached(scopeKey: string, kind: string, id: string): JsonValue | undefined {
+		return this.replicas.get(scopeKey)?.attached.get(kind)?.get(id)?.row;
+	}
+
+	readWindowIds(subId: string): readonly string[] {
+		const window = this.windowsBySubId.get(subId);
+		if (!window || window.status === 'revoked') {
+			return [];
+		}
+		const replica = this.replicas.get(window.scopeKey)!;
+		if (window.isValue || !replica.overlayRows.size) {
+			return window.ids;
+		}
+		const config = window.config ?? {};
+		const ids = new Set(window.ids);
+		for (const [key, row] of replica.overlayRows) {
+			if (row && this.#fits(window, row, config, ids.has(key))) {
+				ids.add(key);
+			} else {
+				ids.delete(key);
+			}
+		}
+		const sorted = this.#sorted(ids, replica, config, true);
+		return sameIds(window.ids, sorted) ? window.ids : sorted;
+	}
+
+	#activeWindow(subId: string, gen: number): WindowState | undefined {
+		const window = this.windowsBySubId.get(subId);
+		return window?.gen === gen && window.status !== 'revoked' ? window : undefined;
+	}
+
+	#installPageRow(replica: ScopeReplica, row: RowRecord, c: Changes): void {
+		if (
+			row.rev > (replica.tombstones.get(row.key)?.rev ?? -Infinity) &&
+			row.rev > (authoritativeRow(replica, row.key)?.rev ?? -Infinity)
+		) {
+			this.#commit(replica, row.key, row, c);
+		}
+	}
+
+	#commit(replica: ScopeReplica, key: string, row: RowRecord | null, c: Changes): void {
+		const previous = authoritativeRow(replica, key);
+		if (replica.isValue) {
+			replica.valueRow = row ?? undefined;
+		} else if (row) {
+			replica.rows.set(key, row);
+		} else {
+			replica.rows.delete(key);
+		}
+		if (previous?.row !== row?.row || previous?.ropes !== row?.ropes) {
+			c.changedRowKeys.add(key);
+		}
+	}
+
+	#finish(replica: ScopeReplica, c: Changes, covered?: readonly string[]): ReplicaChanges {
+		for (const key of c.changedRowKeys) {
+			bumpRow(replica, key);
+		}
+		c.coveredMutations = covered ?? [];
+		return c;
+	}
+
+	#row(replica: ScopeReplica, key: string, optimistic: boolean): RowRecord | undefined {
+		const overlay = optimistic ? replica.overlayRows.get(key) : undefined;
+		return overlay === null ? undefined : (overlay ?? authoritativeRow(replica, key));
+	}
+
+	#fits(window: WindowState, row: RowRecord, config: ReplicaFeedConfig, trusted: boolean): boolean {
+		const display = config.match || (!row.sortKey && config.sort) ? flattenRow(row) : row.row;
+		const match = config.match?.(window.query, display);
+		const sortKey = row.sortKey ?? config.sort?.(display);
+		return match === 'server-filtered' ? trusted : match !== false && (!sortKey || inRange(sortKey, window.range));
+	}
+
+	#sorted(ids: Set<string>, replica: ScopeReplica, config: ReplicaFeedConfig, optimistic: boolean): string[] {
+		const keys = [...ids];
+		const { sort } = config;
+		if (!sort) {
+			return keys;
+		}
+		const sortKeys = new Map(
+			keys.map((key) => {
+				const row = this.#row(replica, key, optimistic);
+				return [key, row && (row.sortKey ?? sort(flattenRow(row)))] as const;
+			})
+		);
+		return keys.sort((a, b) => {
+			const left = sortKeys.get(a);
+			const right = sortKeys.get(b);
+			return left && right
+				? compareSortKeys(left, right) || (a < b ? -1 : Number(a !== b))
+				: Number(!left) - Number(!right);
+		});
+	}
+
+	#setIds(window: WindowState, ids: readonly string[], c: Changes): void {
+		if (!sameIds(window.ids, ids)) {
+			window.ids = ids;
+			c.changedWindows.add(window.subId);
+		}
+	}
+
+	#replaceAttached(
+		replica: ScopeReplica,
+		window: WindowState,
+		incoming: Snapshot['attached'],
+		extend: boolean,
+		c: Changes
+	): void {
+		if (!extend) {
+			for (const [kind, ids] of window.attachedRefs) {
+				const retained = new Set(
+					incoming && Object.hasOwn(incoming, kind) ? incoming[kind]?.map(({ key }) => key) : undefined
+				);
+				for (const key of ids) {
+					if (!retained.has(key)) {
+						this.#detach(replica, window, kind, key, c);
+					}
+				}
+			}
+		}
+		for (const [kind, rows] of Object.entries(incoming ?? {})) {
+			for (const row of rows) {
+				this.#attach(replica, window, kind, row, c);
+			}
+		}
+	}
+
+	#attach(replica: ScopeReplica, window: WindowState, kind: string, row: RowRecord, c: Changes): void {
+		let rows = replica.attached.get(kind);
+		if (!rows) {
+			rows = new Map();
+			replica.attached.set(kind, rows);
+		}
+		let refs = window.attachedRefs.get(kind);
+		if (!refs) {
+			refs = new Set();
+			window.attachedRefs.set(kind, refs);
+		}
+		const previous = rows.get(row.key);
+		const added = !refs.has(row.key);
+		refs.add(row.key);
+		if (!previous || row.rev > previous.rev) {
+			rows.set(row.key, {
+				kind,
+				key: row.key,
+				row: row.row,
+				rev: row.rev,
+				refs: (previous?.refs ?? 0) + Number(added)
+			});
+			c.changedAttached.push({ kind, key: row.key });
+		} else if (added) {
+			previous.refs++;
+		}
+	}
+
+	#detach(replica: ScopeReplica, window: WindowState, kind: string, key: string, c: Changes): void {
+		const refs = window.attachedRefs.get(kind);
+		if (!refs?.delete(key)) {
+			return;
+		}
+		if (!refs.size) {
+			window.attachedRefs.delete(kind);
+		}
+		const rows = replica.attached.get(kind)!;
+		const record = rows.get(key)!;
+		if (--record.refs === 0) {
+			rows.delete(key);
+			c.changedAttached.push({ kind, key });
+		}
+		if (!rows.size) {
+			replica.attached.delete(kind);
+		}
+	}
+}
