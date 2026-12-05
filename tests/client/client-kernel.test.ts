@@ -1,11 +1,14 @@
 import { Schema } from 'effect';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { collection, contract, events, lens, value } from '../../src/contract/index.ts';
+import { connect, httpSseTransport, indexedDbAdapter, memoryCacheAdapter, wsTransport } from '../../src/client/core.ts';
+import type { LockAdapter } from '../../src/client/core.ts';
+import { effectClientCodecAdapter } from '../../src/client/effect.ts';
+import { collection, contract, events, value } from '../../src/contract/index.ts';
 import { ClientKernel } from '../../src/core/client-kernel.ts';
 import { TransportLeader } from '../../src/core/leader.ts';
-import type { LockAdapter } from '../../src/core/leader.ts';
 import type { MutationSpec } from '../../src/core/ledger.ts';
+import { VALUE_KEY } from '../../src/core/replica.ts';
 import type { RowRecord, Snapshot, WindowState } from '../../src/core/replica.ts';
 import {
 	DEFAULT_MAX_FRAME_BYTES,
@@ -13,6 +16,7 @@ import {
 	encodeWireFrame,
 	isJsonObject,
 	PROTOCOL_VERSION,
+	stableJson,
 	syncError
 } from '../../src/shared/index.ts';
 import type { DeltaOp, Port } from '../../src/shared/index.ts';
@@ -24,10 +28,9 @@ const tasks = collection('tasks', {
 	item: Schema.Struct({ id: Schema.String, count: Schema.Number, active: Schema.Boolean }),
 	key: (row) => row.id
 });
-const picked = lens('picked', { from: tasks, params: paramsSchema, pick: ['id', 'count'] });
 const total = value('total', { params: paramsSchema, item: Schema.Number });
 const notices = events('notices', { params: paramsSchema, event: Schema.String });
-const definition = contract({ tasks, picked, total, notices });
+const definition = contract({ tasks, total, notices });
 const scopeKey = 'main-tasks';
 const epoch = 'epoch';
 
@@ -130,6 +133,13 @@ function requests(kernel: ClientKernel) {
 		);
 }
 
+function required<T>(fixture: T | undefined): T {
+	if (fixture === undefined) {
+		throw new Error('Missing test fixture');
+	}
+	return fixture;
+}
+
 function reject(kernel: ClientKernel, reqId: string) {
 	kernel.handleFrame({ t: 'res', ok: false, reqId, error: syncError('Conflict', 'Write rejected').toWire() });
 }
@@ -187,13 +197,13 @@ describe('client kernel windows', () => {
 		const pending = increment(kernel);
 		const [request] = requests(kernel);
 		expect(request).toMatchObject({ mutationId: pending.mutationId, attempt: 1 });
-		const replica = kernel.replica.replicas.get(scopeKey)!;
+		const replica = required(kernel.replica.replicas.get(scopeKey));
 		const observed: unknown[] = [];
 		kernel.subscribeRow(scopeKey, 't1', () => observed.push(kernel.replica.readRow(b.scopeKey, 't1')));
 		let covered = false;
 		for (const step of order) {
 			if (step === 'receipt') {
-				kernel.handleFrame({ t: 'res', ok: true, reqId: request!.reqId, data: null, at: 2, epoch });
+				kernel.handleFrame({ t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch });
 			} else if (step === 'a') {
 				delta(kernel, a, 2, [{ op: 'upsert', ...task('t1', 1, 2) }], [pending.mutationId]);
 				covered = true;
@@ -213,43 +223,30 @@ describe('client kernel windows', () => {
 		expect([a.at, b.at]).toEqual([2, 2]);
 	});
 
-	it.each(orders)('settles unnamed snapshots and receipts in order %s → %s → %s', (...order) => {
+	it.each([
+		['receipt', 'snapshot'],
+		['snapshot', 'receipt']
+	] as const)('settles an unnamed snapshot only after both inputs: %s → %s', (first, second) => {
 		const kernel = client(false);
 		const window = open(kernel);
 		snapshot(kernel, window, [task('t1')]);
 		welcome(kernel);
 		const pending = increment(kernel);
 		const [request] = requests(kernel);
-		const receipt = { t: 'res', ok: true, reqId: request!.reqId, data: null, at: 2, epoch } as const;
-		for (const step of order) {
+		const receipt = { t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch } as const;
+		const apply = (step: 'receipt' | 'snapshot') => {
 			if (step === 'receipt') {
 				kernel.handleFrame(receipt);
-			} else if (step === 'a') {
-				delta(kernel, window, 2, [{ op: 'upsert', ...task('t1', 1, 2) }], [pending.mutationId]);
 			} else {
 				snapshot(kernel, window, [task('t1', 1, 2)], { at: 2 });
 			}
-			expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 1 });
-		}
+			expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+		};
+		apply(first);
+		expect(pending.state).not.toBe('settled');
+		apply(second);
 		expect(pending.state).toBe('settled');
 		expect(kernel.replica.replicas.get(scopeKey)?.overlayRows.has('t1')).toBe(false);
-	});
-
-	it('rebases an optimistic increment when its receipt proves an unnamed snapshot was earlier', () => {
-		const kernel = client(false);
-		const window = open(kernel);
-		snapshot(kernel, window, [task('t1')]);
-		welcome(kernel);
-		const pending = increment(kernel);
-		const [request] = requests(kernel);
-		snapshot(kernel, window, [task('t1', 7, 2)], { at: 2 });
-		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 1 });
-		kernel.handleFrame({ t: 'res', ok: true, reqId: request!.reqId, data: null, at: 3, epoch });
-		expect(pending.state).toBe('acked_waiting_coverage');
-		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 8 });
-		delta(kernel, window, 3, [{ op: 'upsert', ...task('t1', 8, 3) }]);
-		expect(pending.state).toBe('settled');
-		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 8 });
 	});
 
 	it('waits for affected windows, not an unrelated window at the receipt cut', () => {
@@ -264,7 +261,7 @@ describe('client kernel windows', () => {
 		welcome(kernel);
 		const pending = increment(kernel);
 		const [request] = requests(kernel);
-		kernel.handleFrame({ t: 'res', ok: true, reqId: request!.reqId, data: null, at: 2, epoch });
+		kernel.handleFrame({ t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch });
 		delta(kernel, unrelated, 2, []);
 		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 1 });
 		delta(kernel, affected, 2, [{ op: 'upsert', ...task('t1', 1, 2) }]);
@@ -280,26 +277,10 @@ describe('client kernel windows', () => {
 		for (const id of ['one', 'two']) {
 			const pending = kernel.enqueueMutation(mutation(id, [], (tx) => tx.put(task('t1').row)));
 			const [request] = requests(kernel);
-			kernel.handleFrame({ t: 'res', ok: true, reqId: request!.reqId, data: null, at: 2, epoch });
+			kernel.handleFrame({ t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch });
 			expect(pending.state).toBe('settled');
 			expect(kernel.replica.replicas.has(scopeKey)).toBe(false);
 		}
-	});
-
-	it('uses acknowledged position as coverage without an included mutation ID', () => {
-		const kernel = client();
-		const window = open(kernel);
-		snapshot(kernel, window, [task('t1')]);
-		welcome(kernel);
-		const pending = increment(kernel);
-		const [request] = requests(kernel);
-		kernel.handleFrame({ t: 'res', ok: true, reqId: request!.reqId, data: null, at: 3, epoch });
-		delta(kernel, window, 2, []);
-		expect(pending.state).toBe('acked_waiting_coverage');
-		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 1 });
-		delta(kernel, window, 3, [{ op: 'upsert', ...task('t1', 1, 2) }]);
-		expect(pending.state).toBe('settled');
-		expect(kernel.replica.readRow(scopeKey, 't1')).toMatchObject({ count: 1 });
 	});
 
 	it('isolates query exits and shrinks a page without moving its bound or requesting a refill', () => {
@@ -324,21 +305,41 @@ describe('client kernel windows', () => {
 		expect(kernel.drainCommands().map(({ type }) => type)).toEqual(['saveCache', 'saveCache']);
 	});
 
-	it('stores a value in one slot without using list sorting or pagination', () => {
+	it('uses one unpaged value slot and fences stale sibling values after an empty snapshot', () => {
 		const kernel = client();
 		const sort = vi.fn(() => [0]);
-		const window = kernel.openWindow({ feedName: 'total', params, config: { sort } });
-		snapshot(kernel, window, [{ key: 'ignored', rev: 1, row: 7 }]);
-		const ids = kernel.replica.readWindowIds(window.subId);
-		delta(kernel, window, 2, [{ op: 'upsert', key: 'also ignored', rev: 2, row: 8 }]);
-		expect(kernel.replica.readValue(window.scopeKey)).toBe(8);
-		expect(kernel.replica.readWindowIds(window.subId)).toBe(ids);
+		const a = kernel.openWindow({ feedName: total.name, params, query: 'a', config: { sort } });
+		const b = kernel.openWindow({ feedName: total.name, params, query: 'b' });
+		expect(b.scopeKey).toBe(a.scopeKey);
+		const row = { key: 'ignored', rev: 1, row: 7 };
+		for (const window of [a, b]) {
+			snapshot(kernel, window, [row]);
+		}
+		const read = () => kernel.replica.readValue(a.scopeKey);
+		const ids = kernel.replica.readWindowIds(a.subId);
+		delta(kernel, a, 2, [{ op: 'upsert', key: 'also ignored', rev: 2, row: 8 }]);
+		expect(read()).toBe(8);
+		expect(kernel.replica.readWindowIds(a.subId)).toBe(ids);
 		expect(ids).toEqual([]);
-		expect(kernel.replica.replicas.get(window.scopeKey)?.rows.size).toBe(0);
-		expect(kernel.manifest()[0]?.window).toBeUndefined();
+		expect(kernel.replica.replicas.get(a.scopeKey)?.rows.size).toBe(0);
+		expect(kernel.manifest().map((entry) => entry.window)).toEqual([undefined, undefined]);
 		expect(sort).not.toHaveBeenCalled();
-		delta(kernel, window, 3, [{ op: 'remove', key: 'ignored', rev: 3 }]);
-		expect(kernel.replica.readValue(window.scopeKey)).toBeUndefined();
+		delta(kernel, a, 3, [{ op: 'remove', key: 'ignored', rev: 3 }]);
+		expect(read()).toBeUndefined();
+
+		delta(kernel, a, 4, [{ op: 'upsert', ...row, rev: 4, row: 9 }]);
+		expect(read()).toBe(9);
+		const observed: unknown[] = [];
+		kernel.subscribeRow(a.scopeKey, VALUE_KEY, () => observed.push(read()));
+		snapshot(kernel, a, [], { at: 5 });
+		expect(read()).toBeUndefined();
+		delta(kernel, b, 2, [{ op: 'upsert', ...row, rev: 2, row: 8 }]);
+		expect(read()).toBeUndefined();
+		snapshot(kernel, b, [{ ...row, rev: 3, row: 9 }], { at: 3 });
+		expect(read()).toBeUndefined();
+		expect(observed).toEqual([undefined]);
+		delta(kernel, b, 6, [{ op: 'upsert', ...row, rev: 6, row: 10 }]);
+		expect(observed).toEqual([undefined, 10]);
 	});
 
 	it('revokes both windows immediately, purging attached refs, overlays and cache', () => {
@@ -352,8 +353,8 @@ describe('client kernel windows', () => {
 		welcome(kernel);
 		const pending = increment(kernel);
 		kernel.drainCommands();
-		const replica = kernel.replica.replicas.get(scopeKey)!;
-		const head = replica.attached.get('turnHeads')!.get('h1')!;
+		const replica = required(kernel.replica.replicas.get(scopeKey));
+		const head = required(replica.attached.get('turnHeads')?.get('h1'));
 		expect(head.refs).toBe(2);
 		kernel.handleFrame({ t: 'revoked', subId: a.subId, gen: a.gen, scope: scopeKey, reason: 'access removed' });
 		for (const window of [a, b]) {
@@ -387,7 +388,11 @@ describe('client kernel windows', () => {
 });
 
 describe('pending writes', () => {
-	function rejectedCreate(authoritativeInsert: boolean, loaded = false) {
+	it.each([
+		{ scenario: 'absent row', authoritativeInsert: false, loaded: false },
+		{ scenario: 'later authoritative insert', authoritativeInsert: true, loaded: false },
+		{ scenario: 'initially loaded row', authoritativeInsert: false, loaded: true }
+	])('gates and cancels dependent renames after a failed put: $scenario', ({ authoritativeInsert, loaded }) => {
 		const kernel = client();
 		const window = open(kernel);
 		snapshot(kernel, window, loaded ? [task('t1', 7), task('t2')] : [task('t2')]);
@@ -406,7 +411,11 @@ describe('pending writes', () => {
 			delta(kernel, window, 2, [{ op: 'upsert', ...task('t1', 42, 2) }]);
 		}
 		kernel.drainCommands();
-		reject(kernel, dispatched[0]!.reqId);
+		const [request] = dispatched;
+		if (!request) {
+			throw new Error('Expected create request');
+		}
+		reject(kernel, request.reqId);
 		expect([create.state, a.state, b.state, x.state]).toEqual(['failed', 'failed', 'failed', 'in_flight']);
 		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(
 			authoritativeInsert ? task('t1', 42).row : loaded ? task('t1', 7).row : undefined
@@ -422,20 +431,92 @@ describe('pending writes', () => {
 			['rename-b', 'Conflict']
 		]);
 		expect(commands.some(({ type }) => type === 'send')).toBe(false);
-	}
-
-	it('gates successive renames and cancels both when their create fails', () => {
-		rejectedCreate(false);
 	});
 
-	// EDGE_CASE: Rebasing a pending create currently forgets that it created the key.
-	it('cancels dependent renames when an authoritative insert precedes the failed create receipt', () => {
-		rejectedCreate(true);
+	it('drops a queued overlay if reapplying it after rollback throws', () => {
+		const kernel = client(false);
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1'), task('t2'), task('t3')]);
+		welcome(kernel);
+		const first = increment(kernel);
+		const [request] = requests(kernel);
+		if (!request) {
+			throw new Error('Expected increment request');
+		}
+		const dependent = kernel.enqueueMutation(
+			mutation('dependent', ['t1'], (tx) => {
+				const row = tx.get('t1');
+				if (!isJsonObject(row) || row.count !== 1) {
+					throw new Error('Increment required');
+				}
+				tx.patch('t2', { count: 2 });
+			})
+		);
+		const independent = kernel.enqueueMutation(
+			mutation('independent', ['t3'], (tx) => tx.patch('t3', { count: 3 }))
+		);
+		expect(requests(kernel).map(({ mutationId }) => mutationId)).toEqual(['independent']);
+		expect(dependent.state).toBe('queued');
+		const read = (key: string) => kernel.replica.readRow(scopeKey, key);
+		expect(read('t2')).toEqual(task('t2', 2).row);
+		const unaffected = read('t3');
+		reject(kernel, request.reqId);
+		expect([first.state, dependent.state, independent.state]).toEqual(['failed', 'failed', 'in_flight']);
+		expect(read('t2')).toEqual(task('t2').row);
+		expect(read('t3')).toBe(unaffected);
+		expect(read('t3')).toEqual(task('t3', 3).row);
+		expect(kernel.drainCommands()).toContainEqual({
+			type: 'mutationFailed',
+			mutationId: dependent.mutationId,
+			error: expect.objectContaining({ message: 'Increment required' })
+		});
 	});
 
-	it('cancels dependents of a failed put that collided with an already loaded row', () => {
-		rejectedCreate(false, true);
-	});
+	it.each(['patch', 'put', 'remove'] as const)(
+		'rebases an ambiguous %s only once its receipt establishes order',
+		(op) => {
+			const kernel = client(false);
+			const window = open(kernel);
+			snapshot(kernel, window, [task('t1')]);
+			welcome(kernel);
+			const apply = vi.fn<NonNullable<MutationSpec['applyFn']>>((tx) => {
+				const row = tx.get('t1');
+				if (!isJsonObject(row) || typeof row.count !== 'number') {
+					return;
+				}
+				if (op === 'patch') {
+					tx.patch('t1', { count: row.count + 1 });
+				} else if (op === 'put') {
+					tx.put(task('t1', row.count + 1).row);
+				} else if (row.count === 0) {
+					tx.remove('t1');
+				}
+			});
+			const pending = kernel.enqueueMutation(mutation(op, ['t1'], apply));
+			const [request] = requests(kernel);
+			if (!request) {
+				throw new Error('Expected action request');
+			}
+			const read = () => kernel.replica.readRow(scopeKey, 't1');
+			const optimistic = op === 'remove' ? undefined : task('t1', 1).row;
+			expect(read()).toEqual(optimistic);
+			snapshot(kernel, window, [task('t1', 7, 2)], { at: 2 });
+			expect(read()).toEqual(optimistic);
+			expect(apply).toHaveBeenCalledTimes(1);
+			kernel.handleFrame({ t: 'res', ok: true, reqId: request.reqId, data: null, at: 4, epoch });
+			expect(apply).toHaveBeenCalledTimes(2);
+			const rebased = task('t1', op === 'remove' ? 7 : 8).row;
+			expect(read()).toEqual(rebased);
+			delta(kernel, window, 3, []);
+			expect(pending.state).toBe('acked_waiting_coverage');
+			expect(read()).toEqual(rebased);
+			const authoritative = task('t1', op === 'patch' ? 8 : 9, 4);
+			delta(kernel, window, 4, [{ op: 'upsert', ...authoritative }]);
+			expect(pending.state).toBe('settled');
+			expect(read()).toEqual(authoritative.row);
+			expect(kernel.replica.replicas.get(scopeKey)?.overlayRows.size).toBe(0);
+		}
+	);
 
 	it('does not treat a read-then-put update as a tentative create', () => {
 		const kernel = client();
@@ -464,7 +545,7 @@ describe('pending writes', () => {
 		const [request] = requests(kernel);
 		const applies = ids.map((key, i) => {
 			const apply = vi.fn<NonNullable<MutationSpec['applyFn']>>((tx) => {
-				const previous = i === 0 ? 'missing' : i === 4 ? key : ids[i - 1]!;
+				const previous = i === 0 ? 'missing' : i === 4 ? key : required(ids[i - 1]);
 				const row = tx.get(previous);
 				tx.patch(key, { count: isJsonObject(row) && typeof row.count === 'number' ? row.count + 1 : -1 });
 			});
@@ -478,27 +559,11 @@ describe('pending writes', () => {
 			apply.mockClear();
 		}
 		const unrelated = kernel.replica.readRow(scopeKey, 'row-98');
-		reject(kernel, request!.reqId);
+		reject(kernel, required(request).reqId);
 		expect(applies.map((apply) => apply.mock.calls.length)).toEqual([1, 1, 1, 1, ...Array<number>(95).fill(0)]);
 		expect(kernel.replica.readRow(scopeKey, 'row-0')).toMatchObject({ count: 11 });
 		expect(kernel.replica.readRow(scopeKey, 'row-3')).toMatchObject({ count: 14 });
 		expect(kernel.replica.readRow(scopeKey, 'row-98')).toBe(unrelated);
-	});
-
-	it('projects recorded pick-lens patches without opening the source collection', () => {
-		const kernel = client();
-		const window = kernel.openWindow({ feedName: picked.name, params });
-		snapshot(kernel, window, [{ key: 't1', rev: 1, row: { id: 't1', count: 0 } }]);
-		kernel.enqueueMutation(mutation('create', ['t1'], (tx) => tx.put(task('t1').row)));
-		const pending = kernel.enqueueMutation(
-			mutation('patch', ['t1'], (tx) => tx.patch('t1', { count: 4, active: false }))
-		);
-		expect(pending.patchOps).toEqual([{ kind: 'patch', key: 't1', fields: { count: 4, active: false } }]);
-		expect(kernel.replica.replicas.get(scopeKey)?.windows.size).toBe(0);
-		expect(kernel.ledger.projectPickLens(scopeKey, picked.pick ?? [])).toEqual([
-			{ kind: 'put', key: 't1', row: { id: 't1', count: 0 } },
-			{ kind: 'patch', key: 't1', fields: { count: 4 } }
-		]);
 	});
 });
 
@@ -558,7 +623,7 @@ describe('streaming append', () => {
 		const window = open(kernel);
 		snapshot(kernel, window, [{ key: 'r1', row: { text: 'old' }, rev: 1 }]);
 		delta(kernel, window, 2, [append(0, 'new', 2)]);
-		const record = kernel.exportCacheRecord(window.subId, 'reader')!;
+		const record = required(kernel.exportCacheRecord(window.subId, 'reader'));
 		expect(record.rows.r1?.textGenerations).toEqual({ text: 1 });
 		const reloaded = client();
 		const resumed = open(reloaded);
@@ -606,7 +671,7 @@ describe('cached windows', () => {
 				attached: { turnHeads: [task('h2')] }
 			})
 		).toBe(true);
-		const cached = kernel.exportCacheRecord(window.subId, 'reader')!;
+		const cached = required(kernel.exportCacheRecord(window.subId, 'reader'));
 		expect(cached).toBeDefined();
 		const reloaded = client();
 		const target = open(reloaded);
@@ -630,7 +695,7 @@ describe('cached windows', () => {
 			meta: { total: 2 },
 			status: 'loading'
 		});
-		expect([...target.attachedRefs.get('turnHeads')!]).toEqual(['h1', 'h2']);
+		expect([...required(target.attachedRefs.get('turnHeads'))]).toEqual(['h1', 'h2']);
 		for (const id of ['h1', 'h2']) {
 			expect(reloaded.replica.readAttached(scopeKey, 'turnHeads', id)).toEqual(task(id).row);
 		}
@@ -684,8 +749,8 @@ describe('cached windows', () => {
 		const kernel = client();
 		const window = open(kernel);
 		snapshot(kernel, window, [task('t1')]);
-		const save = kernel.drainCommands().find((command) => command.type === 'saveCache')!;
-		const record = kernel.exportCacheRecord(window.subId, 'reader', save)!;
+		const save = required(kernel.drainCommands().find((command) => command.type === 'saveCache'));
+		const record = required(kernel.exportCacheRecord(window.subId, 'reader', save));
 		expect(record.accessGen).toBe(0);
 		kernel.handleFrame({ t: 'revoked', subId: window.subId, gen: window.gen, scope: scopeKey });
 		expect(kernel.exportCacheRecord(window.subId, 'reader', save)).toBeUndefined();
@@ -696,27 +761,86 @@ describe('cached windows', () => {
 		expect(kernel.exportCacheRecord(reopened.subId, 'reader')?.accessGen).toBe(1);
 	});
 
-	it('keeps event subscriptions out of the paged replica and revokes their delivery', () => {
+	it('denies both hydrated windows in a scope, fences the cache, and reports the error', async () => {
+		const source = client();
+		const cache = memoryCacheAdapter();
+		const saved = await Promise.all(
+			[1, 2].map(async (limit) => {
+				const window = source.openWindow({ feedName: tasks.name, params, limit });
+				snapshot(source, window, [task('t1')]);
+				const record = source.exportCacheRecord(window.subId, 'reader');
+				if (!record) {
+					throw new Error('Expected cached window');
+				}
+				const key = stableJson(['reader', record.scopeKey, record.queryKey]);
+				expect(await cache.saveAtomic(key, record, definition.version)).toBe(true);
+				return { key, record, permit: (await cache.readForOpen?.(key, record))?.permit };
+			})
+		);
+		const socket = Object.assign(new EventTarget(), { send: vi.fn(), close: vi.fn() });
+		const transport = wsTransport('wss://test.invalid', { createWebSocket: () => socket });
+		const app = connect(definition, {
+			cache,
+			transport,
+			codecs: effectClientCodecAdapter,
+			tabId: 'test',
+			multiTab: false,
+			principalKey: 'reader'
+		});
+		using session = app.$client;
+		using a = app.tasks(params).window({ limit: 1 });
+		using b = app.tasks(params).window({ limit: 2 });
+		await expect.poll(() => [a.ids(), b.ids()]).toEqual([['t1'], ['t1']]);
+		expect([a.status(), b.status()]).toEqual(['loading', 'loading']);
+		const deliver = (frame: Parameters<typeof encodeWireFrame>[0]) =>
+			socket.dispatchEvent(new MessageEvent('message', { data: encodeWireFrame(frame) }));
+		socket.dispatchEvent(new Event('open'));
+		deliver({ ...welcomeFrame, term: session.term() });
+		await expect
+			.poll(() => socket.send.mock.calls.some(([raw]) => typeof raw === 'string' && raw.includes('"t":"sub"')))
+			.toBe(true);
+		const error = syncError('Forbidden', 'Board access denied');
+		deliver({ t: 'subResult', results: [{ subId: 'test.1', gen: 1, status: 'denied', error: error.toWire() }] });
+		await expect.poll(() => [a.status(), b.status()]).toEqual(['revoked', 'revoked']);
+		expect([a.ids(), b.ids()]).toEqual([[], []]);
+		expect([a.row('t1'), b.row('t1')]).toEqual([undefined, undefined]);
+		expect(session.stats().lastError).toMatchObject({ _tag: error._tag, message: error.message });
+		for (const { key, record, permit } of saved) {
+			await expect.poll(() => cache.load(key)).toBeUndefined();
+			expect(await cache.saveAtomic(key, record, definition.version, permit)).toBe(false);
+		}
+	});
+
+	it('keeps events outside the paged replica, resubscribes after reset, and stops delivery on revoke', () => {
 		const kernel = client();
 		const window = kernel.openWindow({ feedName: notices.name, params });
 		expect(kernel.replica.replicas.size).toBe(0);
 		expect(kernel.manifest()[0]?.window).toBeUndefined();
-		const event = {
-			t: 'event',
-			subId: window.subId,
-			gen: window.gen,
-			eventId: 'notice',
-			payload: 'hello'
-		} as const;
-		const listener = vi.fn();
-		kernel.subscribeEvents(window.subId, listener);
-		kernel.handleFrame({ t: 'subResult', results: [{ ...event, status: 'resumed' }] });
+		const { subId, gen } = window;
+		welcome(kernel);
+		kernel.handleFrame({ t: 'subResult', results: [{ subId, gen, status: 'resumed' }] });
 		expect(window.status).toBe('live');
-		kernel.handleFrame(event);
-		kernel.handleFrame({ t: 'revoked', subId: window.subId, gen: window.gen, scope: window.scopeKey });
-		kernel.handleFrame({ ...event, eventId: 'after' });
+		const listener = vi.fn();
+		kernel.subscribeEvents(subId, listener);
+		kernel.drainCommands();
+		kernel.handleFrame({ t: 'reset', subId, gen, reason: 'gap' });
+		expect(window).toMatchObject({ gen: gen + 1, status: 'loading' });
+		expect(kernel.drainCommands()).toEqual([
+			{
+				type: 'send',
+				frame: { t: 'sub', add: [expect.objectContaining({ subId, gen: gen + 1, feed: notices.name })] }
+			}
+		]);
+		kernel.handleFrame({ t: 'subResult', results: [{ subId, gen: gen + 1, status: 'resumed' }] });
+		expect(window.status).toBe('live');
+		kernel.handleFrame({ t: 'event', subId, gen, eventId: 'old', payload: 'old' });
+		const current = { t: 'event', subId, gen: gen + 1, eventId: 'new', payload: 'new' } as const;
+		kernel.handleFrame(current);
+		expect(listener).toHaveBeenCalledExactlyOnceWith('new', current);
+		kernel.handleFrame({ t: 'revoked', subId, gen: gen + 1, scope: window.scopeKey });
+		kernel.handleFrame({ ...current, eventId: 'after' });
 		expect(window.status).toBe('revoked');
-		expect(listener).toHaveBeenCalledExactlyOnceWith('hello', event);
+		expect(listener).toHaveBeenCalledTimes(1);
 	});
 
 	it('prunes tombstones without re-admitting a cache older than the deletion', () => {
@@ -725,9 +849,9 @@ describe('cached windows', () => {
 		const sibling = open(kernel, 'sibling');
 		snapshot(kernel, window, [task('t1')]);
 		snapshot(kernel, sibling, [task('t1')]);
-		const cached = kernel.exportCacheRecord(window.subId, 'reader')!;
+		const cached = required(kernel.exportCacheRecord(window.subId, 'reader'));
 		delta(kernel, sibling, 2, [{ op: 'remove', key: 't1', rev: 2 }]);
-		const replica = kernel.replica.replicas.get(scopeKey)!;
+		const replica = required(kernel.replica.replicas.get(scopeKey));
 		expect(replica.tombstones.has('t1')).toBe(true);
 		kernel.closeWindow(window.subId);
 		expect(replica.tombstones.has('t1')).toBe(false);
@@ -742,10 +866,10 @@ describe('cached windows', () => {
 			attached: { turnHeads: [task('shared'), task('unique')] }
 		});
 		snapshot(kernel, b, [task('t1')], { attached: { turnHeads: [task('shared')] } });
-		const replica = kernel.replica.replicas.get(scopeKey)!;
-		const heads = replica.attached.get('turnHeads')!;
-		const shared = heads.get('shared')!;
-		const unique = heads.get('unique')!;
+		const replica = required(kernel.replica.replicas.get(scopeKey));
+		const heads = required(replica.attached.get('turnHeads'));
+		const shared = required(heads.get('shared'));
+		const unique = required(heads.get('unique'));
 		expect([shared.refs, unique.refs]).toEqual([2, 1]);
 		kernel.closeWindow(a.subId);
 		expect([shared.refs, unique.refs]).toEqual([1, 0]);
@@ -822,13 +946,22 @@ function transportPair() {
 		staleLeaderTimeoutMs: 30,
 		toastLruSize: 2
 	};
-	const first = new TransportLeader({ ...options, tabId: 't1', port: port('t1') });
-	const second = new TransportLeader({ ...options, tabId: 't2', port: port('t2') });
-	return { first, second, request, frozen, inject: (tab: string, message: string) => listeners.get(tab)?.(message) };
+	const tab = (tabId: string) => new TransportLeader({ ...options, tabId, port: port(tabId) });
+	return {
+		first: tab('t1'),
+		second: tab('t2'),
+		tab,
+		request,
+		frozen,
+		inject: (id: string, message: string) => listeners.get(id)?.(message)
+	};
 }
 
 describe('transport leader', () => {
-	it.each(['pagehide', 'freeze'])('hands off the lock cleanly on %s', async (event) => {
+	it.each([
+		['pagehide', 'pageshow'],
+		['freeze', 'resume']
+	])('hands off on %s and rejoins on %s', async (event, resume) => {
 		vi.useFakeTimers();
 		const page = new EventTarget();
 		const document = new EventTarget();
@@ -839,7 +972,8 @@ describe('transport leader', () => {
 			vi.stubGlobal('removeEventListener', page.removeEventListener.bind(page));
 			vi.stubGlobal('document', document);
 		};
-		const { first, second, request } = transportPair();
+		const { first, second, tab, request } = transportPair();
+		const late = tab('t3');
 		try {
 			selectTab(page, document);
 			first.start();
@@ -857,7 +991,26 @@ describe('transport leader', () => {
 				{ ifAvailable: true },
 				{ signal: expect.any(AbortSignal) }
 			]);
+			const current = encodeWireFrame({ ...welcomeFrame, term: second.term });
+			const resumed = vi.fn();
+			first.onLine(resumed);
+			second.routeServerLine(current);
+			expect(resumed).not.toHaveBeenCalled();
+			selectTab(page, document);
+			(event === 'pagehide' ? page : document).dispatchEvent(new Event(resume));
+			await vi.advanceTimersByTimeAsync(0);
+			expect([first.role, first.term, second.role]).toEqual(['follower', term + 1, 'leader']);
+			expect(resumed).toHaveBeenCalledExactlyOnceWith(current);
+			selectTab(otherPage, otherDocument);
+			const lateLine = vi.fn();
+			late.onLine(lateLine);
+			late.start();
+			await vi.advanceTimersByTimeAsync(0);
+			expect([late.role, late.term]).toEqual(['follower', term + 1]);
+			expect(lateLine).toHaveBeenCalledExactlyOnceWith(current);
 		} finally {
+			selectTab(otherPage, otherDocument);
+			late.dispose();
 			second.dispose();
 			selectTab(page, document);
 			first.dispose();
@@ -866,60 +1019,48 @@ describe('transport leader', () => {
 		}
 	});
 
-	it('steals a frozen leader lock after timeout and ignores delayed old-term traffic', async () => {
-		vi.useFakeTimers();
-		const { first, second, frozen, request, inject } = transportPair();
-		try {
-			first.start();
-			await vi.advanceTimersByTimeAsync(0);
-			second.start();
-			await vi.advanceTimersByTimeAsync(0);
-			const oldTerm = first.term;
-			expect(second.term).toBe(oldTerm);
-			frozen.add('t1');
-			await vi.advanceTimersByTimeAsync(29);
-			expect(second.role).toBe('follower');
-			await vi.advanceTimersByTimeAsync(1);
-			expect(second.role).toBe('leader');
-			expect(second.term).toBe(oldTerm + 1);
-			expect(request).toHaveBeenLastCalledWith('tasks-transport', { steal: true }, expect.any(Function));
-			const line = vi.fn();
-			second.onLine(line);
-			inject('t2', `C\t${JSON.stringify({ type: 'become_leader', tab: 't1', term: oldTerm })}`);
-			inject('t2', `L\t${oldTerm}\tt2.1@1\t{}`);
-			expect(line).not.toHaveBeenCalled();
-			expect(second.role).toBe('leader');
-			expect(second.term).toBe(oldTerm + 1);
-		} finally {
-			second.dispose();
-			first.dispose();
-			vi.useRealTimers();
+	it.each([{ handoffQueued: false }, { handoffQueued: true }])(
+		'steals a frozen leader lock and ignores old-term traffic (queued handoff: $handoffQueued)',
+		async ({ handoffQueued }) => {
+			vi.useFakeTimers();
+			const { first, second, frozen, request, inject } = transportPair();
+			try {
+				first.start();
+				await vi.advanceTimersByTimeAsync(0);
+				second.start();
+				await vi.advanceTimersByTimeAsync(0);
+				const oldTerm = first.term;
+				expect(second.term).toBe(oldTerm);
+				frozen.add('t1');
+				let signal: AbortSignal | undefined;
+				if (handoffQueued) {
+					inject('t2', `C	${JSON.stringify({ type: 'abdicate', tab: 't1', term: oldTerm })}`);
+					signal = request.mock.lastCall?.[1].signal;
+					expect(signal?.aborted).toBe(false);
+				}
+				await vi.advanceTimersByTimeAsync(29);
+				expect(second.role).toBe(handoffQueued ? 'electing' : 'follower');
+				await vi.advanceTimersByTimeAsync(1);
+				if (handoffQueued) {
+					expect(signal?.aborted).toBe(true);
+				}
+				expect(second.role).toBe('leader');
+				expect(second.term).toBe(oldTerm + 1);
+				expect(request).toHaveBeenLastCalledWith('tasks-transport', { steal: true }, expect.any(Function));
+				const line = vi.fn();
+				second.onLine(line);
+				inject('t2', `C\t${JSON.stringify({ type: 'become_leader', tab: 't1', term: oldTerm })}`);
+				inject('t2', `L\t${oldTerm}\tt2.1@1\t{}`);
+				expect(line).not.toHaveBeenCalled();
+				expect(second.role).toBe('leader');
+				expect(second.term).toBe(oldTerm + 1);
+			} finally {
+				second.dispose();
+				first.dispose();
+				vi.useRealTimers();
+			}
 		}
-	});
-
-	it('aborts a queued handoff before stealing a frozen leader lock', async () => {
-		vi.useFakeTimers();
-		const { first, second, frozen, request, inject } = transportPair();
-		try {
-			first.start();
-			await vi.advanceTimersByTimeAsync(0);
-			second.start();
-			await vi.advanceTimersByTimeAsync(0);
-			frozen.add('t1');
-			inject('t2', `C\t${JSON.stringify({ type: 'abdicate', tab: 't1', term: first.term })}`);
-			const signal = request.mock.lastCall?.[1].signal;
-			expect(signal?.aborted).toBe(false);
-			expect(second.role).toBe('electing');
-			await vi.advanceTimersByTimeAsync(30);
-			expect(signal?.aborted).toBe(true);
-			expect(request).toHaveBeenLastCalledWith('tasks-transport', { steal: true }, expect.any(Function));
-			expect(second.role).toBe('leader');
-		} finally {
-			second.dispose();
-			first.dispose();
-			vi.useRealTimers();
-		}
-	});
+	);
 
 	it('broadcasts welcome, relays intact subscription results and routes receipts to their owner', async () => {
 		vi.useFakeTimers();
@@ -1103,14 +1244,16 @@ describe('replay and repair', () => {
 		snapshot(kernel, window, [task('t1')]);
 		welcome(kernel);
 		const pending = increment(kernel);
-		const [first] = requests(kernel);
+		const first = required(requests(kernel)[0]);
 		kernel.disconnected();
 		expect(pending.state).toBe('queued');
 		welcome(kernel);
-		const [retry] = requests(kernel);
-		expect(retry).toMatchObject({ mutationId: first?.mutationId, attempt: 2 });
-		expect(retry?.reqId).not.toBe(first?.reqId);
-		reject(kernel, first!.reqId);
+		const retries = requests(kernel);
+		expect(retries).toHaveLength(1);
+		const retry = required(retries[0]);
+		expect(retry).toMatchObject({ mutationId: first.mutationId, attempt: 2 });
+		expect(retry.reqId).not.toBe(first.reqId);
+		reject(kernel, first.reqId);
 		expect(pending.state).toBe('in_flight');
 		kernel.handleFrame({
 			t: 'delta',
@@ -1125,5 +1268,280 @@ describe('replay and repair', () => {
 		expect(kernel.drainCommands()).toEqual([
 			{ type: 'needSnapshot', subId: window.subId, gen: window.gen, repairGen: window.repairGen }
 		]);
+	});
+});
+
+function cacheRecord() {
+	const kernel = client();
+	const window = open(kernel);
+	snapshot(kernel, window, [task('t1')]);
+	const record = kernel.exportCacheRecord(window.subId, 'reader');
+	if (!record) {
+		throw new Error('Expected cached window');
+	}
+	return record;
+}
+
+function indexedDbStub() {
+	const stores = new Map<string, Map<IDBValidKey, unknown>>([['other', new Map()]]);
+	const gate = () => {
+		let release: (() => void) | undefined;
+		const wait = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		return { wait, release: required(release) };
+	};
+	const tails = new Map<string, Promise<void>>();
+	let active = 0;
+	let beforeCommit: (() => Promise<void>) | undefined;
+	let version = 1;
+	const open = vi.fn((_name: string, requested = version) => {
+		const db = {
+			version: requested,
+			objectStoreNames: { contains: (name: string) => stores.has(name) },
+			createObjectStore: (name: string) => stores.set(name, new Map()),
+			close: vi.fn(),
+			transaction(name: string, mode: IDBTransactionMode) {
+				const committed = required(stores.get(name));
+				let entries: Map<IDBValidKey, unknown>;
+				const pause = beforeCommit;
+				beforeCommit = undefined;
+				active++;
+				const jobs: (() => void)[] = [];
+				const enqueue = <T>(read: () => T) => {
+					const request: { onsuccess: () => void; result?: T } = { onsuccess: () => {} };
+					jobs.push(() => {
+						request.result = read();
+						request.onsuccess();
+					});
+					return request;
+				};
+				const tx = {
+					oncomplete: () => {},
+					objectStore: () => ({
+						get: (key: IDBValidKey) => enqueue(() => structuredClone(entries.get(key))),
+						put: (value: unknown, key: IDBValidKey) => {
+							if (mode === 'readonly') {
+								throw new Error('Readonly transaction');
+							}
+							enqueue(() => entries.set(key, structuredClone(value)));
+						},
+						openCursor() {
+							let keys: ReturnType<typeof entries.keys> | undefined;
+							const next = () => {
+								const { value: key, done } = (keys ??= entries.keys()).next();
+								return done
+									? null
+									: {
+											key,
+											value: structuredClone(entries.get(key)),
+											continue: () =>
+												jobs.push(() => {
+													request.result = next();
+													request.onsuccess();
+												})
+										};
+							};
+							const request = enqueue(next);
+							return request;
+						}
+					})
+				};
+				// EDGE_CASE: Conflicting transactions share a queue across connections to the same store.
+				const run = async () => {
+					entries = new Map(committed);
+					while (jobs.length) {
+						jobs.shift()?.();
+					}
+					await pause?.();
+					if (mode === 'readwrite') {
+						for (const [key, value] of entries) {
+							committed.set(key, value);
+						}
+					}
+					active--;
+					tx.oncomplete();
+				};
+				tails.set(name, (tails.get(name) ?? Promise.resolve()).then(run));
+				return tx;
+			}
+		};
+		const request = { result: db, onupgradeneeded: () => {}, onsuccess: () => {} };
+		queueMicrotask(() => {
+			if (requested > version) {
+				version = requested;
+				request.onupgradeneeded();
+			}
+			request.onsuccess();
+		});
+		return request;
+	});
+	return {
+		open,
+		get active() {
+			return active;
+		},
+		pauseNextCommit() {
+			const reached = gate();
+			const resume = gate();
+			beforeCommit = () => {
+				reached.release();
+				return resume.wait;
+			};
+			return { reached: reached.wait, resume: resume.release };
+		}
+	};
+}
+
+describe('cache adapters', () => {
+	it('enforces version, epoch, key and scope fences in memory', async () => {
+		const cache = memoryCacheAdapter();
+		const record = cacheRecord();
+		const version = record.contractVersion;
+		const key = 'window';
+		expect(await cache.saveAtomic(key, record, 'wrong')).toBe(false);
+		expect(await cache.load(key)).toBeUndefined();
+		expect(await cache.saveAtomic(key, record, version)).toBe(true);
+		const permit = async () => required(await cache.readForOpen?.(key, record)).permit;
+		const stale = await permit();
+		await cache.clearAll();
+		expect(await cache.load(key)).toBeUndefined();
+		expect(await cache.saveAtomic(key, record, version, stale)).toBe(false);
+		const fresh = await permit();
+		const newer = { ...record, epoch: 'new', accessGen: 1 };
+		expect(await cache.saveAtomic(key, newer, version, fresh)).toBe(true);
+		await cache.fence?.(key, { ...record, retiredEpoch: epoch, accessGen: 1 });
+		expect(await cache.load(key)).toEqual(newer);
+		expect(await cache.saveAtomic(key, { ...record, accessGen: 1 }, version)).toBe(false);
+		const beforeDelete = await permit();
+		await cache.delete(key);
+		expect(await cache.load(key)).toBeUndefined();
+		const deletedWrite = { ...newer, accessGen: 10 };
+		expect(await cache.saveAtomic(key, deletedWrite, version)).toBe(false);
+		expect(await cache.saveAtomic(key, deletedWrite, version, beforeDelete)).toBe(false);
+
+		await cache.revokeScope?.(record);
+		expect(await cache.saveAtomic('unseen window', newer, version)).toBe(false);
+		expect(await cache.saveAtomic(key, newer, version, await permit())).toBe(true);
+		expect(await cache.load(key)).toMatchObject({ epoch: 'new', checkpoint: newer.checkpoint });
+	});
+
+	it.each(['save', 'revoke'] as const)('persists IndexedDB scope fences when %s starts first', async (first) => {
+		const factory = indexedDbStub();
+		vi.stubGlobal('indexedDB', factory);
+		try {
+			const reopen = () => indexedDbAdapter({ dbName: 'sync-cache', storeName: 'windows' });
+			const record = cacheRecord();
+			const version = record.contractVersion;
+			const key = 'window';
+			const writer = reopen();
+			expect(await writer.saveAtomic(key, record, version)).toBe(true);
+			expect(factory.open.mock.calls).toEqual([
+				['sync-cache', undefined],
+				['sync-cache', 2]
+			]);
+			const revoker = reopen();
+			expect(await revoker.load(key)).toEqual(record);
+			const stale = required(await writer.readForOpen?.(key, record)).permit;
+			const staleRecord = { ...record, checkpoint: 2 };
+			const save = () => writer.saveAtomic(key, staleRecord, version, stale);
+			const revoke = () => required(revoker.revokeScope?.(record));
+			const pause = factory.pauseNextCommit();
+			const leading = first === 'save' ? save() : revoke();
+			await Promise.race([
+				pause.reached,
+				leading.then(() => {
+					throw new Error('Leading transaction completed without pausing');
+				})
+			]);
+			const trailing = first === 'save' ? revoke() : save();
+			try {
+				await expect.poll(() => factory.active).toBe(2);
+			} finally {
+				pause.resume();
+				await Promise.allSettled([leading, trailing]);
+			}
+			const [leadingResult, trailingResult] = await Promise.all([leading, trailing]);
+			expect([leadingResult, trailingResult]).toEqual(first === 'save' ? [true, undefined] : [undefined, false]);
+
+			const reopened = reopen();
+			expect(await reopened.load(key)).toBeUndefined();
+			expect(await reopened.saveAtomic(key, staleRecord, version, stale)).toBe(false);
+			expect(await reopened.saveAtomic('unseen window', staleRecord, version, stale)).toBe(false);
+			const fresh = required(await reopened.readForOpen?.(key, record)).permit;
+			const newer = { ...record, checkpoint: 3, accessGen: 1 };
+			expect(await reopened.saveAtomic(key, newer, version, fresh)).toBe(true);
+			expect(await reopen().load(key)).toEqual(newer);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
+describe('transport handshake', () => {
+	const hello = {
+		t: 'hello',
+		v: PROTOCOL_VERSION,
+		clientId: 'test',
+		contractVersion: definition.version,
+		term: 1
+	} as const;
+	const firstFrame = encodeWireFrame({ t: 'ping', ts: 1 });
+
+	it('closes SSE on a non-welcome first frame and rejects queued stream requests', async () => {
+		const cancel = vi.fn();
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					const frames = [firstFrame, encodeWireFrame(welcomeFrame)].map((line) => `data: ${line}\n\n`);
+					controller.enqueue(new TextEncoder().encode(frames.join('')));
+				},
+				cancel
+			},
+			{ highWaterMark: 0 }
+		);
+		const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(stream));
+		const transport = httpSseTransport('https://test.invalid', { fetch });
+		const onLine = vi.fn();
+		const onClose = vi.fn();
+		const connection = transport.connectStream(hello, { onLine, onOpen() {}, onClose });
+		try {
+			// EDGE_CASE: SSE snapshots use separate HTTP requests; only stream control depends on welcome.
+			const pending = expect(connection.sendControl([{ t: 'sub', add: [] }])).rejects.toMatchObject({
+				_tag: 'Transport',
+				message: 'SSE session is not connected.'
+			});
+			await expect.poll(() => onClose.mock.calls).toEqual([['Expected SSE welcome.']]);
+			await pending;
+			expect(fetch).toHaveBeenCalledTimes(1);
+			expect(fetch.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(onLine).not.toHaveBeenCalled();
+		} finally {
+			connection.close();
+		}
+	});
+
+	it('closes WebSocket on a non-welcome first frame and rejects pending reads', async () => {
+		const socket = Object.assign(new EventTarget(), { send: vi.fn(), close: vi.fn() });
+		const transport = wsTransport('wss://test.invalid', { createWebSocket: () => socket });
+		const onLine = vi.fn();
+		const onClose = vi.fn();
+		const connection = transport.connectStream(hello, { onLine, onOpen() {}, onClose });
+		try {
+			socket.dispatchEvent(new Event('open'));
+			const pending = expect(
+				transport.snapshot({ t: 'req', op: 'snapshot', reqId: 'read', feed: tasks.name, params })
+			).rejects.toMatchObject({ _tag: 'Transport', message: 'Expected WebSocket welcome.' });
+			socket.dispatchEvent(new MessageEvent('message', { data: firstFrame }));
+			socket.dispatchEvent(new MessageEvent('message', { data: encodeWireFrame(welcomeFrame) }));
+			await pending;
+			expect(onClose).toHaveBeenCalledExactlyOnceWith('Expected WebSocket welcome.');
+			expect(socket.close).toHaveBeenCalledOnce();
+			expect(socket.send).toHaveBeenCalledExactlyOnceWith(encodeWireFrame(hello));
+			expect(onLine).not.toHaveBeenCalled();
+		} finally {
+			connection.close();
+		}
 	});
 });

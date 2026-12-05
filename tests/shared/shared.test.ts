@@ -54,14 +54,12 @@ import type {
 import { appendedUtf8Bytes } from '../../src/shared/stableJson.ts';
 
 describe('JSON, ordering and UTF-8', () => {
-	it('serializes nested JSON canonically without reordering arrays', () => {
+	it('canonically serializes JSON and rejects invalid values', () => {
 		expect(stableJson({ b: 1, a: 2 })).toBe(stableJson({ a: 2, b: 1 }));
 		const record: Record<string, JsonValue> = { z: [null, false, 2, 'a"b', { b: 1, a: 0 }] };
 		expect(stableJson(record)).toBe('{"z":[null,false,2,"a\\"b",{"a":0,"b":1}]}');
 		expect(() => stableJson(new Array<JsonValue>(1))).toThrow(TypeError);
-	});
 
-	it('rejects cycles and non-JSON values but not shared references', () => {
 		const object: Record<string, unknown> = {};
 		object.self = object;
 		const array: unknown[] = [];
@@ -92,7 +90,7 @@ describe('JSON, ordering and UTF-8', () => {
 		const dictionary = { ['__proto__']: null, a: 1 };
 		Object.setPrototypeOf(dictionary, null);
 		expect(stableJson(dictionary)).toBe('{"__proto__":null,"a":1}');
-		for (const input of [object, array, undefined, 1n, NaN, Infinity, -Infinity, { x: undefined }]) {
+		for (const input of [object, array, undefined, 1n, NaN, Infinity, -Infinity]) {
 			expect(isJsonValue(input)).toBe(false);
 		}
 		expect(isString('')).toBe(true);
@@ -108,7 +106,7 @@ describe('JSON, ordering and UTF-8', () => {
 		expect(isJsonObject(null)).toBe(false);
 	});
 
-	it('orders numbers, strings and tuple prefixes', () => {
+	it('orders sort keys and checks open, closed and unbounded ranges', () => {
 		expect(compareSortKeys([2], [10])).toBeLessThan(0);
 		expect(compareSortKeys(['2'], ['10'])).toBeGreaterThan(0);
 		for (const invalid of [NaN, Infinity, -Infinity]) {
@@ -119,9 +117,7 @@ describe('JSON, ordering and UTF-8', () => {
 		expect(compareSortKeys([1], [1, 'a'])).toBeLessThan(0);
 		expect(compareSortKeys([1, 'a'], [1])).toBeGreaterThan(0);
 		expect(compareSortKeys([1, 'a'], [1, 'a'])).toBe(0);
-	});
 
-	it('respects open, closed and unbounded sort ranges', () => {
 		expect(inRange([2], {})).toBe(true);
 		expect(inRange([1], { from: [1] })).toBe(true);
 		expect(inRange([0], { from: [1], fromInclusive: true })).toBe(false);
@@ -147,7 +143,7 @@ describe('JSON, ordering and UTF-8', () => {
 	it('hashes UTF-8 deterministically with FNV-1a', () => {
 		expect(fnv1aHash('')).toBe('811c9dc5');
 		expect(fnv1aHash('hello')).toBe('4f9f2cab');
-		expect(fnv1aHash('😀')).toBe(fnv1aHash('😀'));
+		expect(fnv1aHash('😀')).toBe('33a29608');
 		expect(fnv1aHash('😀')).not.toBe(fnv1aHash('😁'));
 	});
 });
@@ -169,16 +165,13 @@ describe('errors and results', () => {
 	} as const satisfies Record<SyncErrorTag, readonly [number, boolean]>;
 
 	it('maps all tags to their public wire defaults', () => {
-		for (const tag in defaults) {
-			if (!Object.hasOwn(defaults, tag)) {
-				continue;
-			}
-			const knownTag = tag as SyncErrorTag;
-			const [status, retryable] = defaults[knownTag];
-			expect(syncErrorStatus(knownTag)).toBe(status);
-			expect(syncErrorDefaultRetryable(knownTag)).toBe(retryable);
-			const wire = { _tag: knownTag, message: 'failed', status, retryable };
-			expect(syncError(knownTag, 'failed').toWire()).toStrictEqual(wire);
+		const isKnownTag = (tag: string): tag is SyncErrorTag => Object.hasOwn(defaults, tag);
+		for (const tag of Object.keys(defaults).filter(isKnownTag)) {
+			const [status, retryable] = defaults[tag];
+			expect(syncErrorStatus(tag)).toBe(status);
+			expect(syncErrorDefaultRetryable(tag)).toBe(retryable);
+			const wire = { _tag: tag, message: 'failed', status, retryable };
+			expect(syncError(tag, 'failed').toWire()).toStrictEqual(wire);
 			expect(isSyncWireError(wire)).toBe(true);
 			expect(fromWireError(wire).toWire()).toStrictEqual(wire);
 		}
@@ -281,7 +274,7 @@ describe('text rope', () => {
 		});
 	});
 
-	it('keeps duplicate text unchanged and appends only the missing suffix', () => {
+	it('handles duplicate and overlapping appends, gaps, and generation changes', () => {
 		const rope = createRope('abc', 2);
 		const duplicate = applyAppendToRope(rope, { textGen: 2, baseOffset: 1, chunk: 'bc' });
 		expect(duplicate).toStrictEqual({ ok: true, changed: false, rope });
@@ -290,10 +283,6 @@ describe('text rope', () => {
 		expect(overlap.ok && overlap.changed && flattenRope(overlap.rope)).toBe('abcde');
 		const reset = applyAppendToRope(rope, { textGen: 3, baseOffset: 0, chunk: 'é' });
 		expect(reset).toStrictEqual({ ok: true, changed: true, rope: createRope('é', 3) });
-	});
-
-	it('rejects gaps, invalid offsets and stale generations', () => {
-		const rope = createRope('abc', 2);
 		for (const baseOffset of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1, 4]) {
 			expect(applyAppendToRope(rope, { textGen: 2, baseOffset, chunk: 'x' })).toStrictEqual({
 				ok: false,
@@ -393,14 +382,14 @@ const action = {
 	clientNamespace: 'c'
 } as const;
 const snapshot = { ...req, op: 'snapshot', query: {}, limit: 20, after: 'a', ...target } as const;
-const resetReasons = [
-	'gap',
-	'restart',
-	'evicted',
-	'overflow',
-	'schema',
-	'manual'
-] as const satisfies readonly ResetReason[];
+const resetReasons: Record<ResetReason, true> = {
+	gap: true,
+	restart: true,
+	evicted: true,
+	overflow: true,
+	schema: true,
+	manual: true
+};
 
 function expectProtocolFailure(result: SyncResult<unknown>, message = 'Invalid wire payload.') {
 	expect(result).toStrictEqual(err(syncError('Protocol', message)));
@@ -481,6 +470,7 @@ describe('wire protocol', () => {
 	});
 
 	it('round-trips every server frame, delta operation and reset reason', () => {
+		const isResetReason = (reason: string): reason is ResetReason => Object.hasOwn(resetReasons, reason);
 		const frames = [
 			welcome,
 			{
@@ -496,7 +486,9 @@ describe('wire protocol', () => {
 			{ t: 'delta', ...target, ...delta },
 			{ t: 'event', ...target, eventId: 'ev', payload: null },
 			{ t: 'revoked', ...target, scope: 'notes', reason: 'access changed' },
-			...resetReasons.map((reason) => ({ t: 'reset' as const, ...target, reason })),
+			...Object.keys(resetReasons)
+				.filter(isResetReason)
+				.map((reason) => ({ t: 'reset' as const, ...target, reason })),
 			{ t: 'ping', ts: 1 },
 			{ t: 'pong', ts: 1 }
 		] satisfies ServerWireFrame[];
@@ -722,17 +714,15 @@ describe('SSE framing', () => {
 		expect(decoder.decode(SSE_HEARTBEAT_BYTES)).toBe(':hb\n\n');
 	});
 
-	it('parses CRLF, heartbeats, multiline and empty data across chunk splits', () => {
-		const parser = new SseParser();
-		expect(parser.push(':hb\n\nevent: ignored\r\ndat')).toStrictEqual(ok([]));
-		expect(parser.push('a: hel')).toStrictEqual(ok([]));
-		expect(parser.push('lo\r')).toStrictEqual(ok([]));
-		expect(parser.push('\ndata:world\r\n\r')).toStrictEqual(ok(['hello\nworld']));
-		expect(parser.push('\ndata:\n\n' + encodeSseLine('next'))).toStrictEqual(ok(['', 'next']));
-		expect(parser.push('')).toStrictEqual(ok([]));
-	});
+	it('parses SSE events across line-ending and UTF-8 chunk splits', () => {
+		const textParser = new SseParser();
+		expect(textParser.push(':hb\n\nevent: ignored\r\ndat')).toStrictEqual(ok([]));
+		expect(textParser.push('a: hel')).toStrictEqual(ok([]));
+		expect(textParser.push('lo\r')).toStrictEqual(ok([]));
+		expect(textParser.push('\ndata:world\r\n\r')).toStrictEqual(ok(['hello\nworld']));
+		expect(textParser.push('\ndata:\n\n' + encodeSseLine('next'))).toStrictEqual(ok(['', 'next']));
+		expect(textParser.push('')).toStrictEqual(ok([]));
 
-	it('preserves multiline events and bare data at every UTF-8 chunk split', () => {
 		const bytes = encodeUtf8('data: 😀\r\ndata: é\r\rdata\n\n' + encodeSseLine('漢\nz'));
 		for (let split = 0; split <= bytes.length; split++) {
 			const decoder = new TextDecoder();

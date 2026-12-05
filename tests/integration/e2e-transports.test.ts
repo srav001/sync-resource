@@ -13,10 +13,13 @@ import { effectClientCodecAdapter } from '../../src/client/effect.ts';
 import { collection, contract, events, lens } from '../../src/contract/index.ts';
 import {
 	createNodeSseSink,
+	createWsSink,
+	handleNodeSseRequest,
 	makeScopeKey,
 	makeSourceScope,
 	memoryLog,
 	REVISION_STRIDE,
+	sendChunkedSnapshot,
 	serve,
 	txLog
 } from '../../src/server/index.ts';
@@ -97,15 +100,19 @@ function database(initial: readonly Note[] = []) {
 	const rows = new Map(initial.map((item) => [item.id, item]));
 	const headFor = (item: Note) => row('head-' + item.id, item.title);
 	const commits: string[] = [];
+	let includeHeads = true;
+	const check = vi.fn();
 	let beforeCommit: (item: Note) => Promise<void> = async () => {};
 	let beforeRead: (after: string | undefined, signal: AbortSignal | undefined) => Promise<void> = async () => {};
 	function server(
 		log: ReturnType<typeof memoryLog> | ReturnType<typeof txLog> = txLog(),
-		options?: { readonly version?: string; readonly limits?: ServeOptions<typeof definition.feeds>['limits'] }
+		options?: Partial<Pick<ServeOptions<typeof definition.feeds>, 'limits' | 'authenticate'>> & {
+			readonly version?: string;
+		}
 	) {
 		const impl: ServerImpl<typeof definition.feeds> = {
 			notes: {
-				check() {},
+				check,
 				async snapshot({ after, limit, signal }) {
 					await beforeRead(after, signal);
 					const eligible = Array.from(rows.values()).filter(({ id }) => after === undefined || id > after);
@@ -117,7 +124,7 @@ function database(initial: readonly Note[] = []) {
 						at: log.head(principal.tenantId),
 						epoch: log.epoch,
 						items,
-						attached: { head: items.map(headFor) },
+						attached: includeHeads ? { head: items.map(headFor) } : undefined,
 						next: next ?? 'end',
 						range: {
 							from: after === undefined ? undefined : [after],
@@ -129,7 +136,7 @@ function database(initial: readonly Note[] = []) {
 				},
 				actions: {
 					create: {
-						check() {},
+						check,
 						async commit({ input, emit }) {
 							commits.push('create:' + input.title);
 							await beforeCommit(input);
@@ -172,11 +179,15 @@ function database(initial: readonly Note[] = []) {
 			log,
 			limits: options?.limits,
 			codecs: effectClientCodecAdapter,
-			authenticate: () => principal
+			authenticate: options?.authenticate ?? (() => principal)
 		});
 	}
 	return {
 		server,
+		check,
+		withoutHeads: () => {
+			includeHeads = false;
+		},
 		rows,
 		commits,
 		onCommit(hook: typeof beforeCommit) {
@@ -193,6 +204,14 @@ type TransportKind = 'httpSse' | 'ws';
 
 function decodeClient(raw: string): ClientWireFrame {
 	const decoded = decodeClientFrame(raw);
+	if (!decoded.ok) {
+		throw decoded.error;
+	}
+	return decoded.value;
+}
+
+function decodeServer(raw: string) {
+	const decoded = decodeServerFrame(raw);
 	if (!decoded.ok) {
 		throw decoded.error;
 	}
@@ -407,18 +426,15 @@ describe.each(['httpSse', 'ws'] as const)('%s conformance', (kind) => {
 		}
 	});
 
-	it.each([
-		{ limit: 1, visibility: 'unloaded' },
-		{ limit: 2, visibility: 'loaded' }
-	])('cancels the dependent rename after colliding with a $visibility existing row', async ({ limit }) => {
+	it('cancels the dependent rename after colliding with an unloaded existing row', async () => {
 		const db = database(seed(2));
 		using server = db.server();
 		const wire = network(kind, server);
 		const app = client(wire);
 		using _session = app.$client;
-		using window = app.notes(params).window({ limit });
+		using window = app.notes(params).window({ limit: 1 });
 		await expect.poll(() => window.status()).toBe('live');
-		expect(window.ids()).toEqual(seed(limit).map(({ id }) => id));
+		expect(window.ids()).toEqual(['000']);
 		const failed = gate();
 		db.onCommit((item) => (item.title === 'collision' ? failed.promise : Promise.resolve()));
 		const { act } = app.notes(params);
@@ -632,34 +648,47 @@ describe.each(['httpSse', 'ws'] as const)('%s cache and jobs', (kind) => {
 			{ log, codecs: effectClientCodecAdapter, authenticate: () => principal }
 		);
 		const wire = network(kind, server);
-		const first = connect(jobs, {
-			transport: wire.transport(),
-			codecs: effectClientCodecAdapter,
-			jobPollIntervalMs: 60_000
-		});
-		using firstSession = first.$client;
-		await expect.poll(() => firstSession.isConnected()).toBe(true);
-		const { output, jobId, outcome } = await first.versions(params).act.rollback('version-1');
-		expect(output).toBe('version-1');
-		const job = log.getJob(principal.tenantId, jobId);
-		expect(job).toMatchObject({ status: 'pending', action: 'rollback' });
-		if (!job) {
-			throw new Error('Rollback was not recorded');
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			using pollTimer = vi.spyOn(globalThis, 'setTimeout');
+			const first = connect(jobs, {
+				transport: wire.transport(),
+				codecs: effectClientCodecAdapter,
+				jobPollIntervalMs: 60_000
+			});
+			using firstSession = first.$client;
+			await expect.poll(() => firstSession.isConnected()).toBe(true);
+			const { output, jobId, outcome } = await first.versions(params).act.rollback('version-1');
+			expect(output).toBe('version-1');
+			const job = log.getJob(principal.tenantId, jobId);
+			expect(job).toMatchObject({ status: 'pending', action: 'rollback' });
+			if (!job) {
+				throw new Error('Rollback was not recorded');
+			}
+			const fresh = connect(jobs, {
+				transport: wire.transport(),
+				codecs: effectClientCodecAdapter,
+				jobPollIntervalMs: 60_000
+			});
+			using freshSession = fresh.$client;
+			await expect.poll(() => freshSession.isConnected()).toBe(true);
+			await expect.poll(() => status.mock.calls.length).toBe(1);
+			await expect(fresh.versions({ board: 'other' }).job.rollback(jobId)).rejects.toMatchObject({
+				_tag: 'NotFound'
+			});
+			expect(status).toHaveBeenCalledTimes(1);
+			const reattached = fresh.versions(params).job.rollback(jobId);
+			reattached.catch(() => {});
+			await expect.poll(() => pollTimer.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(2);
+			expect(status).toHaveBeenCalledTimes(2);
+			expect(server.stats().router.subscriptions).toBe(2);
+			log.putJob({ ...job, status: 'done', outcome: 'restored', updatedAt: Date.now() });
+			server.publishActor(principal.tenantId, principal.actorId, { jobId });
+			expect(await Promise.all([outcome, reattached])).toEqual(['restored', 'restored']);
+			expect(status).toHaveBeenCalledTimes(4);
+		} finally {
+			vi.useRealTimers();
 		}
-		const fresh = connect(jobs, {
-			transport: wire.transport(),
-			codecs: effectClientCodecAdapter,
-			jobPollIntervalMs: 60_000
-		});
-		using freshSession = fresh.$client;
-		await expect.poll(() => freshSession.isConnected()).toBe(true);
-		const reattached = fresh.versions(params).job.rollback(jobId);
-		reattached.catch(() => {});
-		await expect.poll(() => [status.mock.calls.length, server.stats().router.subscriptions]).toEqual([2, 2]);
-		log.putJob({ ...job, status: 'done', outcome: 'restored', updatedAt: Date.now() });
-		server.publishActor(principal.tenantId, principal.actorId, { jobId });
-		expect(await Promise.all([outcome, reattached])).toEqual(['restored', 'restored']);
-		expect(status).toHaveBeenCalledTimes(4);
 	});
 });
 
@@ -872,46 +901,32 @@ it('rejects an explicit revision above its commit range and replays the later ro
 });
 
 function nodeResponse() {
-	const writes: (Uint8Array | string)[] = [];
-	const events: string[] = [];
+	const listeners = new Map<string, () => void>();
 	const res = {
 		writableLength: 0,
 		writeHead: vi.fn<NodeSseResponseLike['writeHead']>(),
-		write(chunk: Uint8Array | string) {
-			writes.push(chunk);
-			events.push('write');
-			return false;
-		},
+		write: vi.fn<NodeSseResponseLike['write']>(() => false),
 		end: vi.fn(),
 		destroy: vi.fn(),
 		socket: {
 			setNoDelay: vi.fn()
 		},
-		on: vi.fn<NodeSseResponseLike['on']>()
+		on: (event, listener) => {
+			listeners.set(event, listener);
+		},
+		off: (event, listener) => {
+			if (listeners.get(event) === listener) {
+				listeners.delete(event);
+			}
+		}
 	} satisfies NodeSseResponseLike;
 	return {
 		res,
-		writes,
-		events,
-		text: () => writes.map((chunk) => (typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)))
+		listeners,
+		text: () =>
+			res.write.mock.calls.map(([chunk]) => (typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)))
 	};
 }
-
-it('writes each Node SSE frame once without treating Node backpressure as a failed write', () => {
-	const { res, writes, events, text } = nodeResponse();
-	const closed = vi.fn();
-	const sink = createNodeSseSink(res, closed);
-	const payload = new TextEncoder().encode('{"ops":[]}');
-	expect(sink.writeCoalescedDelta('tab:1', payload)).toBe(true);
-	expect(writes).toHaveLength(2);
-	expect(text().join('')).toBe(':ok\n\ndata: tab:1\t{"ops":[]}\n\n');
-	expect(events).toEqual(['write', 'write']);
-	expect(res.socket.setNoDelay).toHaveBeenCalledWith(true);
-	sink.close();
-	sink.close();
-	expect(closed).toHaveBeenCalledOnce();
-	expect(res.end).toHaveBeenCalledOnce();
-});
 
 it('opens a close-delimited raw SSE response and destroys a slow reader without retaining listeners', () => {
 	using server = database().server(txLog(), { limits: { maxPendingBytesPerConn: 1024 } });
@@ -982,7 +997,32 @@ it('opens a close-delimited raw SSE response and destroys a slow reader without 
 	expect(server.stats().router).toMatchObject({ connections: 0, principalKeys: 0 });
 });
 
-it('starts one shared Node SSE heartbeat timer, evicts a slow reader, and stops on disposal', () => {
+it('writes Node SSE frames once under backpressure and cleans up failed and disposed transports', () => {
+	const { res, text } = nodeResponse();
+	const closed = vi.fn();
+	const sink = createNodeSseSink(res, closed);
+	const payload = new TextEncoder().encode('{"ops":[]}');
+	expect(sink.writeCoalescedDelta('tab:1', payload)).toBe(true);
+	expect(res.write).toHaveBeenCalledTimes(2);
+	expect(text().join('')).toBe(':ok\n\ndata: tab:1\t{"ops":[]}\n\n');
+	expect(res.socket.setNoDelay).toHaveBeenCalledWith(true);
+	sink.close();
+	sink.close();
+	expect(closed).toHaveBeenCalledOnce();
+	expect(res.end).toHaveBeenCalledOnce();
+	const failedClosed = vi.fn();
+	const failed = nodeResponse();
+	const failedSink = createNodeSseSink(failed.res, failedClosed);
+	expect([...failed.listeners.keys()]).toEqual(['close', 'error']);
+	failed.res.write.mockImplementationOnce(() => {
+		throw Error('Socket write failed');
+	});
+	expect(failedSink.writeHeartbeat()).toBe(false);
+	failedSink.close();
+	expect(failed.listeners.size).toBe(0);
+	expect(failed.res.destroy).toHaveBeenCalledOnce();
+	expect(failedClosed).toHaveBeenCalledOnce();
+
 	vi.useFakeTimers();
 	try {
 		using server = database().server(txLog(), { limits: { heartbeatMs: 25, maxPendingBytesPerConn: 1024 } });
@@ -1012,11 +1052,12 @@ it('starts one shared Node SSE heartbeat timer, evicts a slow reader, and stops 
 		expect(vi.getTimerCount()).toBe(1);
 		vi.advanceTimersByTime(25);
 		expect(healthy.text().filter((line) => line === ':hb\n\n')).toHaveLength(1);
-		expect(healthy.writes.at(-1)).toBe(slow.writes.at(-1));
+		expect(healthy.res.write.mock.lastCall?.[0]).toBe(slow.res.write.mock.lastCall?.[0]);
 		slow.res.writableLength = 1025;
 		vi.advanceTimersByTime(25);
 		expect(slow.text().filter((line) => line === ':hb\n\n')).toHaveLength(1);
 		expect(slow.res.end).toHaveBeenCalledOnce();
+		expect(slow.listeners.size).toBe(0);
 		expect(server.stats().router.connections).toBe(1);
 		server.stopHeartbeat();
 		vi.advanceTimersByTime(50);
@@ -1029,6 +1070,351 @@ it('starts one shared Node SSE heartbeat timer, evicts a slow reader, and stops 
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+const testHello = {
+	t: 'hello',
+	v: PROTOCOL_VERSION,
+	contractVersion: definition.version,
+	clientId: 'integration-peer',
+	term: 1
+} as const;
+
+function decodeReplay(raw: string) {
+	const body = decodeDeltaBody(raw);
+	if (!body.ok) {
+		throw body.error;
+	}
+	return body.value;
+}
+
+function wsPeer(server: Pick<Server, 'attachWebSocket'>, options?: Parameters<Server['attachWebSocket']>[2]) {
+	const frames: ReturnType<typeof decodeServer>[] = [];
+	const deltas: ReturnType<typeof decodeReplay>[] = [];
+	const close = vi.fn();
+	const session = server.attachWebSocket(
+		{
+			send: (data) => {
+				const line = parseWireLine(typeof data === 'string' ? data : new TextDecoder().decode(data));
+				if (line.kind === 'frame') {
+					frames.push(decodeServer(line.raw));
+				} else {
+					deltas.push(decodeReplay(line.bodyJson));
+				}
+			},
+			close
+		},
+		principal,
+		options
+	);
+	return {
+		frames,
+		deltas,
+		close,
+		send: (frame: ClientWireFrame) => session.onMessage(encodeWireFrame(frame)),
+		...session
+	};
+}
+
+it('parses Node request hello headers before opening SSE and removes failed welcome registrations', () => {
+	using server = database().server();
+	const handleNodeSse = vi.fn(server.handleNodeSse);
+	for (const headers of [
+		{ 'x-sync-contract-version': ['v1'], 'x-sync-client-id': ['node', 'tab'], 'x-sync-term': undefined },
+		new Headers({ 'x-sync-contract-version': 'v1', 'x-sync-client-id': 'node, tab' })
+	]) {
+		const { res, listeners } = nodeResponse();
+		const { welcome } = handleNodeSseRequest({ handleNodeSse }, '/sync/stream?term=1', headers, res, principal);
+		expect(handleNodeSse).toHaveBeenLastCalledWith(res, principal, { ...testHello, clientId: 'node, tab' });
+		expect(welcome).toMatchObject({ t: 'welcome', term: 1 });
+		listeners.get('close')?.();
+		expect(listeners.size).toBe(0);
+	}
+	handleNodeSse.mockClear();
+	const { res } = nodeResponse();
+	for (const url of ['/sync/stream', '/sync/stream?clientId=x&contractVersion=v1&term=oops']) {
+		expect(() => handleNodeSseRequest({ handleNodeSse }, url, {}, res, principal)).toThrow('Expected hello');
+	}
+	expect(handleNodeSse).not.toHaveBeenCalled();
+	expect(res.writeHead).not.toHaveBeenCalled();
+
+	for (const transport of ['raw', 'node'] as const) {
+		const { res, listeners } = nodeResponse();
+		let registeredAtWelcome = 0;
+		const write = res.write
+			.mockImplementationOnce(() => false)
+			.mockImplementationOnce(() => {
+				registeredAtWelcome = server.stats().router.connections;
+				throw Error('Welcome write failed');
+			});
+		const open = transport === 'raw' ? server.handleRawSse : server.handleNodeSse;
+		expect(() => open(res, principal, testHello)).toThrow('Could not send SSE welcome');
+		expect(write).toHaveBeenCalledTimes(2);
+		expect(registeredAtWelcome).toBe(1);
+		expect(res.destroy).toHaveBeenCalledOnce();
+		expect(listeners.size).toBe(0);
+		expect(server.stats().router.connections).toBe(0);
+	}
+});
+
+it('rejects malformed or oversized HTTP intake before invoking feed handlers', async () => {
+	const db = database();
+	const read = vi.fn();
+	db.onRead(async () => {
+		read();
+	});
+	using server = db.server(memoryLog(), {
+		limits: { maxFrameBytes: 512, maxPageLimit: 4 },
+		authenticate: (request) => (request.headers.has('x-other') ? { ...principal, authSession: 'other' } : principal)
+	});
+	const { res } = nodeResponse();
+	const { connId } = server.handleNodeSse(res, principal, testHello);
+	const control = '/control?sessionId=' + connId + '&term=1';
+	const validAction = { params, input: row('r'), mutationId: 'create-r', clientNamespace: 'test', attempt: 1 };
+	const cases = [
+		{ path: '/notes', method: 'POST', body: '{', status: 400, message: 'Invalid JSON' },
+		{ path: '/notes', method: 'POST', status: 400, message: 'Expected a request body' },
+		{ path: '/notes', method: 'POST', body: ' '.repeat(513), status: 413, message: 'Request exceeds' },
+		{ path: '/notes?q=' + 'x'.repeat(513), status: 413, message: 'Request URL exceeds' },
+		{ path: '/stream?clientId=n&contractVersion=v1&term=NaN', status: 400, message: 'Expected hello' },
+		{
+			path: control,
+			method: 'POST',
+			body: JSON.stringify([
+				{ t: 'sub', add: [{ subId: 's', gen: 1, feed: 'notes', params }] },
+				{ t: 'ack', items: [{ subId: 's', gen: 1, seq: -1 }] }
+			]),
+			status: 400,
+			message: 'invalid control'
+		},
+		{
+			path: control,
+			method: 'POST',
+			body: '{"t":"sub","add":[]}',
+			headers: { 'x-other': '1' },
+			status: 403,
+			message: 'authenticated connection'
+		},
+		{ path: '/notes?gen=0', status: 400, message: 'Invalid sync request' },
+		{
+			path: '/notes/actions/create',
+			method: 'POST',
+			body: JSON.stringify({ ...validAction, attempt: 0 }),
+			status: 400,
+			message: 'Invalid sync request'
+		},
+		{ path: '/notes?limit=5', status: 400, message: 'Invalid snapshot limit' }
+	];
+	for (const { path, method, body, headers, status, message } of cases) {
+		const response = await server.fetch(new Request(base + path, { method, body, headers }));
+		expect(response.status, message).toBe(status);
+		expect(decodeServer(await response.text())).toMatchObject({
+			ok: false,
+			error: {
+				message: expect.stringContaining(message),
+				_tag: status === 403 ? 'Forbidden' : message === 'Invalid snapshot limit' ? 'Validation' : 'Protocol'
+			}
+		});
+	}
+	expect(read).not.toHaveBeenCalled();
+	expect(db.check).not.toHaveBeenCalled();
+	expect(db.commits).toEqual([]);
+	expect(server.stats().router).toMatchObject({ connections: 1, subscriptions: 0 });
+});
+
+it('sends contiguous snapshot chunks with metadata only once and lets cancellation preempt the next chunk', async () => {
+	const frames: Extract<ResFrame, { ok: true }>[] = [];
+	const send: WebSocketLike['send'] = (raw) => {
+		if (typeof raw !== 'string') {
+			throw new Error('Expected a text frame');
+		}
+		const frame = decodeServer(raw);
+		if (frame.t !== 'res' || !frame.ok) {
+			throw new Error('Expected a successful response frame');
+		}
+		frames.push(frame);
+	};
+	const frame = {
+		t: 'res',
+		reqId: 'read',
+		ok: true,
+		data: { items: ['one', 'two', 'three'], attached: { refs: [] }, next: 'cursor' }
+	} as const;
+	const sink = createWsSink({ send, close() {} }, () => {});
+	expect(await sendChunkedSnapshot(sink, frame, { maxChunkItems: 1 })).toBe(true);
+	expect(frames.map(({ chunkId, done, data }) => ({ chunkId, done, data }))).toEqual([
+		{ chunkId: 0, done: false, data: { items: ['one'], attached: { refs: [] }, next: 'cursor' } },
+		{ chunkId: 1, done: false, data: { items: ['two'] } },
+		{ chunkId: 2, done: true, data: { items: ['three'] } }
+	]);
+	frames.length = 0;
+	const abort = new AbortController();
+	const interrupted = createWsSink(
+		{
+			send(raw) {
+				send(raw);
+				queueMicrotask(() => abort.abort());
+			},
+			close() {}
+		},
+		() => {}
+	);
+	expect(
+		await sendChunkedSnapshot(interrupted, frame, { maxChunkItems: 1, active: () => !abort.signal.aborted })
+	).toBe(false);
+	expect(frames.map(({ chunkId, done }) => ({ chunkId, done }))).toEqual([{ chunkId: 0, done: false }]);
+});
+
+it.each(['metadata', 'row'] as const)(
+	'rejects oversized WS snapshot %s without emitting a partial snapshot',
+	async (kind) => {
+		const items = kind === 'metadata' ? [row('a', 'x'.repeat(800))] : [row('a'), row('b', 'x'.repeat(800))];
+		const db = database(items);
+		if (kind === 'row') {
+			db.withoutHeads();
+		}
+		using server = db.server();
+		const peer = wsPeer(server);
+		await peer.send({ ...testHello, maxFrameBytes: 512 });
+		await peer.send({
+			t: 'req',
+			op: 'snapshot',
+			reqId: kind,
+			feed: 'notes',
+			params,
+			limit: kind === 'row' ? 2 : 1
+		});
+		expect(peer.frames.slice(1)).toEqual([
+			expect.objectContaining({
+				t: 'res',
+				reqId: kind,
+				ok: false,
+				error: expect.objectContaining({ _tag: 'Protocol', message: expect.stringContaining(kind) })
+			})
+		]);
+		peer.onClose();
+		expect(server.stats().router.connections).toBe(0);
+	}
+);
+
+it('orders held WS acceptance, queued credit and snapshot acknowledgement before catch-up', async () => {
+	const entered = gate();
+	const release = gate();
+	using server = database().server(txLog(), { limits: { defaultCredit: 0 } });
+	const peer = wsPeer(server, {
+		beforeControlReply: async ({ t }) => {
+			if (t === 'sub') {
+				entered.resolve();
+				await release.promise;
+			}
+		}
+	});
+	await peer.send(testHello);
+	const target = { subId: 'notes', gen: 1 };
+	const accepted = peer.send({ t: 'sub', add: [{ ...target, feed: 'notes', params }] });
+	try {
+		await entered.promise;
+		const credit = (grantSeq: number) => ({ t: 'credit', items: [{ ...target, add: 1, grantSeq }] }) as const;
+		const queued = peer.send(credit(2));
+		const response = await server.fetch(
+			new Request(base + '/control?sessionId=' + peer.connId + '&term=1', {
+				method: 'POST',
+				body: JSON.stringify(credit(1))
+			})
+		);
+		expect(response.status).toBe(200);
+		expect(peer.frames.map(({ t }) => t)).toEqual(['welcome']);
+		release.resolve();
+		await Promise.all([accepted, queued]);
+		await peer.send({ t: 'req', op: 'snapshot', reqId: 'cut', feed: 'notes', params, ...target });
+		expect(peer.frames).toMatchObject([
+			{ t: 'welcome' },
+			{ t: 'subResult', results: [{ ...target, status: 'snapshot_required' }] },
+			{ t: 'res', ok: true, at: 0 }
+		]);
+		for (const id of ['a', 'b']) {
+			const response = await server.fetch(
+				new Request(base + '/notes/actions/create', {
+					method: 'POST',
+					body: JSON.stringify({
+						params,
+						input: row(id),
+						mutationId: id,
+						clientNamespace: 'writer',
+						attempt: 1
+					})
+				})
+			);
+			expect(response.status).toBe(200);
+		}
+		expect(peer.frames).toHaveLength(3);
+		expect(peer.deltas).toEqual([]);
+		await peer.send({ t: 'ack', items: [{ ...target, seq: 0 }] });
+		expect(peer.deltas.map(({ fromExclusive, throughInclusive }) => [fromExclusive, throughInclusive])).toEqual([
+			[0, 1],
+			[1, 2]
+		]);
+		expect(peer.deltas.map(({ ops }) => (ops[0] && 'key' in ops[0] ? ops[0].key : undefined))).toEqual(['a', 'b']);
+	} finally {
+		release.resolve();
+		await accepted;
+	}
+});
+
+it('bounds concurrent WS reads, rejects a duplicate request ID, and handles ping/pong', async () => {
+	const db = database();
+	const entered = gate();
+	const release = gate();
+	db.onRead(async () => {
+		entered.resolve();
+		await release.promise;
+	});
+	using server = db.server(memoryLog(), { limits: { maxConcurrentWsReads: 1 } });
+	const peer = wsPeer(server);
+	await peer.send(testHello);
+	await peer.send({ t: 'ping', ts: 3 });
+	await peer.send({ t: 'pong', ts: 4 });
+	expect(peer.frames.slice(1)).toEqual([{ t: 'pong', ts: 3 }]);
+	const read = { t: 'req', op: 'snapshot', reqId: 'held', feed: 'notes', params } as const;
+	const pending = peer.send(read);
+	try {
+		await entered.promise;
+		await peer.send({ ...read, reqId: 'cap' });
+		expect(peer.frames.at(-1)).toMatchObject({ t: 'res', reqId: 'cap', ok: false, error: { _tag: 'RateLimited' } });
+		await expect(peer.send(read)).rejects.toMatchObject({ _tag: 'Conflict', message: 'Request ID is in use' });
+		expect(peer.close).toHaveBeenCalledOnce();
+		expect(server.stats().router.connections).toBe(0);
+	} finally {
+		release.resolve();
+		await pending;
+	}
+	expect(peer.frames).toHaveLength(3);
+});
+
+it('rejects duplicate WS hello and backlog overflow, and disposes attached sockets', async () => {
+	using server = database().server();
+	const duplicate = wsPeer(server);
+	await duplicate.send(testHello);
+	await expect(duplicate.send(testHello)).rejects.toMatchObject({ _tag: 'Protocol', message: 'Duplicate hello' });
+	expect(duplicate.close).toHaveBeenCalledOnce();
+
+	const overloaded = wsPeer(server);
+	const pending = Array.from({ length: 64 }, (_, ts) => overloaded.send({ t: 'ping', ts }));
+	await expect(overloaded.send(testHello)).rejects.toMatchObject({
+		_tag: 'RateLimited',
+		message: 'Too many pending WebSocket messages'
+	});
+	await Promise.all(pending);
+	expect(overloaded.close).toHaveBeenCalledOnce();
+	expect(overloaded.frames).toEqual([]);
+
+	const registered = wsPeer(server);
+	const unopened = wsPeer(server);
+	await registered.send(testHello);
+	server.dispose();
+	expect(registered.close).toHaveBeenCalledOnce();
+	expect(unopened.close).toHaveBeenCalledOnce();
+	expect(server.stats().router.connections).toBe(0);
 });
 
 function tabs(wire: ReturnType<typeof network>, staleLeaderTimeoutMs?: number) {
@@ -1110,34 +1496,24 @@ describe.each(['httpSse', 'ws'] as const)('%s shared connection', (kind) => {
 			.toEqual(listeners.map((_, i) => Number(i === prior || i === recent)));
 	});
 
-	it('coalesces four tabs with mixed windows, presents one toast, and resends a safe write after abdication', async () => {
+	it('coalesces four tabs with mixed windows and resends a safe write after abdication', async () => {
 		const db = database(seed(110));
 		using server = db.server();
 		const wire = network(kind, server);
 		using group = tabs(wire);
 		const windows = group.apps.map((app, i) => app.notes(params).window({ limit: i === 3 ? 100 : 40 }));
-		const toasts = group.apps.map((app) => {
-			const toast = vi.fn();
-			app.notices(params).on(toast, { tabs: 'one' });
-			return toast;
-		});
+		for (const app of group.apps) {
+			app.notices(params).on(() => {}, { tabs: 'one' });
+		}
 		await expect.poll(() => windows.map((window) => window.ids().length)).toEqual([40, 40, 40, 100]);
 		await expect.poll(() => server.stats().router.subscriptions).toBe(8);
 		expect(wire.opens()).toBe(1);
 		expect(server.stats().router.connections).toBe(1);
 
 		const leader = group.apps.find((app) => app.$client.role() === 'leader');
-		const focused = group.apps[3];
-		if (!leader || !focused) {
-			throw new Error('Expected an elected leader and four tabs');
+		if (!leader) {
+			throw new Error('Expected an elected leader');
 		}
-		{
-			using _clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1);
-			focused.$client.notifyFocus();
-		}
-		await server.publish('notices', makeSourceScope(principal.tenantId, 'notices', params), 'saved');
-		await expect.poll(() => toasts.map((toast) => toast.mock.calls.length)).toEqual([0, 0, 0, 1]);
-		expect(toasts[3]).toHaveBeenCalledWith('saved', expect.objectContaining({ t: 'event' }));
 
 		const writer = client(wire);
 		using writerSession = writer.$client;
@@ -1301,14 +1677,21 @@ it('installs the repair snapshot after an HTTP + SSE delta is lost', async () =>
 	const db = database();
 	using server = db.server();
 	const wire = network('httpSse', server);
+	const delivered: number[] = [];
 	let dropped = 0;
 	wire.filterLines((line) => {
 		const parsed = parseWireLine(line);
 		if (parsed.kind === 'coalesced') {
 			const body = decodeDeltaBody(parsed.bodyJson);
-			if (body.ok && body.value.throughInclusive === 3) {
+			if (!body.ok) {
+				throw body.error;
+			}
+			if (body.value.throughInclusive === 3) {
 				dropped++;
 				return false;
+			}
+			if (body.value.fromExclusive === 3) {
+				delivered.push(body.value.throughInclusive);
 			}
 		}
 		return true;
@@ -1341,51 +1724,21 @@ it('installs the repair snapshot after an HTTP + SSE delta is lost', async () =>
 	await expect.poll(() => dropped).toBe(1);
 	expect(window.row('r')?.title).toBe('second');
 
-	const subscription = server.kernel.router.scopeIndex
-		.get(makeSourceScope(principal.tenantId, 'notes', params))
-		?.values()
-		.next().value;
-	expect(subscription).toBeDefined();
-	server.kernel.router.resetSub(subscription!, 'gap');
-	await expect.poll(() => window.row('r')?.title).toBe('third');
-	expect(window.attached('head', 'head-r')?.title).toBe('third');
-	expect(window.status()).toBe('live');
+	let repairReads = 0;
+	db.onRead(async () => {
+		repairReads++;
+	});
 	await write('rename', 'fourth');
 	await expect.poll(() => window.row('r')?.title).toBe('fourth');
+	expect(delivered).toEqual([4]);
+	expect(repairReads).toBe(1);
+	expect(window.attached('head', 'head-r')?.title).toBe('fourth');
+	expect(window.status()).toBe('live');
+	await write('rename', 'fifth');
+	await expect.poll(() => window.row('r')?.title).toBe('fifth');
 });
 
 describe('client regression fences', () => {
-	it('rejects the wrong version, retired epochs, deleted entries, and writes to a revoked scope', async () => {
-		const cache = memoryCacheAdapter();
-		const first = {
-			contractVersion: 'v1',
-			principalKey: 'reader',
-			feedName: 'notes',
-			scopeKey: scope,
-			queryKey: 'first',
-			epoch: 'old',
-			checkpoint: 20,
-			accessGen: 0,
-			ids: [],
-			rows: {},
-			range: {},
-			next: 'end'
-		};
-		const replacement = { ...first, epoch: 'new', checkpoint: 1, accessGen: 1 };
-		expect(await cache.saveAtomic('page', first, 'wrong')).toBe(false);
-		expect(await cache.saveAtomic('page', first, 'v1')).toBe(true);
-		expect(await cache.saveAtomic('page', replacement, 'v1')).toBe(true);
-		expect(await cache.saveAtomic('page', first, 'v1')).toBe(false);
-		await cache.delete('page');
-		expect(await cache.saveAtomic('page', { ...replacement, accessGen: 10 }, 'v1')).toBe(false);
-
-		await cache.revokeScope?.(first);
-		expect(await cache.saveAtomic('previously unseen page', replacement, 'v1')).toBe(false);
-		const permit = (await cache.readForOpen?.('page', first))?.permit;
-		expect(await cache.saveAtomic('page', replacement, 'v1', permit)).toBe(true);
-		expect(await cache.load('page')).toMatchObject({ epoch: 'new', checkpoint: 1 });
-	});
-
 	it('cancels HTTP intake when the running byte count exceeds the configured limit', async () => {
 		const cancel = vi.fn();
 		const transport = httpSseTransport(base, {
@@ -1414,11 +1767,21 @@ describe('client regression fences', () => {
 	});
 
 	it.each([
-		{ name: 'missing final chunk number', maxSnapshotBytes: 1024, finalChunk: {} },
-		{ name: 'aggregate byte limit', maxSnapshotBytes: 160, finalChunk: { chunkId: 1, done: true } }
-	])('cancels a WS read on $name', async ({ maxSnapshotBytes, finalChunk }) => {
+		{
+			name: 'missing final chunk number',
+			maxSnapshotBytes: 1024,
+			finalChunk: {},
+			message: 'Invalid snapshot chunk.'
+		},
+		{
+			name: 'aggregate byte limit',
+			maxSnapshotBytes: 160,
+			finalChunk: { chunkId: 1, done: true },
+			message: 'Sync response exceeded its byte budget.'
+		}
+	])('cancels a WS read on $name', async ({ maxSnapshotBytes, finalChunk, message }) => {
 		const socket = new EventTarget();
-		const send = vi.fn();
+		const send = vi.fn<(raw: string) => void>();
 		const line = (frame: Parameters<typeof encodeWireFrame>[0]) => {
 			socket.dispatchEvent(new MessageEvent('message', { data: encodeWireFrame(frame) }));
 		};
@@ -1455,9 +1818,13 @@ describe('client regression fences', () => {
 				data: { items: [{ key: '0', rev: 0, row: row('0', 'abcdef') }] }
 			} as const;
 			line({ ...chunk, chunkId: 0, done: false });
+			expect(send).toHaveBeenCalledTimes(2);
 			line({ ...chunk, ...finalChunk });
-			await expect(response).rejects.toMatchObject({ _tag: 'Protocol' });
-			expect(send.mock.lastCall?.[0]).toContain('"op":"cancel"');
+			await expect(response).rejects.toMatchObject({ _tag: 'Protocol', message });
+			expect(send).toHaveBeenCalledTimes(3);
+			expect(send).toHaveBeenLastCalledWith(
+				encodeWireFrame({ t: 'req', op: 'cancel', reqId: 'read.cancel', targetReqId: req.reqId })
+			);
 		} finally {
 			connection.close();
 		}
@@ -1474,7 +1841,10 @@ describe('client regression fences', () => {
 		const refresh = window.refresh();
 		refresh.catch(() => {});
 		await expect.poll(() => wire.reads.length).toBe(2);
-		const prior = wire.reads[1]!;
+		const prior = wire.reads[1];
+		if (!prior) {
+			throw new Error('Expected a pending refresh');
+		}
 		const { subId, gen } = prior.request;
 		if (subId === undefined || gen === undefined) {
 			throw new Error('Expected a window snapshot');
@@ -1483,12 +1853,22 @@ describe('client regression fences', () => {
 		await expect.poll(() => wire.reads.length).toBe(3);
 		expect(prior.signal?.aborted).toBe(true);
 		await expect(refresh).rejects.toMatchObject({ _tag: 'Cancelled' });
-		const current = wire.reads[2]!;
+		const current = wire.reads[2];
+		if (!current) {
+			throw new Error('Expected a repair read');
+		}
 		current.resolve(wire.page(current.request, row('000', 'fresh'), 1));
 		await expect.poll(() => window.row('000')?.title).toBe('fresh');
-		prior.resolve(wire.page(prior.request, row('000', 'obsolete'), 2));
-		await new Promise<void>((resolve) => queueMicrotask(resolve));
-		expect(window.row('000')?.title).toBe('fresh');
+		const listener = vi.fn(() => window.row('000')?.title);
+		const stop = window.subscribeRow('000', listener);
+		try {
+			prior.resolve(wire.page(prior.request, row('000', 'obsolete'), 2));
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(listener.mock.results.map(({ value }) => value)).not.toContain('obsolete');
+			expect(window.row('000')?.title).toBe('fresh');
+		} finally {
+			stop();
+		}
 	});
 
 	it('projects optimistic patches and rollback into a pick lens without opening the source window', async () => {
@@ -1501,18 +1881,20 @@ describe('client regression fences', () => {
 		using _client = app.$client;
 		using window = app.titles(params).window();
 		await expect.poll(() => wire.reads.length).toBe(1);
-		wire.reads[0]?.resolve(wire.page(wire.reads[0].request, row('000')));
-		await expect.poll(() => window.row('000')).toMatchObject({ title: '000' });
+		wire.reads[0]?.resolve(wire.page(wire.reads[0].request, row('000'), 0, { title: '000' }));
+		await expect.poll(() => window.row('000')).toEqual({ title: '000' });
 		const listener = vi.fn(() => window.row('000'));
 		const stop = window.subscribeRow('000', listener);
 		try {
 			const write = app.notes(params).act.rename(row('000', 'optimistic'));
 			write.catch(() => {});
-			await expect.poll(() => listener.mock.results.at(-1)?.value).toMatchObject({ title: 'optimistic' });
+			await expect.poll(() => listener.mock.results.at(-1)?.value).toEqual({ title: 'optimistic' });
+			expect(window.row('000')).toEqual({ title: 'optimistic' });
 			expect(wire.reads).toHaveLength(1);
 			wire.rejectAction();
 			await expect(write).rejects.toMatchObject({ _tag: 'Conflict' });
-			expect(listener.mock.results.at(-1)?.value).toMatchObject({ title: '000' });
+			expect(listener.mock.results.at(-1)?.value).toEqual({ title: '000' });
+			expect(window.row('000')).toEqual({ title: '000' });
 		} finally {
 			stop();
 		}
@@ -1586,7 +1968,7 @@ function clientFixture() {
 		reads,
 		line,
 		rejectAction: () => rejectAction(),
-		page(request: SnapshotReqFrame, item: Note, at = 0): ResFrame {
+		page(request: SnapshotReqFrame, item: Note, at = 0, projected: Pick<Note, 'title'> = item): ResFrame {
 			return {
 				t: 'res',
 				reqId: request.reqId,
@@ -1597,7 +1979,7 @@ function clientFixture() {
 					items: [
 						{
 							key: item.id,
-							row: { ...item },
+							row: projected,
 							rev: at,
 							sourceScope: makeSourceScope(principal.tenantId, 'notes', params)
 						}

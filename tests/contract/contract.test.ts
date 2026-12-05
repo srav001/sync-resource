@@ -101,9 +101,13 @@ describe('contract builders', () => {
 		expect(notes.sort?.(draft)).toStrictEqual([4, 'n']);
 		expect(notes.match?.({ min: 4 }, draft)).toBe(true);
 		expect(notes.match?.({ min: 5 }, draft)).toBe(false);
-		expect(notes.attached?.labels.replay).toBe(false);
-		expect(Object.isFrozen(notes.attached)).toBe(true);
-		expect(Reflect.deleteProperty(notes.attached!, 'labels')).toBe(false);
+		const attachedCopy = notes.attached;
+		if (!attachedCopy) {
+			throw new Error('Expected attached labels');
+		}
+		expect(attachedCopy.labels.replay).toBe(false);
+		expect(Object.isFrozen(attachedCopy)).toBe(true);
+		expect(Reflect.deleteProperty(attachedCopy, 'labels')).toBe(false);
 		expect(Reflect.deleteProperty(attached, 'labels')).toBe(true);
 		expect(notes.attached?.labels.replay).toBe(false);
 		expect(notes.actions.add.keys?.({ board: 'b' }, draft)).toStrictEqual(['b', 'n']);
@@ -218,21 +222,30 @@ describe('contract builders', () => {
 		expect(definition).toMatchObject({ _kind: 'contract', version: 'manual' });
 		expect(definition.feeds).toStrictEqual(feeds);
 		expect(definition.feeds).not.toBe(feeds);
-		for (const [key, feed] of Object.entries(feeds)) {
-			expect(definition.feedByName.get(feed.name)).toStrictEqual({ key, feed });
-			expect(definition.feedByName.get(feed.name)?.feed).toBe(feed);
-		}
 		const index = definition.feedByName;
+		const entries = [
+			['notes-v3', { key: 'notes', feed: notes }],
+			['Settings_3', { key: 'settings', feed: settings }],
+			['titles', { key: 'projection', feed: projection }],
+			['notices', { key: 'notices', feed: notices }]
+		] as const;
+		for (const [name, { feed }] of entries) {
+			expect(index.get(name)?.feed).toBe(feed);
+		}
 		expect(Object.isFrozen(index)).toBe(true);
 		expect(index.size).toBe(4);
 		expect(index.has(notes.name)).toBe(true);
-		expect([...index.keys()]).toEqual(Object.values(feeds).map((feed) => feed.name));
-		expect([...index.values()].map(({ feed }) => feed)).toEqual(Object.values(feeds));
-		expect([...index.entries()]).toEqual([...index]);
+		expect([...index.keys()]).toEqual(entries.map(([name]) => name));
+		expect([...index.values()]).toStrictEqual(entries.map(([, entry]) => entry));
+		expect([...index.entries()]).toStrictEqual(entries);
+		expect([...index]).toStrictEqual(entries);
+		const visited: [string, NonNullable<ReturnType<typeof index.get>>][] = [];
 		index.forEach((entry, name, map) => {
 			expect(map).toBe(index);
 			expect(entry).toBe(index.get(name));
+			visited.push([name, entry]);
 		});
+		expect(visited).toStrictEqual(entries);
 		expect(Reflect.get(index, 'set')).toBeUndefined();
 		expect(Reflect.get(index, 'delete')).toBeUndefined();
 		expect(Reflect.get(index, 'clear')).toBeUndefined();
@@ -407,7 +420,7 @@ describe('codec adapters', () => {
 		await expect(asyncCodec.encode(input)).resolves.toBe(input);
 	});
 
-	it('reports unsupported and invalid schemas with the appropriate error tags', async () => {
+	it('rejects invalid schemas and validation results on sync and async paths', async () => {
 		for (const schema of [
 			null,
 			{},
@@ -434,21 +447,13 @@ describe('codec adapters', () => {
 				message: 'Schema validation failed'
 			});
 		}
-	});
 
-	it('rejects malformed Standard Schema results on both validation paths', async () => {
 		// @ts-expect-error Exercise a validator that violates the external Standard Schema contract.
 		const invalid = standard<string>(() => ({}));
 		const codec = standardCodecAdapter.compile(invalid);
 		expect(() => codec.decode('value')).toThrow('Invalid Standard Schema result');
-		const asyncSchema: StandardSchemaV1<string, string> = {
-			'~standard': {
-				version: 1,
-				vendor: 'contract tests',
-				// @ts-expect-error Exercise a validator that violates the external Standard Schema contract.
-				validate: () => Promise.resolve({ issues: [null] })
-			}
-		};
+		// @ts-expect-error Exercise a validator that violates the external Standard Schema contract.
+		const asyncSchema = standard<string, string>(() => Promise.resolve({ issues: [null] }));
 		await expect(standardCodecAdapter.compile(asyncSchema).encode('value')).rejects.toThrow(
 			'Invalid Standard Schema result'
 		);

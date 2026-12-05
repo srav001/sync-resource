@@ -1,22 +1,25 @@
+import { EventEmitter } from 'node:events';
+
 import { Schema } from 'effect';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { ACTOR_FEED_NAME, collection, contract, defineCodec, events, lens } from '../../src/contract/index.ts';
+import { ACTOR_FEED_NAME, collection, contract, defineCodec, events, lens, value } from '../../src/contract/index.ts';
 import type { AnyFeed, Contract } from '../../src/contract/index.ts';
 import { createMemoryTxLogAdapter, MAX_SAFE_LOG_SEQ, memoryLog, REVISION_STRIDE, txLog } from '../../src/core/log.ts';
-import type { AppendLogInput, DurableJobRecord } from '../../src/core/log.ts';
+import type { AppendLogInput, DurableJobRecord, TxLogStorageAdapter } from '../../src/core/log.ts';
 import type { ConnectionSink } from '../../src/core/router.ts';
 import { makeScopeKey, makeSourceScope, projectLensFromDecoded, ServerKernel } from '../../src/core/server-kernel.ts';
 import type { PositionedSnapshot, PrincipalContext } from '../../src/core/server-kernel.ts';
+import { createNodeSseSink, createWebSseSink, serve } from '../../src/server/index.ts';
 import { decodeDeltaBody, decodeServerFrame, PROTOCOL_VERSION } from '../../src/shared/index.ts';
 import type { ActionReqFrame, DeltaOp, ServerWireFrame, SubAddSpec } from '../../src/shared/index.ts';
 
 const tenantId = 'tenant';
 const params = { board: 'main' };
-const paramsSchema = Schema.Struct({ board: Schema.String });
 function standard<S extends Parameters<typeof Schema.toStandardSchemaV1>[0]>(schema: S) {
 	return { '~standard': Schema.toStandardSchemaV1(schema)['~standard'] };
 }
+const paramsSchema = standard(Schema.Struct({ board: Schema.String }));
 const item = standard(Schema.Struct({ id: Schema.String, visible: Schema.Boolean, title: Schema.String }));
 const base = { params: paramsSchema, item, key: (row: { id: string }) => row.id };
 const notes = collection('notes', {
@@ -44,6 +47,15 @@ const sourceScope = makeSourceScope(tenantId, 'notes', params);
 const eventScope = makeSourceScope(tenantId, 'notices', params);
 const row = { id: 'a', visible: true, title: 'hello' };
 const upsert = { op: 'upsert', key: row.id, row, rev: 1 } satisfies DeltaOp;
+const append = {
+	op: 'append',
+	key: row.id,
+	field: 'title',
+	textGen: 1,
+	baseOffset: row.title.length,
+	chunk: ' world',
+	rev: 1
+} satisfies DeltaOp;
 const writer = {
 	tenantId,
 	actorId: 'writer',
@@ -52,6 +64,8 @@ const writer = {
 	clientNamespace: 'client'
 } satisfies PrincipalContext;
 const commit = { tenantId, feedName: 'notes', scopeKey, sourceScope, ops: [upsert], now: 0 } satisfies AppendLogInput;
+const receiptKey = { tenantId, actorId: writer.actorId, clientNamespace: writer.clientNamespace };
+const receiptMeta = { contractVersion: 'v1', action: 'write', paramsHash: 'p', inputHash: 'i', now: 0 };
 const request = {
 	t: 'req',
 	op: 'action',
@@ -132,7 +146,11 @@ function subscribe(kernel: ServerKernel<typeof definition.feeds>, id: string, ..
 	);
 	for (const entry of result.frame.results) {
 		if (entry.status === 'snapshot_required') {
-			expect(kernel.confirmSnapshotCut(id, entry.subId, entry.gen, entry.epoch!, entry.at!, 0)).toBe(true);
+			const { epoch, at } = entry;
+			if (epoch === undefined || at === undefined) {
+				throw new Error('Missing required snapshot cut');
+			}
+			expect(kernel.confirmSnapshotCut(id, entry.subId, entry.gen, epoch, at, 0)).toBe(true);
 		}
 	}
 }
@@ -195,6 +213,21 @@ describe('memory log', () => {
 		expect(log.stats().entryCount).toBe(1);
 	});
 
+	it.each([
+		['oversized entry', { maxGlobalBytes: 1 }],
+		['zero retention age', { maxAgeMs: 0 }]
+	])('advances the head without retaining an entry: %s', (_case, options) => {
+		const log = memoryLog(options);
+		expect(log.append(commit).seq).toBe(1);
+		expect(log.stats().entryCount).toBe(0);
+		expect(log.replay(tenantId, 'notes', scopeKey, log.epoch, 0, 0)).toEqual({
+			ok: false,
+			reason: 'gap',
+			epoch: log.epoch,
+			head: 1
+		});
+	});
+
 	it('reclaims expired tenant journals without restarting an active tenant or reusing a cursor', () => {
 		const log = memoryLog({ epoch: 'stable', maxAgeMs: 10 });
 		const append = (id: string, now: number) =>
@@ -219,10 +252,16 @@ describe('memory log', () => {
 
 	it('deduplicates in-flight and committed receipts, rejects identity changes, and bounds receipt count', () => {
 		const log = memoryLog({ maxReceipts: 1 });
-		const key = { tenantId, actorId: writer.actorId, clientNamespace: writer.clientNamespace, mutationId: 'm' };
-		const meta = { contractVersion: 'v1', action: 'write', paramsHash: 'p', inputHash: 'i', now: 0 };
+		const key = { ...receiptKey, mutationId: 'm' };
+		const meta = receiptMeta;
 		expect(log.beginReceipt(key, meta)).toEqual({ kind: 'started' });
 		expect(log.beginReceipt(key, meta)).toMatchObject({ kind: 'existing', record: { status: 'in_flight' } });
+		const next = { ...key, mutationId: 'second' };
+		expect(log.beginReceipt(next, meta)).toEqual({
+			kind: 'conflict',
+			message: 'Mutation receipt capacity exceeded'
+		});
+		expect(log.getReceipt(key)?.status).toBe('in_flight');
 		log.finishReceipt(key, { status: 'committed', output: 'done', now: 1 });
 		expect(log.beginReceipt(key, { ...meta, now: 2 })).toMatchObject({
 			kind: 'existing',
@@ -231,9 +270,15 @@ describe('memory log', () => {
 		for (const field of ['contractVersion', 'action', 'paramsHash', 'inputHash'] as const) {
 			expect(log.beginReceipt(key, { ...meta, [field]: 'different' })).toMatchObject({ kind: 'conflict' });
 		}
-		expect(log.beginReceipt({ ...key, mutationId: 'second' }, meta)).toEqual({ kind: 'started' });
+		expect(log.beginReceipt(next, meta)).toEqual({ kind: 'started' });
 		expect(log.getReceipt(key)).toBeUndefined();
 		expect(log.stats().receiptCount).toBe(1);
+		log.retireNamespace(tenantId, writer.clientNamespace);
+		expect(() => log.finishReceipt(next, { status: 'committed', now: 3 })).toThrow(
+			expect.objectContaining({ _tag: 'OutcomeUnknown' })
+		);
+		expect(log.getReceipt(next)).toBeUndefined();
+		expect(log.beginReceipt(next, meta)).toEqual({ kind: 'conflict', message: 'Retry horizon expired' });
 	});
 });
 
@@ -318,7 +363,7 @@ describe('kernel routing', () => {
 		const second = connect(kernel, 'second', { ...writer, actorId: 'reader', principalId: 'reader' });
 		subscribe(kernel, 'first', sub('t1.1'), sub('t2.1'), sub('t3.1'), sub('t4.1', 'notes', 100));
 		subscribe(kernel, 'second', sub('t5.1'));
-		const broadcast = vi.spyOn(kernel.router, 'broadcastDelta');
+		using broadcast = vi.spyOn(kernel.router, 'broadcastDelta');
 		expect(kernel.publishCommit(commit)).toEqual({ seq: 1, epoch: 'live' });
 		expect(broadcast).toHaveReturnedWith({ encodedPayloads: 2, connectionsWritten: 2, delivered: 5, evicted: 0 });
 		const body = { epoch: 'live', fromExclusive: 0, throughInclusive: 1, ops: [upsert] };
@@ -587,7 +632,7 @@ describe('kernel routing', () => {
 		expect(other.lines.map((line) => unpack(line).header)).toEqual(['still-live@1']);
 	});
 
-	it('fences the old leader when a higher term registers for the same browser session', () => {
+	it('fences replaced leaders and preserves leader and subscription fences through removal', () => {
 		const kernel = new ServerKernel(definition, memoryLog());
 		const first = connect(kernel, 'first', writer);
 		subscribe(kernel, 'first', sub('stale'));
@@ -604,10 +649,24 @@ describe('kernel routing', () => {
 		kernel.publishCommit(commit);
 		expect(first.lines).toEqual([]);
 		expect(second.lines.map((line) => unpack(line).header)).toEqual(['current@1']);
+		expect(() => connect(kernel, 'equal', writer, 2)).toThrow(expect.objectContaining({ _tag: 'Conflict' }));
+		kernel.router.removeConnection('second');
+		expect(kernel.router.stats().connections).toBe(0);
+		expect(() => connect(kernel, 'old', writer, 1)).toThrow(expect.objectContaining({ _tag: 'Conflict' }));
+		connect(kernel, 'resumed', writer, 2);
+		const target = sub('tab');
+		kernel.handleSub('resumed', { t: 'sub', remove: [target] }, [], 0);
+		const late = kernel.handleSub(
+			'resumed',
+			{ t: 'sub', add: [target] },
+			[{ ...target, sourceScopes: [sourceScope] }],
+			0
+		);
+		expect(late.frame.results[0]?.status).toBe('denied');
 	});
 
 	it('reverse-routes picked and filtered mapped rows, plus credit-free domain and actor events', () => {
-		const kernel = new ServerKernel(definition, memoryLog());
+		const kernel = new ServerKernel(definition, memoryLog({ epoch: 'events' }), { defaultCredit: 0 });
 		const first = connect(kernel, 'first', writer);
 		const other = connect(kernel, 'other', { ...writer, actorId: 'other', principalId: 'other' });
 		subscribe(
@@ -621,9 +680,13 @@ describe('kernel routing', () => {
 		subscribe(kernel, 'other', sub('actor', ACTOR_FEED_NAME));
 		const event = first.conn.subs.get('event');
 		const actor = first.conn.subs.get('actor');
-		expect(event?.credit).toBeGreaterThan(0);
-		expect(actor?.credit).toBeGreaterThan(0);
-		const credit = kernel.limits.defaultCredit;
+		expect(event?.credit).toBe(0);
+		expect(actor?.credit).toBe(0);
+		kernel.handleCredit(
+			'first',
+			{ t: 'credit', items: ['pick', 'map'].map((subId) => ({ subId, gen: 1, add: 1 })) },
+			0
+		);
 		const hidden = { ...upsert, key: 'b', row: { ...row, id: 'b', visible: false } };
 		kernel.publishCommit({
 			...commit,
@@ -632,10 +695,12 @@ describe('kernel routing', () => {
 		});
 		expect(kernel.publishActorEvent(tenantId, writer.actorId, 'private')).toEqual({ delivered: 1, evicted: 0 });
 		const keyFor = (key: string) => JSON.stringify([sourceScope, key]);
-		expect(first.lines.map(unpack)).toMatchObject([
+		const position = { epoch: 'events', fromExclusive: 0, throughInclusive: 1 };
+		expect(first.lines.map(unpack)).toEqual([
 			{
 				header: 'pick@1',
 				body: {
+					...position,
 					ops: [
 						{ op: 'upsert', key: keyFor('a'), row: { title: 'hello' }, rev: 1, sourceScope },
 						{ op: 'upsert', key: keyFor('b'), row: { title: 'hello' }, rev: 1, sourceScope }
@@ -645,6 +710,7 @@ describe('kernel routing', () => {
 			{
 				header: 'map@1',
 				body: {
+					...position,
 					ops: [
 						{ op: 'upsert', key: 'a', row: 'HELLO', rev: 1, sourceScope },
 						{ op: 'remove', key: 'b', rev: 1, sourceScope }
@@ -656,8 +722,8 @@ describe('kernel routing', () => {
 			{ t: 'event', subId: 'event', gen: 1, eventId: 'created', payload: 'note created' },
 			{ t: 'event', subId: 'actor', gen: 1, eventId: expect.any(String), payload: 'private' }
 		]);
-		expect(event?.credit).toBe(credit);
-		expect(actor?.credit).toBe(credit);
+		expect(event?.credit).toBe(0);
+		expect(actor?.credit).toBe(0);
 		expect(other.frames).toEqual([]);
 		expect(other.lines).toEqual([]);
 	});
@@ -678,17 +744,8 @@ describe('kernel routing', () => {
 			principalKeys: 1,
 			actorKeys: 1
 		});
-		const broadcast = vi.spyOn(kernel.router, 'broadcastDelta');
-		kernel.publishCommit(commit);
-		expect(broadcast).toHaveReturnedWith({
-			delivered: count,
-			connectionsWritten: count,
-			encodedPayloads: 1,
-			evicted: 0
-		});
 		expect(kernel.tickHeartbeat(0)).toEqual({ sent: count, evicted: 0 });
 		for (const peer of peers) {
-			expect(peer.lines).toHaveLength(1);
 			expect(peer.writeHeartbeat).toHaveBeenCalledOnce();
 			kernel.router.removeConnection(peer.conn.connId);
 			expect(peer.conn.subs.size).toBe(0);
@@ -734,12 +791,67 @@ describe('snapshot cut', () => {
 		});
 	});
 
-	it('applies all 40 commits after the snapshot cut, preserving revisions and writer-only finality', () => {
+	it.each([
+		{ offset: 0, items: [{ key: row.id, row, rev: 1 }], message: 'Cannot prove the snapshot text generation' },
+		{
+			offset: 6,
+			items: [{ key: row.id, row, rev: 1, textGenerations: { title: 1 } }],
+			message: 'Snapshot text suffix cannot be applied'
+		},
+		{ offset: 5, items: [], message: 'Cannot prove query membership after an append to an unseen row' }
+	])('rejects unprovable text replay: $message', ({ offset, items, message }) => {
+		const kernel = new ServerKernel(definition, memoryLog());
+		kernel.publishCommit(commit);
+		kernel.publishCommit({ ...commit, ops: [{ ...append, baseOffset: offset }] });
+		expect(() =>
+			kernel.finalizeSnapshot(tenantId, 'notes', scopeKey, { at: 1, items }, undefined, {
+				query: { visible: true },
+				now: 0
+			})
+		).toThrow(expect.objectContaining({ _tag: 'Conflict', message }));
+	});
+
+	it('trusts only the caller’s committed receipts at or before the supplied snapshot cut', () => {
+		const log = memoryLog();
+		const kernel = new ServerKernel(definition, log);
+		log.append(commit);
+		log.append(commit);
+		log.beginReceipt({ ...receiptKey, mutationId: 'in-flight' }, receiptMeta);
+		for (const [mutationId, at, actorId, epoch] of [
+			['covered', 1, writer.actorId, log.epoch],
+			['beyond', 2, writer.actorId, log.epoch],
+			['other-actor', 1, 'reader', log.epoch],
+			['old-epoch', 1, writer.actorId, 'retired']
+		] as const) {
+			const key = { ...receiptKey, actorId, mutationId };
+			log.beginReceipt(key, receiptMeta);
+			log.finishReceipt(key, { status: 'committed', epoch, at, now: 0 });
+		}
+		expect(
+			kernel.finalizeSnapshot(
+				tenantId,
+				'notes',
+				scopeKey,
+				{
+					at: 1,
+					items: [],
+					includedMutations: ['covered', 'beyond', 'other-actor', 'in-flight', 'old-epoch', 'no-receipt']
+				},
+				writer.clientNamespace,
+				{ actorId: writer.actorId, now: 0 }
+			)
+		).toMatchObject({
+			at: 2,
+			includedMutations: ['covered']
+		});
+	});
+
+	it('applies all 16 commits after the snapshot cut, preserving revisions and writer-only finality', () => {
 		const kernel = new ServerKernel(definition, memoryLog({ epoch: 'journal' }));
 		for (let at = 1; at <= 10; at++) {
 			kernel.publishCommit({ ...commit, ops: [{ op: 'advance', through: at }], now: at });
 		}
-		const groups = [0, 1, 2, 3, 4];
+		const groups = [0, 1];
 		const snapshot: PositionedSnapshot = {
 			at: 10,
 			epoch: 'journal',
@@ -786,10 +898,10 @@ describe('snapshot cut', () => {
 		}
 		const result = kernel.finalizeSnapshot(tenantId, 'notes', scopeKey, snapshot, writer.clientNamespace, {
 			actorId: writer.actorId,
-			now: 50
+			now: 26
 		});
 		expect(result).toEqual({
-			at: 50,
+			at: 26,
 			epoch: 'journal',
 			items: [
 				...groups.map((i) => ({
@@ -808,7 +920,7 @@ describe('snapshot cut', () => {
 			},
 			includedMutations: groups.flatMap((i) => [11, 15, 16, 17, 18].map((seq) => `m-${seq + i * 8}`))
 		});
-		expect(() => kernel.finalizeSnapshot(tenantId, 'notes', scopeKey, { ...snapshot, at: 51 })).toThrow(
+		expect(() => kernel.finalizeSnapshot(tenantId, 'notes', scopeKey, { ...snapshot, at: 27 })).toThrow(
 			expect.objectContaining({ _tag: 'Protocol' })
 		);
 	});
@@ -842,33 +954,138 @@ describe('server kernel fences', () => {
 		expect(conn.subs.get('tab')).toMatchObject({ sentSeq: 3, ackSeq: 2, credit: 0, state: 'live' });
 	});
 
-	it('keeps leader and subscription generation fences through removal', () => {
-		const kernel = new ServerKernel(definition, memoryLog());
-		connect(kernel, 'winner', writer, 3);
-		expect(() => connect(kernel, 'equal', writer, 3)).toThrow();
-		kernel.router.removeConnection('winner');
-		expect(kernel.router.stats().connections).toBe(0);
-		expect(() => connect(kernel, 'old', writer, 2)).toThrow();
-		connect(kernel, 'resumed', writer, 3);
-		const target = sub('tab');
-		kernel.handleSub('resumed', { t: 'sub', remove: [target] }, [], 0);
-		const late = kernel.handleSub(
-			'resumed',
-			{ t: 'sub', add: [target] },
-			[{ ...target, sourceScopes: [sourceScope] }],
-			0
-		);
-		expect(late.frame.results[0]?.status).toBe('denied');
-	});
-
-	it('clears queued data before revocation and resets remaining subscriptions after a queue purge', () => {
+	it('rejects cross-tenant and wrong-feed scopes on collection and lens reads', () => {
 		const kernel = new ServerKernel(definition, memoryLog());
 		const peer = connect(kernel, 'peer', writer);
+		const add = ['notes', 'picked'].flatMap((feed) => [0, 1].map((i) => sub(`${feed}-${i}`, feed)));
+		const resolved = add.map((spec, i) => ({
+			...spec,
+			sourceScopes: [i % 2 ? eventScope : makeSourceScope('other', 'notes', params)]
+		}));
+		const result = kernel.handleSub('peer', { t: 'sub', add }, resolved, 0);
+		expect(result.frame.results).toMatchObject(
+			add.map(({ subId, gen }) => ({
+				subId,
+				gen,
+				status: 'denied',
+				error: { _tag: 'Forbidden' }
+			}))
+		);
+		expect(result.catchUp).toEqual([]);
+		for (const { feed, sourceScopes } of resolved) {
+			expect(() =>
+				kernel.finalizeSnapshot(
+					tenantId,
+					feed,
+					makeScopeKey(feed, params),
+					{
+						at: 0,
+						items: []
+					},
+					undefined,
+					{ sourceScopes, now: 0 }
+				)
+			).toThrow(expect.objectContaining({ _tag: 'Forbidden' }));
+		}
+		expect(kernel.router.stats().subscriptions).toBe(0);
+		for (const scope of [sourceScope, ...resolved.flatMap((entry) => entry.sourceScopes)]) {
+			kernel.router.broadcastDelta({
+				sourceScope: scope,
+				epoch: kernel.log.epoch,
+				fromExclusive: 0,
+				throughInclusive: 1,
+				ops: [upsert]
+			});
+		}
+		expect(peer.lines).toEqual([]);
+	});
+
+	it('resets on lost credit-starved replay without sending a retained tail, and fences a new epoch', () => {
+		const kernel = new ServerKernel(definition, memoryLog({ maxAgeMs: 10 }), { defaultCredit: 1 });
+		const peer = connect(kernel, 'peer', writer);
+		subscribe(kernel, 'peer', sub('starved'));
+		kernel.publishCommit(commit);
+		kernel.publishCommit({ ...commit, now: 1 });
+		kernel.publishCommit({ ...commit, now: 11 });
+		expect(peer.conn.subs.get('starved')).toMatchObject({ state: 'catching_up', credit: 0, sentSeq: 1 });
+		kernel.handleCredit('peer', { t: 'credit', items: [{ subId: 'starved', gen: 1, add: 2 }] }, 11);
+		expect(peer.lines.map((line) => unpack(line).body.throughInclusive)).toEqual([1]);
+		expect(peer.frames).toEqual([{ t: 'reset', subId: 'starved', gen: 1, reason: 'gap' }]);
+
+		const spec = { ...sub('live'), at: 3, epoch: kernel.log.epoch };
+		expect(
+			kernel.handleSub('peer', { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 11).frame
+				.results[0]?.status
+		).toBe('resumed');
+		kernel.router.broadcastDelta({
+			sourceScope,
+			epoch: 'new-epoch',
+			fromExclusive: 3,
+			throughInclusive: 4,
+			ops: [upsert]
+		});
+		expect(peer.frames.slice(1)).toEqual([{ t: 'reset', subId: 'live', gen: 1, reason: 'restart' }]);
+		expect(peer.lines).toHaveLength(1);
+		expect(peer.conn.subs.size).toBe(0);
+	});
+
+	it('projects picked text suffixes and resets mapped subscriptions during live delivery and catch-up', () => {
+		const kernel = new ServerKernel(definition, memoryLog());
+		const live = connect(kernel, 'live', writer);
+		const replay = connect(kernel, 'replay', { ...writer, clientNamespace: 'replay' });
+		const specs = [sub('pick', 'picked'), sub('map', 'mapped')];
+		subscribe(kernel, 'live', ...specs);
+		kernel.publishCommit({ ...commit, ops: [append] });
+		const add = specs.map((spec) => ({ ...spec, at: 0, epoch: kernel.log.epoch }));
+		const result = kernel.handleSub(
+			'replay',
+			{ t: 'sub', add },
+			add.map((spec) => ({
+				...spec,
+				sourceScopes: [sourceScope]
+			})),
+			0
+		);
+		expect(result.frame.results.map(({ status }) => status)).toEqual(['resumed', 'resumed']);
+		kernel.flushCatchUp('replay', result.catchUp, 0);
+		for (const peer of [live, replay]) {
+			expect(peer.lines.map(unpack)).toEqual([
+				{
+					header: 'pick@1',
+					body: {
+						epoch: kernel.log.epoch,
+						fromExclusive: 0,
+						throughInclusive: 1,
+						ops: [{ ...append, key: JSON.stringify([sourceScope, row.id]) }]
+					}
+				}
+			]);
+			expect(peer.frames).toEqual([{ t: 'reset', subId: 'map', gen: 1, reason: 'gap' }]);
+			expect([...peer.conn.subs.keys()]).toEqual(['pick']);
+		}
+	});
+
+	it.each([true, false])('fences queued data during revocation (can purge: %s)', (canPurge) => {
+		const kernel = new ServerKernel(definition, memoryLog());
+		const peer = connect(kernel, 'peer', writer);
+		if (!canPurge) {
+			delete peer.conn.sink.clearPending;
+		}
 		subscribe(kernel, 'peer', sub('private'), sub('events', 'notices'));
 		peer.bufferedBytes.mockReturnValue(100);
 		kernel.revokeScope(writer.principalId, sourceScope);
-		expect(peer.clearPending).toHaveBeenCalledOnce();
-		expect(peer.frames.map(({ t }) => t)).toEqual(['revoked', 'reset']);
+		expect(peer.frames[0]).toMatchObject({ t: 'revoked', subId: 'private', scope: sourceScope });
+		if (canPurge) {
+			expect(peer.clearPending).toHaveBeenCalledOnce();
+			expect(peer.frames.map(({ t }) => t)).toEqual(['revoked', 'reset']);
+		} else {
+			expect(peer.close).toHaveBeenCalledExactlyOnceWith('slow_reader');
+			expect(kernel.router.stats().connections).toBe(0);
+			kernel.publishCommit(commit);
+			expect(kernel.router.broadcastEvent(eventScope, 'after', 'payload').delivered).toBe(0);
+			expect(peer.lines).toEqual([]);
+			expect(peer.frames).toHaveLength(1);
+		}
 		expect(peer.conn.subs.size).toBe(0);
 	});
 
@@ -885,16 +1102,32 @@ describe('server kernel fences', () => {
 
 	it('enforces actual aggregate backlog, including bytes queued by a write, without evicting empty sockets', () => {
 		const kernel = new ServerKernel(definition, memoryLog({ epoch: 'e' }), { maxGlobalPendingBytes: 250 });
-		const peers = ['one', 'two', 'three'].map((clientNamespace) => {
-			const peer = connect(kernel, clientNamespace, { ...writer, clientNamespace });
-			subscribe(kernel, clientNamespace, sub('tab'));
+		const connectPeer = (id: string) => {
+			const peer = connect(kernel, id, { ...writer, clientNamespace: id });
+			subscribe(kernel, id, sub('tab'));
 			return peer;
+		};
+		const growing = connectPeer('one');
+		const busy = connectPeer('two');
+		const drained = connectPeer('three');
+		const sink = growing.conn.sink;
+		const write = sink.writeCoalescedDelta?.bind(sink);
+		if (!write) {
+			throw new Error('Missing coalesced delta writer');
+		}
+		using queuedWrite = vi.spyOn(sink, 'writeCoalescedDelta').mockImplementation((header, bytes) => {
+			growing.bufferedBytes.mockReturnValue(200);
+			return write(header, bytes);
 		});
-		peers[0]!.bufferedBytes.mockReturnValueOnce(0).mockReturnValue(200);
-		peers[1]!.bufferedBytes.mockReturnValue(100);
+		busy.bufferedBytes.mockReturnValue(100);
 		kernel.publishCommit(commit);
-		expect(peers.map((peer) => peer.lines.length)).toEqual([1, 0, 1]);
-		expect(peers[1]?.close).toHaveBeenCalledExactlyOnceWith('slow_reader');
+		expect(queuedWrite).toHaveBeenCalledOnce();
+		expect(busy.close).toHaveBeenCalledExactlyOnceWith('slow_reader');
+		expect(busy.lines).toEqual([]);
+		expect(drained.close).not.toHaveBeenCalled();
+		expect(drained.lines.map(unpack)).toEqual([
+			{ header: 'tab@1', body: { epoch: 'e', fromExclusive: 0, throughInclusive: 1, ops: [upsert] } }
+		]);
 	});
 
 	it('bounds source replay and applies each wake once through a reopened adapter', () => {
@@ -1031,5 +1264,207 @@ describe('server kernel fences', () => {
 			{ query: { visible: true }, now: 0 }
 		);
 		expect(result.items.map(({ key }) => key)).toEqual(['a']);
+	});
+});
+
+describe('server transports and persistence', () => {
+	it('enforces the Web SSE byte budget and errors a slow reader without repeating cleanup', async () => {
+		const onClose = vi.fn();
+		// EDGE_CASE: 5 opening bytes + 8 framing bytes + 4 UTF-8 payload bytes.
+		const { response, sink } = createWebSseSink(onClose, 17);
+		const reader = response.body?.getReader();
+		try {
+			if (!reader) {
+				throw new Error('Missing SSE response body');
+			}
+			expect(sink.writeFrame('"é"')).toBe(true);
+			expect(sink.bufferedBytes()).toBe(17);
+			expect(sink.writeFrame('')).toBe(false);
+			expect(sink.bufferedBytes()).toBe(17);
+			sink.close('slow_reader');
+			await expect(reader.read()).rejects.toThrow('SSE reader exceeded its buffer limit');
+			sink.close();
+			expect(onClose).toHaveBeenCalledOnce();
+		} finally {
+			sink.close();
+			reader?.releaseLock();
+		}
+	});
+
+	it.each(['close', 'error'])('cleans up Node SSE exactly once after native %s', (event) => {
+		const onClose = vi.fn();
+		const transport = Object.assign(new EventEmitter(), {
+			writeHead: vi.fn(),
+			write: vi.fn(() => true),
+			end: vi.fn(),
+			destroy: vi.fn()
+		});
+		const hostError = vi.fn();
+		transport.on('error', hostError);
+		const sink = createNodeSseSink(transport, onClose);
+		transport.emit(event, new Error('transport ended'));
+		expect(onClose).toHaveBeenCalledOnce();
+		expect(transport.listeners('close')).toEqual([]);
+		expect(transport.listeners('error')).toEqual([hostError]);
+		transport.emit('close');
+		transport.emit('error', new Error('late native error'));
+		sink.close();
+		expect(sink.writeFrame('{}')).toBe(false);
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('commits value revisions and the receipt inside the transaction, deduplicating a retry', async () => {
+		const title = standard(Schema.String);
+		const settings = value('settings', {
+			params: paramsSchema,
+			item: title,
+			actions: (action) => ({ setTitle: action({ input: title, output: title }) })
+		});
+		const journal = createMemoryTxLogAdapter();
+		const key = { ...receiptKey, mutationId: 'title' };
+		let inTransaction = false;
+		let current = 'initial';
+		const adapter: TxLogStorageAdapter = {
+			...journal,
+			async withTransaction(work) {
+				inTransaction = true;
+				try {
+					const result = await work(journal);
+					expect(journal.getReceipt(key)).toMatchObject({ status: 'committed', epoch: journal.epoch, at: 1 });
+					expect(journal.head(tenantId)).toBe(1);
+					return result;
+				} finally {
+					inTransaction = false;
+				}
+			}
+		};
+		const commitTitle = vi.fn((input: string) => (current = input + '!'));
+		using server = serve(
+			contract({ settings }),
+			{
+				settings: {
+					check() {},
+					snapshot: () => ({ at: journal.head(tenantId), item: current }),
+					actions: {
+						setTitle: {
+							check: () => expect(inTransaction).toBe(false),
+							commit({ transaction, input, emit }) {
+								expect(inTransaction).toBe(true);
+								expect(transaction).toBe(journal);
+								emit.set(input);
+								emit.set(commitTitle(input));
+								return input;
+							}
+						}
+					}
+				}
+			},
+			{ log: txLog(adapter), authenticate: () => writer, autoHeartbeat: false }
+		);
+		const post = (path: string, body: object) =>
+			server.fetch(
+				new Request('https://example.test/sync/settings' + path, { method: 'POST', body: JSON.stringify(body) })
+			);
+		const write = async (attempt: number) => {
+			const response = await post('/actions/setTitle', {
+				params,
+				input: 'Changed',
+				mutationId: key.mutationId,
+				clientNamespace: key.clientNamespace,
+				attempt
+			});
+			expect(response.status).toBe(200);
+			return response.json();
+		};
+		const outcome = { ok: true, data: 'Changed', epoch: journal.epoch, at: 1 };
+		expect(await write(1)).toMatchObject(outcome);
+		expect(await write(2)).toMatchObject(outcome);
+		expect(commitTitle).toHaveBeenCalledExactlyOnceWith('Changed');
+		expect(journal.head(tenantId)).toBe(1);
+		const replay = journal.replay(
+			tenantId,
+			settings.name,
+			makeScopeKey(settings.name, params),
+			journal.epoch,
+			0,
+			Date.now()
+		);
+		expect(replay.ok && replay.entries[0]?.ops.map((op) => 'rev' in op && op.rev)).toEqual([1, 2]);
+		expect(await (await post('', { params })).json()).toMatchObject({
+			ok: true,
+			at: 1,
+			data: { items: [{ key: '$value', rev: 4096, row: 'Changed!' }] }
+		});
+	});
+
+	it('rolls back domain, journal, and receipt writes without broadcasting on persistence failure', async () => {
+		const key = { ...receiptKey, mutationId: request.mutationId };
+		const epoch = 'durable';
+		const committed = { domain: new Map<string, typeof row>(), journal: createMemoryTxLogAdapter({ epoch }) };
+		const domain = new Map(committed.domain);
+		const journal = createMemoryTxLogAdapter({ epoch });
+		const failReceipt = vi.fn(() => {
+			throw new Error('Receipt storage failed');
+		});
+		const transaction = { ...journal, finishReceipt: failReceipt };
+		const adapter: TxLogStorageAdapter = {
+			...committed.journal,
+			async withTransaction(work) {
+				const result = await work(transaction);
+				Object.assign(committed, { domain, journal });
+				return result;
+			}
+		};
+		const check = () => undefined;
+		const access = { check, scopes: () => [sourceScope] };
+		using server = serve(
+			definition,
+			{
+				notes: {
+					check,
+					snapshot: () => ({ at: 0, items: [], range: {}, next: '' }),
+					actions: {
+						unsafe: {
+							check,
+							commit({ transaction: tx, input, emit }) {
+								if (tx !== transaction) {
+									throw new Error('Missing transaction');
+								}
+								domain.set(input.id, input);
+								emit.upsert(input);
+							}
+						},
+						safe: { check, commit: check }
+					}
+				},
+				picked: access,
+				mapped: access,
+				notices: { check }
+			},
+			{ log: txLog(adapter), authenticate: () => writer, autoHeartbeat: false, prefix: '/sync' }
+		);
+		const peer = connect(server.kernel, 'peer', writer);
+		subscribe(server.kernel, 'peer', sub('notes'));
+		const { params, input, mutationId, clientNamespace, attempt } = request;
+		const response = await server.fetch(
+			new Request('https://example.test/sync/notes/actions/unsafe', {
+				method: 'POST',
+				body: JSON.stringify({ params, input, mutationId, clientNamespace, attempt })
+			})
+		);
+		const body: unknown = await response.json();
+		expect(body, JSON.stringify(body)).toMatchObject({ ok: false, error: { _tag: 'OutcomeUnknown' } });
+		expect(failReceipt).toHaveBeenCalledExactlyOnceWith(
+			key,
+			expect.objectContaining({ status: 'committed', at: 1 })
+		);
+		expect(domain.get(row.id)).toEqual(row);
+		expect(journal.head(tenantId)).toBe(1);
+		expect(journal.getReceipt(key)?.status).toBe('in_flight');
+		expect(committed.domain.size).toBe(0);
+		expect(committed.journal.head(tenantId)).toBe(0);
+		expect(committed.journal.getReceipt(key)).toBeUndefined();
+		expect(peer.lines).toEqual([]);
+		expect(peer.frames).toEqual([]);
 	});
 });

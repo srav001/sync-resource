@@ -1,5 +1,5 @@
 import { Context, DateTime, Deferred, Effect, Exit, Fiber, Schema, Stream } from 'effect';
-import { createEffect, createRoot } from 'solid-js';
+import { createMemo, createRoot } from 'solid-js';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import { connect, httpSseTransport } from '../../src/client/core.ts';
@@ -12,23 +12,34 @@ import {
 	windowIdsStream
 } from '../../src/client/effect.ts';
 import { useEvents, useValue, useWindow } from '../../src/client/solid.ts';
-import { collection, contract, events, lens, value } from '../../src/contract/index.ts';
-import { serveEffect, serveEffectScoped } from '../../src/server/effect.ts';
-import type { ServerImplEffect } from '../../src/server/effect.ts';
+import { ACTOR_FEED_NAME, collection, contract, defineCodec, events, lens, value } from '../../src/contract/index.ts';
+import type { CodecAdapter } from '../../src/contract/index.ts';
+import {
+	decodeWithEffect,
+	effectCodecAdapter,
+	encodeWithEffect,
+	serveEffect,
+	serveEffectScoped
+} from '../../src/server/effect.ts';
+import type { EffectSyncServer, ServerImplEffect } from '../../src/server/effect.ts';
 import {
 	createMemoryTxLogAdapter,
-	createNodeSseSink,
-	createWsSink,
-	sendChunkedSnapshot,
 	makeScopeKey,
 	makeSourceScope,
 	memoryLog,
 	serve,
 	txLog
 } from '../../src/server/index.ts';
-import type { NodeSseResponseLike, TxLogStorageAdapter, WebSocketLike } from '../../src/server/index.ts';
-import { decodeServerFrame, syncError } from '../../src/shared/index.ts';
-import type { DeltaOp, JsonValue, ServerWireFrame } from '../../src/shared/index.ts';
+import type { TxLogStorageAdapter } from '../../src/server/index.ts';
+import {
+	decodeDeltaBody,
+	decodeServerFrame,
+	encodeWireFrame,
+	parseWireLine,
+	PROTOCOL_VERSION,
+	syncError
+} from '../../src/shared/index.ts';
+import type { ClientWireFrame, DeltaBody, DeltaOp, JsonValue, ServerWireFrame } from '../../src/shared/index.ts';
 
 // EDGE_CASE: Node resolves Solid's nonreactive SSR entry by default. Both imports must use the same real reactive entry.
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
@@ -51,6 +62,38 @@ function wireResponse(raw: string): ServerWireFrame {
 		throw decoded.error;
 	}
 	return decoded.value;
+}
+
+async function observeTaskDeltas(
+	server: Pick<EffectSyncServer<typeof effectContract.feeds>, 'attachWebSocket'>,
+	epoch: string,
+	observe: (delta: DeltaBody) => void
+) {
+	const socket = server.attachWebSocket(
+		{
+			send(raw) {
+				const line = parseWireLine(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
+				if (line.kind === 'coalesced') {
+					const body = decodeDeltaBody(line.bodyJson);
+					if (!body.ok) {
+						throw body.error;
+					}
+					observe(body.value);
+				}
+			},
+			close() {}
+		},
+		principal
+	);
+	const send = (frame: ClientWireFrame) => socket.onMessage(encodeWireFrame(frame));
+	await send({
+		t: 'hello',
+		v: PROTOCOL_VERSION,
+		contractVersion: effectContract.version,
+		clientId: 'observer',
+		term: 1
+	});
+	await send({ t: 'sub', add: [{ subId: 'tasks', gen: 1, feed: 'tasks', params, epoch, at: 0 }] });
 }
 
 class TenantClock extends Context.Service<TenantClock, { now: DateTime.Utc; caller?: number }>()('TenantClock') {}
@@ -189,150 +232,117 @@ describe('native Effect server and client', () => {
 		expect((await Effect.runPromise(server.handleRequestEffect(post('/tasks', { params })))).status).toBe(503);
 	});
 
-	it('replays a filtered snapshot with decoded Effect-schema queries and rows', async () => {
-		const filtered = collection('filtered', {
-			params: board,
-			item: taskRow,
-			key: (row) => row.id,
-			query: timestamp,
-			match: (cut, row) => DateTime.toEpochMillis(row.due) >= DateTime.toEpochMillis(cut)
-		});
-		const log = memoryLog();
-		const scopeKey = makeScopeKey(filtered.name, params);
-		const server = Effect.runSync(
-			serveEffect(
-				contract({ filtered }),
-				{
-					filtered: {
-						actions: {},
-						check: () => Effect.void,
-						snapshot: () =>
-							Effect.sync(() => {
-								log.append({
-									tenantId: principal.tenantId,
-									feedName: filtered.name,
-									scopeKey,
-									sourceScope: makeSourceScope(principal.tenantId, filtered.name, params),
-									ops: [
-										{
-											op: 'upsert',
-											key: 'early',
-											rev: 1,
-											row: { id: 'early', due: DateTime.formatIso(startupTime) }
-										},
-										{
-											op: 'upsert',
-											key: 'late',
-											rev: 1,
-											row: { id: 'late', due: DateTime.formatIso(due) }
-										}
-									],
-									now: Date.now()
-								});
-								return { at: 0, items: [], range: {}, next: 'end' };
-							})
+	it.each([
+		{ driver: 'Effect schema', native: true, promise: false },
+		{ driver: 'Promise Standard Schema', native: false, promise: true },
+		{ driver: 'Effect Standard Schema', native: false, promise: false }
+	] as const)('replays filtered snapshots with $driver', async ({ native, promise }) => {
+		function asyncStandard<S extends Parameters<typeof Schema.toStandardSchemaV1>[0]>(schema: S) {
+			const standard = Schema.toStandardSchemaV1(schema)['~standard'];
+			return {
+				'~standard': {
+					...standard,
+					async validate(value: JsonValue) {
+						return standard.validate(value);
 					}
-				},
-				{ log, authenticate: () => Effect.succeed(principal) }
-			)
-		);
-		try {
-			const response = await server.fetch(post('/filtered', { params, query: DateTime.formatIso(requestTime) }));
+				}
+			};
+		}
+		const item = Schema.Struct({ id: Schema.String, text: Schema.String, due: timestamp });
+		const parameters = native ? board : asyncStandard(board);
+		const rowCodec = native ? item : asyncStandard(item);
+		const query = native ? timestamp : asyncStandard(timestamp);
+		const filtered = collection<'filtered', typeof parameters, typeof rowCodec, typeof query>('filtered', {
+			params: parameters,
+			item: rowCodec,
+			key: (row) => row.id,
+			query,
+			match: (cut, row) => row.text === 'match' && DateTime.toEpochMillis(row.due) >= DateTime.toEpochMillis(cut)
+		});
+		const definition = contract({ filtered });
+		const log = memoryLog();
+		const late = DateTime.formatIso(due);
+		const snapshot = () => {
+			log.append({
+				tenantId: principal.tenantId,
+				feedName: filtered.name,
+				scopeKey: makeScopeKey(filtered.name, params),
+				sourceScope: makeSourceScope(principal.tenantId, filtered.name, params),
+				ops: [
+					{ op: 'upsert', key: 'leaves', row: { id: 'leaves', text: 'match', due: late }, rev: 1 },
+					{
+						op: 'append',
+						key: 'leaves',
+						field: 'text',
+						textGen: 1,
+						baseOffset: 5,
+						chunk: ' no longer',
+						rev: 2
+					},
+					{ op: 'upsert', key: 'stays', row: { id: 'stays', text: 'match', due: late }, rev: 3 },
+					{
+						op: 'upsert',
+						key: 'early',
+						row: { id: 'early', text: 'match', due: DateTime.formatIso(startupTime) },
+						rev: 4
+					},
+					{ op: 'upsert', key: 'excluded', row: { id: 'excluded', text: 'other', due: late }, rev: 5 }
+				],
+				now: Date.now()
+			});
+			return { at: 0, items: [], range: {}, next: 'end' };
+		};
+		const request = post('/filtered', { params, query: DateTime.formatIso(requestTime) });
+		const check = async (response: Response) => {
 			expect(response.status).toBe(200);
 			expect(wireResponse(await response.text())).toMatchObject({
 				ok: true,
 				at: 1,
-				data: { items: [{ key: 'late', rev: 1, row: { id: 'late', due: DateTime.formatIso(due) } }] }
+				data: { items: [{ key: 'stays', rev: 3, row: { id: 'stays', text: 'match', due: late } }] }
 			});
-		} finally {
-			await Effect.runPromise(server.dispose());
+		};
+		if (promise) {
+			using server = serve(
+				definition,
+				{ filtered: { check() {}, actions: {}, snapshot } },
+				{ log, authenticate: () => principal }
+			);
+			await check(await server.fetch(request));
+		} else {
+			await Effect.runPromise(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const server = yield* serveEffectScoped(
+							definition,
+							{
+								filtered: {
+									check: () => Effect.void,
+									actions: {},
+									snapshot: ({ query }) =>
+										DateTime.toEpochMillis(query) === DateTime.toEpochMillis(due)
+											? Effect.fail(syncError('Forbidden', 'Query denied'))
+											: Effect.sync(snapshot)
+								}
+							},
+							{ log, authenticate: () => Effect.succeed(principal) }
+						);
+						yield* Effect.promise(async () => {
+							for (let i = 0; i < (native ? 2 : 0); i++) {
+								const denied = await server.fetch(post('/filtered', { params, query: late }));
+								expect(denied.status).toBe(403);
+								expect(wireResponse(await denied.text())).toMatchObject({
+									ok: false,
+									error: { _tag: 'Forbidden', message: 'Query denied' }
+								});
+								expect(log.head(principal.tenantId)).toBe(0);
+							}
+							await check(await server.fetch(request));
+						});
+					})
+				)
+			);
 		}
 	});
-
-	it.each(['Promise', 'Effect'] as const)(
-		'replays filtered snapshots with async Standard Schema in the %s driver',
-		async (driver) => {
-			function asyncStandard<S extends Parameters<typeof Schema.toStandardSchemaV1>[0]>(schema: S) {
-				const standard = Schema.toStandardSchemaV1(schema)['~standard'];
-				return {
-					'~standard': {
-						...standard,
-						async validate(value: JsonValue) {
-							return standard.validate(value);
-						}
-					}
-				};
-			}
-			const filtered = collection('filtered', {
-				params: asyncStandard(board),
-				item: asyncStandard(textRow),
-				key: (row) => row.id,
-				query: asyncStandard(Schema.String),
-				match: (query, row) => row.text === query
-			});
-			const definition = contract({ filtered });
-			const log = memoryLog();
-			const snapshot = () => {
-				log.append({
-					tenantId: principal.tenantId,
-					feedName: filtered.name,
-					scopeKey: makeScopeKey(filtered.name, params),
-					sourceScope: makeSourceScope(principal.tenantId, filtered.name, params),
-					ops: [
-						{ op: 'upsert', key: 'leaves', row: { id: 'leaves', text: 'match' }, rev: 1 },
-						{
-							op: 'append',
-							key: 'leaves',
-							field: 'text',
-							textGen: 1,
-							baseOffset: 5,
-							chunk: ' no longer',
-							rev: 2
-						},
-						{ op: 'upsert', key: 'stays', row: { id: 'stays', text: 'match' }, rev: 3 },
-						{ op: 'upsert', key: 'excluded', row: { id: 'excluded', text: 'other' }, rev: 4 }
-					],
-					now: Date.now()
-				});
-				return { at: 0, items: [], range: {}, next: 'end' };
-			};
-			const request = post('/filtered', { params, query: 'match' });
-			const check = async (response: Response) => {
-				expect(response.status).toBe(200);
-				expect(wireResponse(await response.text())).toMatchObject({
-					ok: true,
-					at: 1,
-					data: { items: [{ key: 'stays', rev: 3, row: { id: 'stays', text: 'match' } }] }
-				});
-			};
-			if (driver === 'Promise') {
-				using server = serve(
-					definition,
-					{ filtered: { check() {}, actions: {}, snapshot } },
-					{
-						log,
-						authenticate: () => principal
-					}
-				);
-				await check(await server.fetch(request));
-			} else {
-				const server = Effect.runSync(
-					serveEffect(
-						definition,
-						{
-							filtered: { check: () => Effect.void, actions: {}, snapshot: () => Effect.sync(snapshot) }
-						},
-						{ log, authenticate: () => Effect.succeed(principal) }
-					)
-				);
-				try {
-					await check(await server.fetch(request));
-				} finally {
-					await Effect.runPromise(server.dispose());
-				}
-			}
-		}
-	);
 
 	it('commits through the Effect transaction and preserves the caller fiber across an adapter retry', async () => {
 		const tx = createMemoryTxLogAdapter();
@@ -428,34 +438,6 @@ describe('native Effect server and client', () => {
 		}
 	});
 
-	it('acquires a window lazily and releases it while the client is still open', async () => {
-		const { impl, options } = effectFixture();
-		await Effect.runPromise(
-			Effect.scoped(
-				Effect.gen(function* () {
-					const server = yield* serveEffectScoped(effectContract, impl, options);
-					const app = effectClient(server);
-					yield* scoped(() => app.$client);
-					const open = vi.fn(() => app.tasks(params).window({ limit: 2 }));
-					const acquire = scoped(open);
-					expect(open).not.toHaveBeenCalled();
-					const window = yield* Effect.scoped(
-						Effect.gen(function* () {
-							const handle = yield* acquire;
-							yield* Effect.promise(() => expect.poll(() => handle.status()).toBe('live'));
-							expect(server.kernel.stats().router.subscriptions).toBe(1);
-							return handle;
-						})
-					);
-					expect(open).toHaveBeenCalledTimes(1);
-					expect(window.status()).toBe('idle');
-					expect(app.$client.isConnected()).toBe(true);
-					yield* Effect.promise(() => expect.poll(() => server.kernel.stats().router.subscriptions).toBe(0));
-				})
-			).pipe(Effect.provideService(TenantClock, { now: startupTime }))
-		);
-	});
-
 	it.each([undefined, true])('honors check ordering with speculativeRead=%s', async (speculativeRead) => {
 		const checked = Deferred.makeUnsafe<void>();
 		const { impl, options } = effectFixture();
@@ -533,12 +515,7 @@ describe('native Effect server and client', () => {
 				options
 			).pipe(Effect.provideService(TenantClock, { now: startupTime }))
 		);
-		const broadcastDelta = server.kernel.router.broadcastDelta.bind(server.kernel.router);
-		const publicationFibers: (number | undefined)[] = [];
-		vi.spyOn(server.kernel.router, 'broadcastDelta').mockImplementation((input) => {
-			publicationFibers.push(Fiber.getCurrent()?.id);
-			return broadcastDelta(input);
-		});
+		const publications: { delta: DeltaBody; fiber: number | undefined }[] = [];
 		const abort = new AbortController();
 		const receiptKey = {
 			tenantId: principal.tenantId,
@@ -557,6 +534,9 @@ describe('native Effect server and client', () => {
 		const readingAbort = new AbortController();
 		const read = Effect.runFork(server.handleRequestEffect(post('/tasks', { params }, readingAbort.signal)));
 		try {
+			await observeTaskDeltas(server, log.epoch, (delta) =>
+				publications.push({ delta, fiber: Fiber.getCurrent()?.id })
+			);
 			await expect.poll(() => phases).toEqual(['reading']);
 			readingAbort.abort();
 			expect(Exit.hasInterrupts(await Effect.runPromise(Fiber.await(read)))).toBe(true);
@@ -578,6 +558,12 @@ describe('native Effect server and client', () => {
 			expect(Exit.hasInterrupts(await Effect.runPromise(Fiber.await(commit)))).toBe(true);
 			expect(phases.at(-1)).toBe('commit completed');
 			expect(log.getReceipt(receiptKey)).toMatchObject({ status: 'committed', jobId: 'job-r2', at: 1 });
+			await expect
+				.poll(() => publications)
+				.toMatchObject([
+					{ delta: { throughInclusive: 1, ops: [{ op: 'upsert', key: 'r2' }] }, fiber: expect.any(Number) }
+				]);
+			expect(publications[0]?.fiber).not.toBe(commit.id);
 			const replay = await Effect.runPromise(server.handleRequestEffect(post('/tasks/actions/schedule', action)));
 			expect(wireResponse(await replay.text())).toMatchObject({
 				t: 'res',
@@ -585,8 +571,7 @@ describe('native Effect server and client', () => {
 				at: 1,
 				data: { jobId: 'job-r2', output: DateTime.formatIso(startupTime) }
 			});
-			await expect.poll(() => publicationFibers).toEqual([expect.any(Number)]);
-			expect(publicationFibers[0]).not.toBe(commit.id);
+			expect(publications).toHaveLength(1);
 			expect(phases.filter((phase) => phase === 'committing')).toHaveLength(1);
 		} finally {
 			await Effect.runPromise(
@@ -651,69 +636,92 @@ describe('native Effect server and client', () => {
 		}
 	});
 
-	it('streams live IDs, rows and events and releases their listeners on interruption', async () => {
+	it('scopes lazy windows and interrupts live ID, row and event streams independently', async () => {
 		const { impl, options } = effectFixture();
-		const server = Effect.runSync(
-			serveEffect(effectContract, impl, options).pipe(Effect.provideService(TenantClock, { now: startupTime }))
-		);
-		const app = effectClient(server);
-		const bound = app.tasks(params);
-		using window = bound.window();
-		const ids: (readonly string[])[] = [];
-		const rows: (DateTime.Utc | undefined)[] = [];
-		const notices: string[] = [];
-		const readIds = vi.fn(window.ids);
-		const readRow = vi.fn(window.row);
-		const fibers = [
-			Effect.runFork(
-				Stream.runForEach(windowIdsStream({ ...window, ids: readIds }), (value) =>
-					Effect.sync(() => {
-						ids.push(value);
-					})
-				)
-			),
-			Effect.runFork(
-				Stream.runForEach(rowStream({ ...window, row: readRow }, 'r1'), (value) =>
-					Effect.sync(() => {
-						rows.push(value?.due);
-					})
-				)
-			),
-			Effect.runFork(
-				Stream.runForEach(
-					eventsStream<string>((emit) => app.notices(params).on(emit)),
-					(value) =>
-						Effect.sync(() => {
-							notices.push(value);
-						})
-				)
-			)
-		];
-		try {
-			await expect.poll(() => ids.at(-1)).toEqual(['r1']);
-			await expect.poll(() => rows.at(-1)).toEqual(startupTime);
-			await expect.poll(() => server.kernel.stats().router.subscriptions).toBe(2);
-			await Effect.runPromise(bound.act.schedule({ id: 'r1', due }));
-			await Effect.runPromise(bound.act.schedule({ id: 'r2', due }));
-			await Effect.runPromise(server.publish('notices', noticeScope, 'live'));
-			await expect.poll(() => [ids.at(-1), rows.at(-1), notices]).toEqual([['r1', 'r2'], due, ['live']]);
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const server = yield* serveEffectScoped(effectContract, impl, options);
+					const app = effectClient(server);
+					yield* scoped(() => app.$client);
+					const bound = app.tasks(params);
+					const open = vi.fn(() => bound.window({ limit: 4 }));
+					const acquire = scoped(open);
+					expect(open).not.toHaveBeenCalled();
+					const window = yield* Effect.scoped(
+						Effect.gen(function* () {
+							const window = yield* acquire;
+							yield* Effect.promise(() => expect.poll(() => window.status()).toBe('live'));
+							expect((yield* server.stats()).router.subscriptions).toBe(1);
+							const ids: (readonly string[])[] = [];
+							const rows: (DateTime.Utc | undefined)[] = [];
+							const notices: string[] = [];
+							const readIds = vi.fn(window.ids);
+							const readRow = vi.fn(window.row);
+							const collect = <A>(stream: Stream.Stream<A>, record: (value: A) => void) =>
+								Effect.forkScoped(
+									Stream.runForEach(stream, (value) => Effect.sync(() => record(value)))
+								);
+							const fibers = [
+								yield* collect(windowIdsStream({ ...window, ids: readIds }), (value) =>
+									ids.push(value)
+								),
+								yield* collect(rowStream({ ...window, row: readRow }, 'r1'), (value) =>
+									rows.push(value?.due)
+								),
+								yield* collect(
+									eventsStream<string>((emit) => app.notices(params).on(emit)),
+									(value) => notices.push(value)
+								)
+							];
 
-			await Effect.runPromise(Fiber.interruptAll(fibers));
-			await expect.poll(() => server.kernel.stats().router).toMatchObject({ subscriptions: 2, actorKeys: 1 });
-			readIds.mockClear();
-			readRow.mockClear();
-			await Effect.runPromise(bound.act.schedule({ id: 'r1', due: requestTime }));
-			await Effect.runPromise(bound.act.schedule({ id: 'r3', due }));
-			await Effect.runPromise(server.publish('notices', noticeScope, 'after interruption'));
-			await expect.poll(() => [window.ids(), window.row('r1')?.due]).toEqual([['r1', 'r2', 'r3'], requestTime]);
-			expect(readIds).not.toHaveBeenCalled();
-			expect(readRow).not.toHaveBeenCalled();
-			expect(notices).toEqual(['live']);
-		} finally {
-			await Effect.runPromise(Fiber.interruptAll(fibers));
-			app.$client.dispose();
-			await Effect.runPromise(server.dispose());
-		}
+							yield* Effect.promise(() => expect.poll(() => ids.at(-1)).toEqual(['r1']));
+							yield* Effect.promise(() => expect.poll(() => rows.at(-1)).toEqual(startupTime));
+							yield* Effect.promise(() =>
+								expect.poll(() => Effect.runSync(server.stats()).router.subscriptions).toBe(2)
+							);
+							yield* bound.act.schedule({ id: 'r1', due });
+							yield* bound.act.schedule({ id: 'r2', due });
+							yield* server.publish('notices', noticeScope, 'live');
+							yield* Effect.promise(() =>
+								expect
+									.poll(() => [ids.at(-1), rows.at(-1), notices])
+									.toEqual([['r1', 'r2'], due, ['live']])
+							);
+
+							yield* Fiber.interruptAll(fibers);
+							yield* Effect.promise(() =>
+								expect
+									.poll(() => Effect.runSync(server.stats()).router)
+									.toMatchObject({ subscriptions: 2, actorKeys: 1 })
+							);
+							readIds.mockClear();
+							readRow.mockClear();
+							yield* bound.act.schedule({ id: 'r1', due: requestTime });
+							yield* bound.act.schedule({ id: 'r3', due });
+							yield* server.publish('notices', noticeScope, 'after interruption');
+							yield* Effect.promise(() =>
+								expect
+									.poll(() => [window.ids(), window.row('r1')?.due])
+									.toEqual([['r1', 'r2', 'r3'], requestTime])
+							);
+							expect(readIds).not.toHaveBeenCalled();
+							expect(readRow).not.toHaveBeenCalled();
+							expect(notices).toEqual(['live']);
+							return window;
+						})
+					);
+					expect(open).toHaveBeenCalledOnce();
+					expect(window.status()).toBe('idle');
+					expect(app.$client.isConnected()).toBe(true);
+					yield* Effect.promise(() =>
+						expect
+							.poll(() => Effect.runSync(server.stats()).router)
+							.toMatchObject({ subscriptions: 1, actorKeys: 1 })
+					);
+				})
+			).pipe(Effect.provideService(TenantClock, { now: startupTime }))
+		);
 	});
 });
 
@@ -738,7 +746,7 @@ const articles = collection('articles', {
 	attached: { refs: attachment }
 });
 const settings = value('settings', {
-	params: board,
+	params: Schema.Struct({ board: Schema.NonEmptyString }),
 	item: Schema.String,
 	actions: (action) => ({
 		setTitle: action({ input: Schema.String, output: Schema.String, apply: (tx, title) => tx.put(title) })
@@ -748,155 +756,400 @@ const solidContract = contract({ articles, settings, notices: notice });
 const articleScope = makeScopeKey(articles.name, params);
 const articleSource = makeSourceScope(principal.tenantId, articles.name, params);
 
-it('runs the Promise commit and writes its receipt inside the log transaction', async () => {
-	const tx = createMemoryTxLogAdapter();
-	const key = {
+it('normalizes Effect codec failures and uses a custom adapter on server requests', async () => {
+	const denied = syncError('Forbidden', 'Reserved title');
+	const title = defineCodec<string>({
+		decode: (wire) => wire.trim(),
+		encode: async (value) => value.toUpperCase()
+	});
+	const adapter: CodecAdapter = {
+		compile(schema) {
+			const codec = effectCodecAdapter.compile(schema);
+			return {
+				decode(wire) {
+					if (wire === 'bad') {
+						return Promise.reject(Error('Rejected input'));
+					}
+					if (wire === 'reserved') {
+						throw denied;
+					}
+					return codec.decode(wire);
+				},
+				encode: codec.encode
+			};
+		}
+	};
+	const date = DateTime.formatIso(due);
+	const compiled = effectCodecAdapter.compile(timestamp);
+	expect(await compiled.decode(date)).toEqual(due);
+	expect(await compiled.encode(due)).toBe(date);
+	await expect(Effect.runPromise(decodeWithEffect(timestamp, 42))).rejects.toMatchObject({ _tag: 'Validation' });
+	expect(Effect.runSync(decodeWithEffect(title, ' hello ', adapter))).toBe('hello');
+	expect(await Effect.runPromise(encodeWithEffect(title, 'hello', adapter))).toBe('HELLO');
+	await expect(Effect.runPromise(decodeWithEffect(title, 'bad', adapter))).rejects.toMatchObject({
+		_tag: 'Validation',
+		message: 'Rejected input'
+	});
+	await expect(Effect.runPromise(decodeWithEffect(title, 'reserved', adapter))).rejects.toBe(denied);
+	const nonJson = defineCodec<number>({ decode: (wire) => wire, encode: () => NaN });
+	await expect(Effect.runPromise(encodeWithEffect(nonJson, 1, adapter))).rejects.toMatchObject({
+		_tag: 'Protocol',
+		message: 'Codec produced a non-JSON value'
+	});
+
+	const greeting = value('greeting', { params: title, item: title });
+	const server = Effect.runSync(
+		serveEffect(
+			contract({ greeting }),
+			{
+				greeting: {
+					check: () => Effect.void,
+					actions: {},
+					snapshot: ({ params }) => Effect.succeed({ at: 0, item: params })
+				}
+			},
+			{ codecs: adapter, log: memoryLog(), authenticate: () => Effect.succeed(principal) }
+		)
+	);
+	try {
+		const response = await server.fetch(post('/greeting', { params: ' hello ' }));
+		expect(wireResponse(await response.text())).toMatchObject({
+			ok: true,
+			data: { items: [{ key: '$value', row: 'HELLO' }] }
+		});
+		const invalid = await server.fetch(post('/greeting', { params: 'bad' }));
+		expect(invalid.status).toBe(400);
+		expect(wireResponse(await invalid.text())).toMatchObject({ ok: false, error: { _tag: 'Validation' } });
+	} finally {
+		await Effect.runPromise(server.dispose());
+	}
+});
+
+it('rolls back Effect commit and adapter failures and releases the pending mutation slot', async () => {
+	const storage = createMemoryTxLogAdapter();
+	const jobId = 'schedule-job';
+	const getJob = (adapter: TxLogStorageAdapter) => adapter.getJob(principal.tenantId, jobId);
+	const journal = () =>
+		storage.replay(principal.tenantId, 'tasks', makeScopeKey('tasks', params), storage.epoch, 0, Date.now());
+	const deltas: DeltaBody[] = [];
+	const receiptKey = (mutationId: string) => ({
 		tenantId: principal.tenantId,
 		actorId: principal.actorId,
 		clientNamespace: 'writer',
-		mutationId: 'title'
-	};
-	let inTransaction = false;
-	let calls = 0;
+		mutationId
+	});
+	const staged = vi.fn((tx: TxLogStorageAdapter, mutationId: string) => ({
+		head: tx.head(principal.tenantId),
+		receipt: tx.getReceipt(receiptKey(mutationId)),
+		job: getJob(tx)
+	}));
+	let mode: 'typed' | 'rejected' | 'persistence' | 'success' = 'typed';
 	const adapter: TxLogStorageAdapter = {
-		...tx,
+		...storage,
 		async withTransaction(work) {
-			inTransaction = true;
-			try {
-				const result = await work(tx);
-				expect(tx.getReceipt(key)).toMatchObject({ status: 'committed', at: 1 });
-				expect(tx.head(principal.tenantId)).toBe(1);
-				return result;
-			} finally {
-				inTransaction = false;
+			const staging = mode === 'success' ? storage : createMemoryTxLogAdapter({ epoch: storage.epoch });
+			const tx: TxLogStorageAdapter =
+				mode === 'persistence'
+					? {
+							...staging,
+							append() {
+								throw Error('Journal unavailable');
+							}
+						}
+					: staging;
+			const result = await work(tx);
+			if (mode === 'rejected') {
+				staged(staging, mode);
+				throw Error('Transaction rejected');
 			}
+			return result;
 		}
 	};
-	using server = serve(
-		contract({ settings }),
+	const { impl, options } = effectFixture(txLog(adapter));
+	const schedule = impl.tasks.actions.schedule;
+	const commit = vi.fn((ctx: Parameters<typeof schedule.commit>[0]) => {
+		return Effect.suspend(() => {
+			ctx.emit.upsert(ctx.input);
+			return mode === 'typed'
+				? Effect.fail(new QuotaExceeded({ limit: 3 }))
+				: Effect.succeed({ output: startupTime, jobId });
+		});
+	});
+	const server = Effect.runSync(
+		serveEffect(
+			effectContract,
+			{
+				...impl,
+				tasks: { ...impl.tasks, actions: { schedule: { ...schedule, commit } } }
+			},
+			{ ...options, limits: { maxPendingWritesPerPrincipal: 1 } }
+		).pipe(Effect.provideService(TenantClock, { now: startupTime }))
+	);
+	const write = async (mutationId: string) =>
+		wireResponse(
+			await (
+				await server.fetch(
+					post('/tasks/actions/schedule', {
+						params,
+						input: { id: mutationId, due: DateTime.formatIso(due) },
+						clientNamespace: receiptKey(mutationId).clientNamespace,
+						mutationId,
+						attempt: 1
+					})
+				)
+			).text()
+		);
+	try {
+		await observeTaskDeltas(server, storage.epoch, (delta) => deltas.push(delta));
+		for (const [failure, error] of [
+			['typed', 'Conflict'],
+			['rejected', 'Unavailable'],
+			['persistence', 'OutcomeUnknown']
+		] as const) {
+			mode = failure;
+			const result = await write(failure);
+			expect(result).toMatchObject({ ok: false, error: { _tag: error } });
+			if (failure === 'typed') {
+				expect(result).toMatchObject({ actionError: { _tag: 'QuotaExceeded', limit: 3 } });
+			}
+			if (failure === 'persistence') {
+				expect(result).toMatchObject({ outcomeUnknown: true });
+			}
+			expect(storage.getReceipt(receiptKey(failure))).toBeUndefined();
+			expect(getJob(storage)).toBeUndefined();
+			expect(journal()).toMatchObject({ ok: true, head: 0, entries: [] });
+			expect(deltas).toEqual([]);
+		}
+		expect(staged).toHaveBeenCalledOnce();
+		expect(staged.mock.results[0]?.value).toMatchObject({
+			head: 1,
+			receipt: { status: 'committed', at: 1 },
+			job: { jobId, status: 'pending', action: 'schedule' }
+		});
+		mode = 'success';
+		expect(await write(mode)).toMatchObject({ ok: true, at: 1 });
+		expect(storage.getReceipt(receiptKey(mode))).toMatchObject({ status: 'committed', at: 1 });
+		expect(getJob(storage)).toMatchObject({ jobId, status: 'pending', action: 'schedule' });
+		expect(journal()).toMatchObject({
+			ok: true,
+			head: 1,
+			entries: [{ seq: 1, ops: [{ op: 'upsert', key: 'success' }] }]
+		});
+		await expect
+			.poll(() => deltas)
+			.toMatchObject([{ throughInclusive: 1, ops: [{ op: 'upsert', key: 'success' }] }]);
+		expect(commit).toHaveBeenCalledTimes(4);
+	} finally {
+		await Effect.runPromise(server.dispose());
+	}
+});
+
+it('runs Effect WebSocket actions, lens replay and HTTP control against the same session', async () => {
+	const { impl, options } = effectFixture();
+	const started = gate();
+	const interrupted = vi.fn();
+	const server = Effect.runSync(
+		serveEffect(
+			effectContract,
+			{
+				...impl,
+				tasks: {
+					...impl.tasks,
+					snapshot(ctx) {
+						if (ctx.params.board !== 'held') {
+							return impl.tasks.snapshot();
+						}
+						return Effect.sync(started.resolve).pipe(
+							Effect.andThen(Effect.never),
+							Effect.onInterrupt(() => Effect.sync(interrupted))
+						);
+					}
+				},
+				agenda: {
+					...impl.agenda,
+					snapshot: () => Effect.succeed({ at: 0, items: [], range: {}, next: 'end' })
+				}
+			},
+			{ ...options, limits: { defaultCredit: 0, heartbeatMs: 20 } }
+		).pipe(Effect.provideService(TenantClock, { now: startupTime }))
+	);
+	const frames: ServerWireFrame[] = [];
+	const deltas: DeltaBody[] = [];
+	const close = vi.fn();
+	const socket = server.attachWebSocket(
 		{
-			settings: {
-				check() {},
-				snapshot: () => ({ at: tx.head(principal.tenantId), item: 'Changed!' }),
-				actions: {
-					setTitle: {
-						check: () => {
-							expect(inTransaction).toBe(false);
-						},
-						commit: ({ transaction, input, emit }) => {
-							expect(inTransaction).toBe(true);
-							expect(transaction).toBe(tx);
-							calls++;
-							emit.set(input);
-							emit.set(input + '!');
-							return input;
+			send(data) {
+				const line = parseWireLine(typeof data === 'string' ? data : new TextDecoder().decode(data));
+				if (line.kind === 'frame') {
+					frames.push(wireResponse(line.raw));
+				} else {
+					const body = decodeDeltaBody(line.bodyJson);
+					if (!body.ok) {
+						throw body.error;
+					}
+					deltas.push(body.value);
+				}
+			},
+			close
+		},
+		principal
+	);
+	const send = (frame: ClientWireFrame) => socket.onMessage(encodeWireFrame(frame));
+	const projectedKey = JSON.stringify([makeSourceScope(principal.tenantId, 'tasks', params), 'r2']);
+	const target = { subId: 'agenda', gen: 1 };
+	const path = '/control?sessionId=' + socket.connId + '&term=1';
+	const abort = new AbortController();
+	try {
+		await send({
+			t: 'hello',
+			v: PROTOCOL_VERSION,
+			contractVersion: effectContract.version,
+			clientId: 'effect-peer',
+			term: 1
+		});
+		await send({
+			t: 'sub',
+			add: [
+				{ ...target, feed: 'agenda', params },
+				{ subId: 'actor', gen: 1, feed: ACTOR_FEED_NAME, params: null }
+			]
+		});
+		expect(frames.at(-1)).toMatchObject({
+			t: 'subResult',
+			results: [
+				{ ...target, status: 'snapshot_required' },
+				{ subId: 'actor', status: 'resumed' }
+			]
+		});
+		await send({ t: 'req', op: 'snapshot', reqId: 'cut', feed: 'agenda', params, ...target });
+		expect(frames.at(-1)).toMatchObject({ t: 'res', ok: true, reqId: 'cut', at: 0 });
+		const action = {
+			t: 'req',
+			op: 'action',
+			reqId: 'write',
+			feed: 'tasks',
+			action: 'schedule',
+			params,
+			input: { id: 'r2', due: DateTime.formatIso(due) },
+			mutationId: 'ws-write',
+			clientNamespace: 'effect-peer',
+			attempt: 1
+		} as const;
+		await send(action);
+		expect(frames.at(-1)).toMatchObject({ ok: true, reqId: 'write', at: 1, data: { jobId: 'job-r2' } });
+		expect(deltas).toEqual([]);
+		expect((await server.fetch(post(path, { t: 'ack', items: [{ ...target, seq: 0 }] }))).status).toBe(200);
+		expect(deltas).toEqual([]);
+		expect(
+			(
+				await server.fetch(
+					post(path, {
+						t: 'credit',
+						items: [
+							{ ...target, add: 1 },
+							{ subId: 'actor', gen: 1, add: 1 }
+						]
+					})
+				)
+			).status
+		).toBe(200);
+		expect(deltas).toMatchObject([
+			{ fromExclusive: 0, throughInclusive: 1, ops: [{ op: 'upsert', key: projectedKey, row: { id: 'r2' } }] }
+		]);
+		const replay = await server.fetch(post('/agenda', { params }));
+		expect(wireResponse(await replay.text())).toMatchObject({
+			ok: true,
+			at: 1,
+			data: { items: [{ key: projectedKey, row: { id: 'r2' } }] }
+		});
+		const denied = await server.fetch(post('/notices', { params }));
+		expect(denied.status).toBe(404);
+		expect(wireResponse(await denied.text())).toMatchObject({ ok: false, error: { _tag: 'NotFound' } });
+		const blocked = server.fetch(post('/tasks', { params: { board: 'held' } }, abort.signal));
+		await started.promise;
+		abort.abort();
+		expect((await blocked).status).toBe(499);
+		expect(interrupted).toHaveBeenCalledOnce();
+		await Effect.runPromise(server.publishActor(principal.tenantId, principal.actorId, 'actor message'));
+		expect(frames.at(-1)).toMatchObject({ t: 'event', subId: 'actor', payload: 'actor message' });
+		await Effect.runPromise(server.revokeScope(principal.principalId, makeScopeKey('agenda', params)));
+		expect(frames.at(-1)).toMatchObject({ t: 'revoked', ...target });
+		expect((await Effect.runPromise(server.stats())).router).toMatchObject({ connections: 1, subscriptions: 1 });
+		await Effect.runPromise(server.startHeartbeat());
+		await expect.poll(() => frames.at(-1)?.t).toBe('ping');
+		await Effect.runPromise(server.stopHeartbeat());
+	} finally {
+		abort.abort();
+		await Effect.runPromise(server.dispose());
+	}
+	expect(close).toHaveBeenCalledOnce();
+});
+
+function appendUnannouncedTitle(log: ReturnType<typeof memoryLog>, title: string) {
+	log.append({
+		tenantId: principal.tenantId,
+		feedName: 'settings',
+		scopeKey: makeScopeKey('settings', params),
+		sourceScope: makeSourceScope(principal.tenantId, 'settings', params),
+		ops: [{ op: 'upsert', key: '$value', row: title, rev: 1 }],
+		now: Date.now()
+	});
+}
+
+it('refreshes a plain Effect value and returns non-durable action results and validation failures', async () => {
+	const log = memoryLog();
+	const definition = contract({ settings });
+	let title = 'initial';
+	const commit = vi.fn((input: string) => input.trim());
+	const server = Effect.runSync(
+		serveEffect(
+			definition,
+			{
+				settings: {
+					check: () => Effect.void,
+					snapshot: () => Effect.succeed({ at: log.head(principal.tenantId), item: title }),
+					actions: {
+						setTitle: {
+							check: () => Effect.void,
+							commit: ({ input, emit }) =>
+								Effect.sync(() => {
+									title = commit(input);
+									emit.set(title);
+									return title;
+								})
 						}
 					}
 				}
-			}
-		},
-		{ log: txLog(adapter), codecs: effectClientCodecAdapter, authenticate: () => principal }
-	);
-	const write = () =>
-		server.fetch(
-			post('/settings/actions/setTitle', {
-				params,
-				input: 'Changed',
-				mutationId: key.mutationId,
-				clientNamespace: key.clientNamespace,
-				attempt: 1
-			})
-		);
-	expect((await write()).status).toBe(200);
-	expect((await write()).status).toBe(200);
-	expect(calls).toBe(1);
-	const snapshot = await server.fetch(post('/settings', { params }));
-	expect(wireResponse(await snapshot.text())).toMatchObject({
-		ok: true,
-		at: 1,
-		data: { items: [{ key: '$value', rev: 4096, row: 'Changed!' }] }
-	});
-	const replay = tx.replay(
-		principal.tenantId,
-		settings.name,
-		makeScopeKey(settings.name, params),
-		tx.epoch,
-		0,
-		Date.now()
-	);
-	expect(replay.ok && replay.entries[0]?.ops.map((op) => 'rev' in op && op.rev)).toEqual([1, 2]);
-});
-
-it('releases both Node response listeners and destroys a failed heartbeat transport', () => {
-	const listeners = new Map<string, () => void>();
-	const closed = vi.fn();
-	const destroy = vi.fn();
-	const res: NodeSseResponseLike = {
-		writeHead() {},
-		write: vi
-			.fn()
-			.mockReturnValueOnce(true)
-			.mockImplementation(() => {
-				throw Error('Socket write failed');
-			}),
-		end() {},
-		destroy,
-		on: (event, listener) => {
-			listeners.set(event, listener);
-		},
-		off: (event, listener) => {
-			if (listeners.get(event) === listener) {
-				listeners.delete(event);
-			}
-		}
-	};
-	const sink = createNodeSseSink(res, closed);
-	expect(sink.writeHeartbeat()).toBe(false);
-	sink.close();
-	expect(listeners.size).toBe(0);
-	expect(destroy).toHaveBeenCalledOnce();
-	expect(closed).toHaveBeenCalledOnce();
-});
-
-it('sends contiguous snapshot chunks with metadata only once and lets cancellation preempt the next chunk', async () => {
-	const frames: ServerWireFrame[] = [];
-	const send: WebSocketLike['send'] = (raw) => {
-		if (typeof raw !== 'string') {
-			throw new Error('Expected a text frame');
-		}
-		frames.push(wireResponse(raw));
-	};
-	const frame = {
-		t: 'res',
-		reqId: 'read',
-		ok: true,
-		data: { items: ['one', 'two', 'three'], attached: { refs: [] }, next: 'cursor' }
-	} as const;
-	const sink = createWsSink({ send, close() {} }, () => {});
-	expect(await sendChunkedSnapshot(sink, frame, { maxChunkItems: 1 })).toBe(true);
-	expect(frames).toMatchObject([
-		{ chunkId: 0, done: false, data: { items: ['one'], attached: { refs: [] }, next: 'cursor' } },
-		{ chunkId: 1, done: false, data: { items: ['two'] } },
-		{ chunkId: 2, done: true, data: { items: ['three'] } }
-	]);
-	expect(frames[1]).not.toHaveProperty('data.attached');
-	expect(frames[2]).not.toHaveProperty('data.next');
-	frames.length = 0;
-	const abort = new AbortController();
-	const interrupted = createWsSink(
-		{
-			send(raw) {
-				send(raw);
-				queueMicrotask(() => abort.abort());
 			},
-			close() {}
-		},
-		() => {}
+			{ log, authenticate: () => Effect.succeed(principal) }
+		)
 	);
-	expect(
-		await sendChunkedSnapshot(interrupted, frame, { maxChunkItems: 1, active: () => !abort.signal.aborted })
-	).toBe(false);
-	expect(frames).toHaveLength(1);
+	const app = connectEffect(definition, {
+		multiTab: false,
+		transport: httpSseTransport(base, { fetch: (input, init) => server.fetch(new Request(input, init)) })
+	});
+	try {
+		const bound = app.settings(params);
+		using handle = bound.open();
+		await expect.poll(handle.value).toBe('initial');
+		title = 'refreshed';
+		appendUnannouncedTitle(log, title);
+		await Effect.runPromise(handle.refresh());
+		expect(handle.value()).toBe('refreshed');
+		expect(await Effect.runPromise(bound.act.setTitle(' revised '))).toBe('revised');
+		await expect(Effect.runPromise(app.settings({ board: '' }).act.setTitle('invalid'))).rejects.toMatchObject({
+			_tag: 'Validation'
+		});
+		expect(commit).toHaveBeenCalledOnce();
+		const missing = await server.fetch(
+			new Request(base + '/settings/jobs/setTitle/unknown?params=' + encodeURIComponent(JSON.stringify(params)))
+		);
+		expect(missing.status).toBe(404);
+		expect(wireResponse(await missing.text())).toMatchObject({ ok: false, error: { _tag: 'NotFound' } });
+	} finally {
+		app.$client.dispose();
+		await Effect.runPromise(server.dispose());
+	}
 });
 
 function gate() {
@@ -920,6 +1173,9 @@ function publishArticles(server: { kernel: ReturnType<typeof serve>['kernel'] },
 
 describe('Solid reactive ownership', () => {
 	it('releases row and attachment observers when their consuming owner closes', () => {
+		let text = 'initial';
+		const subscribeRow = vi.fn<(listener: () => void) => void>();
+		const subscribeAttached = vi.fn<(listener: () => void) => void>();
 		const stopRow = vi.fn();
 		const stopAttached = vi.fn();
 		const stopIds = vi.fn();
@@ -927,33 +1183,49 @@ describe('Solid reactive ownership', () => {
 		const root = createRoot((dispose) => {
 			const window = useWindow<string, number, { refs: typeof attachment }>(() => ({
 				ids: () => ['r1'],
-				row: () => 'row',
-				attached: () => undefined,
+				row: () => text,
+				attached: () => ({ id: 'a1', text }),
 				status: () => 'live',
 				meta: () => 1,
 				hasMore: () => false,
 				extend: async () => {},
 				refresh: async () => {},
 				subscribeIds: () => stopIds,
-				subscribeRow: () => stopRow,
-				subscribeAttached: () => stopAttached,
+				subscribeRow: (_id, listener) => {
+					subscribeRow(listener);
+					return stopRow;
+				},
+				subscribeAttached: (_kind, _id, listener) => {
+					subscribeAttached(listener);
+					return stopAttached;
+				},
 				dispose: close,
 				[Symbol.dispose]: close
 			}));
 			const disposeRow = createRoot((stop) => {
-				window.row('r1');
-				window.attached('refs', 'a1');
-				return stop;
+				return { stop, row: window.row('r1'), attached: window.attached('refs', 'a1') };
 			});
-			return { dispose, disposeRow };
+			return { dispose, disposeRow, window };
 		});
 		try {
-			root.disposeRow();
+			const readRow = root.window.row('r1');
+			const readAttached = root.window.attached('refs', 'a1');
+			expect(subscribeRow).toHaveBeenCalledTimes(1);
+			expect(subscribeAttached).toHaveBeenCalledTimes(1);
+			expect([readRow(), readAttached()?.text]).toEqual(['initial', 'initial']);
+			text = 'current';
+			expect([readRow(), readAttached()?.text]).toEqual(['current', 'current']);
+			expect([root.disposeRow.row(), root.disposeRow.attached()?.text]).toEqual(['initial', 'initial']);
+			subscribeRow.mock.lastCall?.[0]();
+			subscribeAttached.mock.lastCall?.[0]();
+			expect([root.disposeRow.row(), root.disposeRow.attached()?.text]).toEqual(['current', 'current']);
+			root.disposeRow.stop();
 			expect(stopRow).toHaveBeenCalledOnce();
 			expect(stopAttached).toHaveBeenCalledOnce();
 			expect(stopIds).not.toHaveBeenCalled();
 			expect(close).not.toHaveBeenCalled();
 		} finally {
+			root.disposeRow.stop();
 			root.dispose();
 		}
 		expect(stopIds).toHaveBeenCalledOnce();
@@ -966,6 +1238,7 @@ describe('Solid reactive ownership', () => {
 		const incomingTitle = gate();
 		const original = 'original';
 		let title = original;
+		let reference = 'reference';
 		using server = serve(
 			solidContract,
 			{
@@ -981,7 +1254,7 @@ describe('Solid reactive ownership', () => {
 										{ id: 'r1', text: '' },
 										{ id: 'r2', text: 'untouched' }
 									],
-							attached: { refs: [{ id: 'a1', text: extended ? 'updated reference' : 'reference' }] },
+							attached: { refs: [{ id: 'a1', text: extended ? 'updated reference' : reference }] },
 							meta: extended ? 3 : 2,
 							range: extended ? { from: ['r2'], fromInclusive: false } : { to: ['r2'] },
 							bound: extended ? undefined : ['r2'],
@@ -1029,12 +1302,15 @@ describe('Solid reactive ownership', () => {
 				event: vi.fn()
 			};
 			useEvents(() => app.notices(params).on(seen.event));
-			createEffect(() => seen.ids(window.ids()));
-			createEffect(() => seen.first(window.row('r1')()?.text));
-			createEffect(() => seen.second(window.row('r2')()?.text));
-			createEffect(() => seen.attached(window.attached('refs', 'a1')()?.text));
-			createEffect(() => seen.page(window.meta(), window.status(), window.hasMore()));
-			createEffect(() => seen.title(setting.value(), setting.status()));
+			createMemo(() => seen.ids(window.ids()));
+			const firstRow = window.row('r1');
+			const secondRow = window.row('r2');
+			const firstAttached = window.attached('refs', 'a1');
+			createMemo(() => seen.first(firstRow()?.text));
+			createMemo(() => seen.second(secondRow()?.text));
+			createMemo(() => seen.attached(firstAttached()?.text));
+			createMemo(() => seen.page(window.meta(), window.status(), window.hasMore()));
+			createMemo(() => seen.title(setting.value(), setting.status()));
 			return { window, setting, seen, dispose };
 		});
 		try {
@@ -1086,6 +1362,14 @@ describe('Solid reactive ownership', () => {
 			await expect.poll(() => seen.title.mock.lastCall).toEqual(['revised', 'live']);
 			await server.publish('notices', noticeScope, 'while live');
 			await expect.poll(() => seen.event.mock.lastCall?.[0]).toBe('while live');
+
+			reference = 'refreshed reference';
+			title = 'refreshed title';
+			appendUnannouncedTitle(log, title);
+			await window.refresh();
+			await setting.refresh();
+			expect(seen.attached).toHaveBeenLastCalledWith(reference);
+			expect(seen.title).toHaveBeenLastCalledWith(title, 'live');
 
 			dispose();
 			await expect.poll(() => server.stats().router.subscriptions).toBe(0);
