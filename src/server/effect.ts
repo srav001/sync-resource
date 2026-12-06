@@ -6,13 +6,13 @@ import type {
 	AnyActionSpec,
 	AnyCollectionContract,
 	AnyFeed,
+	AnyValueContract,
 	CodecAdapter,
 	CommitResult,
 	Contract,
 	EffectSchemaLike,
 	EventPayloadOf,
 	EventsFeedKeys,
-	FeedItem,
 	FeedParams,
 	HasOutcome,
 	LensContract,
@@ -20,6 +20,7 @@ import type {
 	RuntimeCodec,
 	SnapshotContext,
 	SnapshotResult,
+	StateFeedKeys,
 	Val,
 	ValueSnapshotResult,
 	Wire
@@ -59,32 +60,38 @@ import {
 	websocketDriver
 } from './http.ts';
 import type { DriverLimits, RequestFrame, WebSocketLike } from './http.ts';
-import type { CommitContext, JobStatus, JobStatusContext, LensSnapshot, MutationEmitter } from './index.ts';
+import type {
+	CommitContext,
+	JobStatus,
+	JobStatusContext,
+	LensSnapshot,
+	CommitTarget,
+	FeedEmitter,
+	ResetScopeTarget
+} from './index.ts';
 import type { NodeSseResponseLike } from './node-sse.ts';
 import {
-	broadcastCommit,
+	commitPlan,
 	checkNamespace,
 	checkSubScope,
 	codecCache,
 	commitValue,
 	contractLookup,
-	createKernel,
-	jobStatusPlan,
+	jobStatusRequestPlan,
 	lensProjector,
 	collectEmission,
 	persistCommit,
 	prepareReply,
+	resetScopePlan,
 	resolvedSub,
-	snapshotPlan,
-	snapshotReplyPlan,
+	snapshotRequestPlan,
+	subscriptionPlan,
 	sourceScopeKey,
-	success,
 	transactionKernel,
 	transactionRunner,
-	verifyJob,
 	wireJson
 } from './shared.ts';
-import type { EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
 function codecError(cause: unknown): SyncError {
 	return isSyncError(cause)
@@ -174,13 +181,21 @@ interface ActionContext<P, I> extends CheckContext<P> {
 }
 
 type ActionImpl<P, A extends AnyActionSpec, Emit, R> = {
-	readonly check: (ctx: ActionContext<P, Val<A['input']>>) => Effect.Effect<void, SyncError | ActionErr<A>, R>;
+	readonly check?: (ctx: ActionContext<P, Val<A['input']>>) => Effect.Effect<void, SyncError | ActionErr<A>, R>;
 	readonly commit: (
 		ctx: CommitContext<P, Val<A['input']>, Emit>
 	) => Effect.Effect<CommitResult<A>, SyncError | ActionErr<A>, R>;
 } & (HasOutcome<A> extends true
 	? { readonly status: (ctx: JobStatusContext<P>) => Effect.Effect<JobStatus<OutcomeVal<A>>, SyncError, R> }
 	: { readonly status?: never });
+
+type FeedActions<
+	F extends Extract<AnyFeed, { readonly _kind: 'collection' | 'value' }>,
+	Feeds extends Record<string, AnyFeed>,
+	R
+> = ActionHandlers<{
+	readonly [A in keyof F['actions']]: ActionImpl<FeedParams<F>, F['actions'][A], FeedEmitter<F, Feeds>, R>;
+}>;
 
 type FeedImpl<F extends AnyFeed, Feeds extends Record<string, AnyFeed>, R> = {
 	readonly check: (ctx: CheckContext<FeedParams<F>>) => Effect.Effect<void, SyncError, R>;
@@ -190,32 +205,14 @@ type FeedImpl<F extends AnyFeed, Feeds extends Record<string, AnyFeed>, R> = {
 			readonly snapshot: (
 				ctx: SnapshotContext<F['params'], F['query']> & CheckContext<FeedParams<F>>
 			) => Effect.Effect<SnapshotResult<F['item'], F['meta'], NonNullable<F['attached']>>, SyncError, R>;
-			readonly actions: {
-				readonly [A in keyof F['actions']]: ActionImpl<
-					FeedParams<F>,
-					F['actions'][A],
-					MutationEmitter<FeedItem<F>, NonNullable<F['attached']>, Feeds>,
-					R
-				>;
-			};
-		}
-	: F extends { readonly _kind: 'value' }
+		} & FeedActions<F, Feeds, R>
+	: F extends AnyValueContract
 		? {
 				readonly speculativeRead?: boolean;
 				readonly snapshot: (
-					ctx: CheckContext<FeedParams<F>>
+					ctx: CheckContext<FeedParams<F>> & { readonly at: number }
 				) => Effect.Effect<ValueSnapshotResult<F['item']>, SyncError, R>;
-				readonly actions: {
-					readonly [A in keyof F['actions']]: ActionImpl<
-						FeedParams<F>,
-						F['actions'][A],
-						MutationEmitter<FeedItem<F>, never, Feeds> & {
-							readonly set: (item: FeedItem<F>, rev?: number) => void;
-						},
-						R
-					>;
-				};
-			}
+			} & FeedActions<F, Feeds, R>
 		: F extends LensContract<string, AnyCollectionContract, infer P, infer I>
 			? {
 					readonly scopes: (ctx: CheckContext<Val<P>>) => Effect.Effect<readonly string[], SyncError, R>;
@@ -268,6 +265,15 @@ export interface EffectSyncServer<Feeds extends Record<string, AnyFeed>> {
 		readonly onClose: () => void;
 		readonly connId: string;
 	};
+	readonly commit: <K extends StateFeedKeys<Feeds>>(
+		feed: K,
+		target: CommitTarget<FeedParams<Feeds[K]>>,
+		write: (emit: FeedEmitter<Feeds[K], Feeds>) => void
+	) => Effect.Effect<number | undefined, SyncError>;
+	readonly resetScope: <K extends keyof Feeds>(
+		feed: K,
+		target: ResetScopeTarget<FeedParams<Feeds[K]>>
+	) => Effect.Effect<void, SyncError>;
 	readonly publish: <EK extends EventsFeedKeys<Feeds>>(
 		feed: EK,
 		scope: string,
@@ -288,7 +294,7 @@ interface ReadContext<D> extends CheckContext<D> {
 }
 
 interface RuntimeAction<D, R> {
-	readonly check: (ctx: ActionContext<D, D>) => Effect.Effect<void, D, R>;
+	readonly check?: (ctx: ActionContext<D, D>) => Effect.Effect<void, D, R>;
 	readonly commit: (ctx: CommitContext<D, D, RuntimeEmit>) => Effect.Effect<D, D, R>;
 	readonly status?: (ctx: JobStatusContext<D>) => Effect.Effect<JobStatus<D>, SyncError, R>;
 }
@@ -296,7 +302,7 @@ interface RuntimeAction<D, R> {
 interface RuntimeFeed<D, R> {
 	readonly check: (ctx: CheckContext<D>) => Effect.Effect<void, SyncError, R>;
 	readonly scopes?: (ctx: CheckContext<D>) => Effect.Effect<readonly string[], SyncError, R>;
-	readonly snapshot?: (ctx: ReadContext<D>) => Effect.Effect<RuntimeSnapshot, SyncError, R>;
+	readonly snapshot?: (ctx: ReadContext<D> & { readonly at: number }) => Effect.Effect<RuntimeSnapshot, SyncError, R>;
 	readonly speculativeRead?: boolean;
 	readonly actions?: Readonly<Record<string, RuntimeAction<D, R>>>;
 }
@@ -374,7 +380,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					encode: (value) => Effect.runSync(effectJsonCodec(schema).encode(value))
 				}
 			: codec(schema);
-	const kernel = createKernel(contract, options.log, options.limits, lensProjector(replayCodec));
+	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, lensProjector(replayCodec));
 	const { router, log, limits } = kernel;
 	const withTransaction = transactionRunner(log);
 	const transactions = new Map<string, number>();
@@ -412,9 +418,10 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 	}
 
 	const encodePlan = Effect.fnUntraced(function* <T>(plan: EncodePlan<T>) {
-		let step = plan.next();
+		let step = yield* syncStep(() => plan.next());
 		while (!step.done) {
-			step = plan.next(yield* encode(step.value.schema, step.value.value));
+			const wire = yield* encode(step.value.schema, step.value.value);
+			step = yield* syncStep(() => plan.next(wire));
 		}
 		return step.value;
 	});
@@ -458,10 +465,9 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		frame: SubFrame,
 		revoked: readonly string[] = []
 	) {
-		lifecycle.ensureOpen();
-		const { policyGen } = kernel.validateTerm(connId);
-		const resolved = yield* Effect.forEach(frame.add ?? [], (sub) => resolution(principal, sub, revoked));
-		return subscriptions.stage(connId, kernel.handleSub(connId, frame, resolved, Date.now(), policyGen));
+		const plan = subscriptionPlan(kernel, lifecycle.ensureOpen, subscriptions, connId, frame);
+		const resolved = yield* Effect.forEach(plan.add, (sub) => resolution(principal, sub, revoked));
+		return plan.apply(resolved);
 	});
 
 	const snapshot = Effect.fnUntraced(function* (
@@ -470,36 +476,35 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		namespace?: string
 	) {
 		const { feed, handler } = lookup(frame.feed);
-		const read = handler.snapshot;
-		if (!read || feed._kind === 'events') {
-			return yield* Effect.fail(syncError('NotFound', 'Feed has no snapshot'));
-		}
+		const plan = yield* syncStep(() => snapshotRequestPlan(kernel, feed, handler, frame, principal, namespace));
+		const read = plan.read;
 		const limit = readLimit(frame, options.limits);
 		const ctx = {
 			principal,
 			limit,
 			after: frame.after,
 			params: yield* decode(feed.params, frame.params),
-			query:
-				feed._kind === 'collection' && feed.query !== undefined
-					? yield* decode(feed.query, frame.query ?? null)
-					: undefined
+			query: plan.querySchema !== undefined ? yield* decode(plan.querySchema, frame.query ?? null) : undefined
 		};
 		const checked = Effect.suspend(() => handler.check(ctx));
-		const reading = Effect.suspend(() => read(ctx));
+		let at: number;
 		let sourceScopes: readonly string[] | undefined;
 		let data: RuntimeSnapshot;
-		if (feed._kind !== 'lens' && handler.speculativeRead) {
-			[, data] = yield* Effect.all([checked, reading], { concurrency: 'unbounded' });
+		if (plan.speculative) {
+			at = plan.cut();
+			[, data] = yield* Effect.all([checked, Effect.suspend(() => read({ ...ctx, at }))], {
+				concurrency: 'unbounded'
+			});
 		} else {
 			yield* checked;
-			if (feed._kind === 'lens' && handler.scopes) {
+			if (plan.lens && handler.scopes) {
 				sourceScopes = yield* handler.scopes(ctx);
 			}
-			data = yield* reading;
+			at = plan.cut();
+			data = yield* read({ ...ctx, at });
 		}
-		const wire = yield* encodePlan(snapshotPlan(feed, data));
-		const replay = snapshotReplyPlan(kernel, feed, frame, principal, wire, namespace, sourceScopes, ctx.query);
+		const wire = yield* encodePlan(plan.encode(data, at));
+		const replay = plan.reply(wire, sourceScopes, ctx.query);
 		let step = replay.next();
 		while (!step.done) {
 			step = replay.next(yield* decode(step.value.schema, step.value.wire));
@@ -533,18 +538,16 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 
 	const status = Effect.fnUntraced(function* (frame: JobStatusReqFrame, principal: PrincipalContext) {
 		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
-		if (spec.outcome === undefined || !action.status) {
-			return yield* Effect.fail(syncError('NotFound', 'Action has no durable status'));
-		}
+		const plan = yield* syncStep(() => jobStatusRequestPlan(log, principal.tenantId, frame, action, spec));
 		const ctx = { principal, params: yield* decode(feed.params, frame.params) };
 		yield* handler.check(ctx);
-		verifyJob(log, principal.tenantId, frame.jobId, frame);
-		const result = yield* action.status({ ...ctx, jobId: frame.jobId });
-		return success(frame.reqId, yield* encodePlan(jobStatusPlan(spec.outcome, result)));
+		plan.verify();
+		const result = yield* action.status!({ ...ctx, jobId: frame.jobId });
+		return yield* encodePlan(plan.reply(result));
 	});
 
 	const mutate = Effect.fnUntraced(function* (frame: ActionReqFrame, principal: PrincipalContext) {
-		const { feed, spec, action } = actionFor(frame.feed, frame.action);
+		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
 		const { reqId, mutationId, attempt, clientNamespace } = frame;
 		if (!mutationId || !clientNamespace) {
 			return yield* Effect.fail(
@@ -559,7 +562,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 			input: yield* decode(spec.input, frame.input)
 		};
 		const checked = yield* Effect.matchEffect(
-			Effect.suspend(() => action.check(ctx)),
+			Effect.suspend(() => (action.check ? action.check(ctx) : handler.check(ctx))),
 			{
 				onFailure: (error) => actionFailure(reqId, spec, error),
 				onSuccess: () => Effect.succeed(undefined)
@@ -676,7 +679,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 						const { entry, events } = result;
 						// SAFETY: Schedule publication before restoring interruption, but do not run it in the commit fiber.
 						const publication = yield* Effect.forkDetach(
-							Effect.sync(() => broadcastCommit(kernel, entry, events))
+							Effect.sync(() => kernel.broadcastCommit(entry, events))
 						);
 						return { response: result.response, publication };
 					}
@@ -806,6 +809,10 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 				return responseJson(requestError('', cancelledRequest()));
 			}),
 		handleNodeSse: lifecycle.handleNodeSse,
+		commit: (key, target, write) =>
+			Effect.suspend(() => encodePlan(commitPlan(kernel, lifecycle.ensureOpen, key, target, write))),
+		resetScope: (key, target) =>
+			Effect.suspend(() => encodePlan(resetScopePlan(kernel, lifecycle.ensureOpen, String(key), target))),
 		publish: (key, scope, payload) =>
 			Effect.gen(function* () {
 				const feed = yield* syncStep(() => {

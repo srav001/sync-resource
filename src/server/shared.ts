@@ -6,20 +6,20 @@ import type {
 	CodecAdapter,
 	EffectSchemaLike,
 	Contract,
+	FeedParams,
+	StateFeedKeys,
 	RuntimeCodec
 } from '../contract/index.ts';
 import { MAX_SAFE_LOG_SEQ, REVISION_STRIDE, txLog } from '../core/log.ts';
 import type {
-	AppendLogInput,
 	DurableJobRecord,
-	LogEntry,
 	MutationReceiptKey,
 	MutationReceiptRecord,
-	SyncLogConfig,
 	SyncLog,
 	TxLog,
 	TxLogStorageAdapter
 } from '../core/log.ts';
+import type { ConnectionRouter, SubSlot } from '../core/router.ts';
 import * as Kernel from '../core/server-kernel.ts';
 import type {
 	CommitEvent,
@@ -41,15 +41,18 @@ import {
 import type {
 	ActionReqFrame,
 	DeltaOp,
+	JobStatusReqFrame,
 	JsonObject,
 	JsonValue,
 	ResFrame,
 	ResOkFrame,
 	SnapshotReqFrame,
 	SortKey,
-	SubAddSpec
+	SortRange,
+	SubAddSpec,
+	SubFrame
 } from '../shared/index.ts';
-import type { AppendChange, JobStatus, LensSnapshot } from './index.ts';
+import type { AppendChange, CommitTarget, FeedEmitter, JobStatus, LensSnapshot, ResetScopeTarget } from './index.ts';
 
 type StateFeed = Extract<AnyFeed, { readonly _kind: 'collection' | 'value' }>;
 type SnapshotFeed = Exclude<AnyFeed, { readonly _kind: 'events' }>;
@@ -58,7 +61,17 @@ type DraftOp = {
 	[K in RowOp['op']]: Omit<Extract<RowOp, { readonly op: K }>, 'rev'> & { readonly rev?: number };
 }[RowOp['op']];
 
-export interface RuntimeSnapshot extends Omit<LensSnapshot<unknown>, 'items' | 'meta' | 'attached'> {
+export type ActionHandlers<Actions> = keyof Actions extends never
+	? { readonly actions?: Readonly<Record<string, never>> }
+	: { readonly actions: Actions };
+
+export interface RuntimeSnapshot extends Omit<
+	LensSnapshot<unknown>,
+	'items' | 'meta' | 'attached' | 'at' | 'range' | 'next'
+> {
+	readonly at?: number;
+	readonly range?: SortRange;
+	readonly next?: string;
 	readonly items?: readonly unknown[];
 	readonly item?: unknown;
 	readonly meta?: unknown;
@@ -149,6 +162,13 @@ export function checkNamespace(principal: PrincipalContext, namespace?: string):
 	return principal.clientNamespace ?? namespace;
 }
 
+function requireEventFeed(feed: AnyFeed | undefined) {
+	if (feed?._kind !== 'events') {
+		throw syncError('NotFound', 'Unknown events feed');
+	}
+	return feed;
+}
+
 export function contractLookup<A, H extends { readonly actions?: Readonly<Record<string, A>> }>(
 	contract: Contract<Record<string, AnyFeed>>,
 	handlers: Readonly<Record<string, H>>
@@ -178,17 +198,10 @@ export function contractLookup<A, H extends { readonly actions?: Readonly<Record
 			throw syncError('NotFound', 'Unknown action');
 		},
 		eventFeed(this: void, name: string) {
-			const feed = contract.feedByName.get(name)?.feed;
-			if (feed?._kind !== 'events') {
-				throw syncError('NotFound', 'Unknown events feed');
-			}
-			return feed;
+			return requireEventFeed(contract.feedByName.get(name)?.feed);
 		},
 		publishFeed(this: void, key: string, scope: string) {
-			const feed = own(contract.feeds, key);
-			if (feed?._kind !== 'events') {
-				throw syncError('NotFound', 'Unknown events feed');
-			}
+			const feed = requireEventFeed(own(contract.feeds, key));
 			const tenantEnd = scope.indexOf('\0');
 			if (tenantEnd < 0 || !scope.startsWith(`\0${feed.name}\0`, tenantEnd)) {
 				throw protocol('Event publishing requires a tenant-qualified source scope');
@@ -225,6 +238,47 @@ export function resolvedSub(
 	return { subId: spec.subId, gen: spec.gen, sourceScopes };
 }
 
+export function subscriptionPlan(
+	kernel: Kernel.ServerKernel,
+	ensureOpen: () => void,
+	subscriptions: { stage(connId: string, result: Kernel.SubApplication): Kernel.SubApplication },
+	connId: string,
+	frame: SubFrame
+) {
+	ensureOpen();
+	const { policyGen } = kernel.validateTerm(connId);
+	return {
+		add: frame.add ?? [],
+		apply(resolved: readonly ResolvedSub[]) {
+			return subscriptions.stage(connId, kernel.handleSub(connId, frame, resolved, Date.now(), policyGen));
+		}
+	};
+}
+
+export function snapshotRequestPlan<Read>(
+	kernel: Kernel.ServerKernel,
+	feed: AnyFeed,
+	handler: { readonly snapshot?: Read; readonly speculativeRead?: boolean },
+	frame: SnapshotReqFrame,
+	principal: PrincipalContext,
+	namespace: string | undefined
+) {
+	const read = handler.snapshot;
+	if (!read || feed._kind === 'events') {
+		throw syncError('NotFound', 'Feed has no snapshot');
+	}
+	return {
+		read,
+		querySchema: feed._kind === 'collection' ? feed.query : undefined,
+		lens: feed._kind === 'lens',
+		speculative: feed._kind !== 'lens' && handler.speculativeRead,
+		cut: () => kernel.log.head(principal.tenantId),
+		encode: (data: RuntimeSnapshot, at: number) => snapshotPlan(feed, data, at),
+		reply: <Query>(page: Kernel.PositionedSnapshot, scopes: readonly string[] | undefined, query: Query) =>
+			snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, scopes, query)
+	};
+}
+
 function attachment(feed: StateFeed, kind: string): AnyCollectionContract {
 	const schema = feed._kind === 'collection' ? own(feed.attached, kind) : undefined;
 	if (!schema) {
@@ -234,14 +288,34 @@ function attachment(feed: StateFeed, kind: string): AnyCollectionContract {
 }
 
 function* row<T>(feed: AnyCollectionContract, value: T): EncodePlan<Omit<SnapshotRow, 'rev'>> {
+	const wire = yield { schema: feed.item, value };
 	// SAFETY: Both functions receive the decoded value of this collection.
 	const key = feed.key as (item: T) => string;
 	const sort = feed.sort as ((item: T) => SortKey) | undefined;
-	return { key: key(value), sortKey: sort?.(value), row: yield { schema: feed.item, value } };
+	return { key: key(value), sortKey: sort?.(value), row: wire };
 }
 
-export function* snapshotPlan(feed: SnapshotFeed, data: RuntimeSnapshot): EncodePlan<Kernel.PositionedSnapshot> {
-	const { at, epoch, range, bound, next, includedMutations } = data;
+export function* snapshotPlan(
+	feed: SnapshotFeed,
+	data: RuntimeSnapshot,
+	defaultAt: number
+): EncodePlan<Kernel.PositionedSnapshot> {
+	const { epoch, bound, includedMutations } = data;
+	const at = data.at === undefined ? defaultAt : data.at;
+	const range =
+		data.range !== undefined
+			? data.range
+			: feed._kind !== 'collection'
+				? undefined
+				: bound !== undefined
+					? { to: bound }
+					: data.next === undefined || data.next === 'end'
+						? {}
+						: undefined;
+	const next = data.next ?? (feed._kind === 'collection' ? 'end' : undefined);
+	if (feed._kind === 'collection' && next !== 'end' && range === undefined) {
+		throw protocol('Partial snapshot requires explicit range or bound');
+	}
 	if (!Number.isSafeInteger(at) || at < 0 || at > MAX_SAFE_LOG_SEQ) {
 		throw protocol('Snapshot position is outside the log');
 	}
@@ -438,11 +512,28 @@ function jobMatches(job: DurableJobRecord, frame: JobScope) {
 	);
 }
 
-export function verifyJob(log: JobLog, tenantId: string, jobId: string, frame: JobScope) {
-	const job = log.getJob?.(tenantId, jobId);
-	if (job && !jobMatches(job, frame)) {
-		throw syncError('NotFound', 'Unknown job');
+export function jobStatusRequestPlan(
+	log: JobLog,
+	tenantId: string,
+	frame: JobStatusReqFrame,
+	action: { readonly status?: unknown },
+	spec: AnyActionSpec
+) {
+	const { outcome } = spec;
+	if (!action.status || outcome === undefined) {
+		throw syncError('NotFound', 'Action has no durable status');
 	}
+	return {
+		verify() {
+			const job = log.getJob?.(tenantId, frame.jobId);
+			if (job && !jobMatches(job, frame)) {
+				throw syncError('NotFound', 'Unknown job');
+			}
+		},
+		*reply(result: JobStatus<unknown>): EncodePlan<ResOkFrame> {
+			return success(frame.reqId, yield* jobStatusPlan(outcome, result));
+		}
+	};
 }
 
 function recordJob(log: JobLog, tenantId: string, jobId: string | undefined, frame: JobScope, now: number) {
@@ -467,7 +558,7 @@ function recordJob(log: JobLog, tenantId: string, jobId: string | undefined, fra
 	});
 }
 
-export function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknown>): EncodePlan<JsonValue> {
+function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknown>): EncodePlan<JsonValue> {
 	switch (status.status) {
 		case 'done':
 			return { status: 'done', outcome: yield { schema, value: status.outcome } };
@@ -479,6 +570,10 @@ export function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus
 		case 'pending':
 			return { status: 'pending' };
 	}
+}
+
+function revisionedOp(draft: DraftOp): RowOp {
+	return { ...draft, rev: draft.rev === undefined ? 0 : draft.rev };
 }
 
 function commitInput(
@@ -493,7 +588,7 @@ function commitInput(
 		feedName: frame.feed,
 		scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
 		sourceScope,
-		ops: drafts.map((op) => ({ ...op, rev: op.rev ?? 0 })),
+		ops: drafts.map(revisionedOp),
 		events,
 		writerActorId: principal.actorId,
 		writerNamespace: frame.clientNamespace,
@@ -535,31 +630,13 @@ export function transactionKernel(
 }
 
 export function lensProjector(codec: ReturnType<typeof codecCache>): Kernel.LensProjection {
-	return (lens, sourceScope, ops) =>
+	return (lens, sourceScope, ops, cache) =>
 		Kernel.projectLensFromDecoded(
 			lens,
 			sourceScope,
-			ops.map((op) =>
-				op.op === 'upsert' ? { ...op, row: syncCodec(codec(lens.from.item).decode(op.row)) } : op
-			),
+			Kernel.decodeLensOps(lens, ops, (row) => syncCodec(codec(lens.from.item).decode(row)), cache),
 			(value) => wireJson(lens.item === undefined ? value : syncCodec(codec(lens.item).encode(value)))
 		);
-}
-
-export function commitParts(input: PublishCommitInput): {
-	readonly delta: AppendLogInput;
-	readonly events: readonly CommitEvent[];
-} {
-	const { events = [], ...delta } = input;
-	const prefix = `${delta.tenantId}\0`;
-	if (
-		delta.tenantId.includes('\0') ||
-		!delta.sourceScope.startsWith(`${prefix}${delta.feedName}\0`) ||
-		events.some(({ sourceScope }) => sourceScope !== undefined && !sourceScope.startsWith(prefix))
-	) {
-		throw protocol('Commit source scope is outside its tenant or feed');
-	}
-	return { delta, events };
 }
 
 export function persistCommit(
@@ -573,46 +650,182 @@ export function persistCommit(
 	output: JsonValue | undefined,
 	jobId: string | undefined
 ) {
-	const { log } = kernel;
-	const { delta, events } = commitParts(commitInput(frame, principal, sourceScope, drafts, emitted));
-	recordJob(log, principal.tenantId, jobId, frame, delta.now);
-	const entry = log.append(delta);
-	const receipt = { status: 'committed' as const, output, jobId, at: entry.seq, epoch: entry.epoch, now: delta.now };
+	const input = commitInput(frame, principal, sourceScope, drafts, emitted);
+	const { entry, events } = kernel.appendCommit(input, () =>
+		recordJob(kernel.log, principal.tenantId, jobId, frame, input.now)
+	);
+	const receipt = { status: 'committed' as const, output, jobId, at: entry.seq, epoch: entry.epoch, now: input.now };
 	kernel.finishMutation(key, receipt);
 	return { response: mutationResult(frame.reqId, receipt), entry, events };
 }
 
-const projectors = new WeakMap<Kernel.ServerKernel, Kernel.LensProjection>();
-
-export function createKernel<Feeds extends Record<string, AnyFeed>>(
-	contract: Contract<Feeds>,
-	log: SyncLogConfig<NoInfer<Feeds>>,
-	limits: Kernel.KernelLimits | undefined,
-	project: Kernel.LensProjection
-): Kernel.ServerKernel<Feeds> {
-	const kernel = new Kernel.ServerKernel(contract, log, limits, project);
-	projectors.set(kernel, project);
-	return kernel;
+function stateFeed(contract: Contract<Record<string, AnyFeed>>, key: string): StateFeed {
+	const feed = own(contract.feeds, key);
+	if (feed?._kind !== 'collection' && feed?._kind !== 'value') {
+		throw syncError('NotFound', 'Unknown state feed');
+	}
+	return feed;
 }
 
-export function broadcastCommit(kernel: Kernel.ServerKernel, entry: LogEntry, events: readonly CommitEvent[]) {
-	const project = projectors.get(kernel);
-	kernel.router.broadcastDelta({
-		...entry,
-		fromExclusive: entry.seq - 1,
-		throughInclusive: entry.seq,
-		projectLens(slot, ops) {
-			const lens = kernel.contract.feedByName.get(slot.feedName)?.feed;
-			return lens?._kind === 'lens' && project ? project(lens, entry.sourceScope, ops) : ops;
-		}
-	});
-	for (const event of events) {
-		kernel.router.broadcastEvent(
-			event.sourceScope ?? entry.sourceScope,
-			event.eventId ?? crypto.randomUUID(),
-			event.payload
-		);
+function commitTargets(router: ConnectionRouter, feedName: string, params: JsonValue, target: CommitTarget<unknown>) {
+	const scopeKey = Kernel.makeScopeKey(feedName, params);
+	const tenants = new Set<string>();
+	if (target.tenantId !== undefined) {
+		tenants.add(target.tenantId);
 	}
+	for (const tenant of target.tenants ?? []) {
+		tenants.add(tenant);
+	}
+	if (target.broadcastConnected) {
+		for (const tenantId of router.activeTenants()) {
+			if (tenants.has(tenantId)) {
+				continue;
+			}
+			for (const sub of router.scopeIndex.get(Kernel.makeSourceScope(tenantId, feedName, params)) ?? []) {
+				if (
+					!sub.conn.closed &&
+					sub.state !== 'revoked' &&
+					sub.feedName === feedName &&
+					sub.scopeKey === scopeKey
+				) {
+					tenants.add(tenantId);
+					break;
+				}
+			}
+		}
+	}
+	return {
+		scopeKey,
+		targets: Array.from(tenants, (tenantId) => ({
+			tenantId,
+			sourceScope: Kernel.makeSourceScope(tenantId, feedName, params)
+		}))
+	};
+}
+
+function applyScopeReset(
+	router: ConnectionRouter,
+	feed: AnyFeed,
+	params: JsonValue,
+	target: ResetScopeTarget<unknown>
+) {
+	const tenants = new Set(target.tenants);
+	if (target.tenantId !== undefined) {
+		tenants.add(target.tenantId);
+	}
+	const scopeKey = Kernel.makeScopeKey(feed.name, params);
+	const reason = target.reason ?? 'manual';
+	function reset(sub: SubSlot) {
+		if (
+			sub.state !== 'revoked' &&
+			sub.feedName === feed.name &&
+			sub.scopeKey === scopeKey &&
+			(target.actorId === undefined || sub.conn.actorId === target.actorId)
+		) {
+			router.resetSub(sub, reason);
+		}
+	}
+	if (feed._kind === 'lens' || feed._kind === 'events') {
+		// EDGE_CASE: These feeds can subscribe to sources other than their own scope.
+		for (const conn of router.connections.values()) {
+			if (!conn.closed && tenants.has(conn.tenantId)) {
+				for (const sub of conn.subs.values()) {
+					reset(sub);
+				}
+			}
+		}
+	} else {
+		for (const tenantId of tenants) {
+			for (const sub of router.scopeIndex.get(Kernel.makeSourceScope(tenantId, feed.name, params)) ?? []) {
+				reset(sub);
+			}
+		}
+	}
+}
+
+export function* resetScopePlan(
+	kernel: Kernel.ServerKernel,
+	ensureOpen: () => void,
+	key: string,
+	target: ResetScopeTarget<unknown>
+): EncodePlan<void> {
+	ensureOpen();
+	const feed = own(kernel.contract.feeds, key);
+	if (!feed) {
+		throw syncError('NotFound', 'Unknown feed');
+	}
+	const params = yield { schema: feed.params, value: target.params };
+	ensureOpen();
+	applyScopeReset(kernel.router, feed, params, target);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+	return (
+		value !== null &&
+		(typeof value === 'object' || typeof value === 'function') &&
+		typeof (value as { readonly then?: unknown }).then === 'function'
+	);
+}
+
+export function* commitPlan<Feeds extends Record<string, AnyFeed>, K extends StateFeedKeys<Feeds>>(
+	kernel: Kernel.ServerKernel<Feeds>,
+	ensureOpen: () => void,
+	key: K,
+	target: CommitTarget<FeedParams<Feeds[K]>>,
+	write: (emit: FeedEmitter<Feeds[K], Feeds>) => void
+): EncodePlan<number | undefined> {
+	ensureOpen();
+	const { router, log } = kernel;
+	const feed = stateFeed(kernel.contract, String(key));
+	const primary = target.tenantId;
+	const params = yield { schema: feed.params, value: target.params };
+	const primarySource = primary === undefined ? '' : Kernel.makeSourceScope(primary, feed.name, params);
+	ensureOpen();
+	const changes = collectEmission(feed, primary ?? '', primarySource, (eventKey) =>
+		requireEventFeed(own(kernel.contract.feeds, eventKey))
+	);
+	try {
+		// SAFETY: The runtime emitter encodes against the feed selected by the same typed key.
+		const returned: unknown = write(changes.emit as RuntimeEmit & FeedEmitter<Feeds[K], Feeds>);
+		if (returned !== undefined) {
+			if (isThenable(returned)) {
+				// SAFETY: The rejected callback may resume after its emitter is closed.
+				Promise.resolve(returned).catch(() => undefined);
+			}
+			throw protocol('Commit callback must be synchronous and return void');
+		}
+	} finally {
+		changes.close();
+	}
+	if (changes.events.length > 0 && primary === undefined) {
+		throw protocol('Event emission in commit requires a primary tenantId');
+	}
+	const ops: RowOp[] = [];
+	for (const op of changes.ops) {
+		const draft = 'op' in op ? op : yield* op;
+		ops.push(revisionedOp(draft));
+	}
+	const emitted: CommitEvent[] = [];
+	for (const event of changes.events) {
+		emitted.push(yield* event);
+	}
+	ensureOpen();
+	let seq: number | undefined;
+	if (ops.length > 0) {
+		const { scopeKey, targets } = commitTargets(router, feed.name, params, { ...target, tenantId: primary });
+		if (targets.length > 1 && ops.some((op) => op.rev !== 0)) {
+			throw protocol('Explicit revisions cannot be fanned out across multiple tenants');
+		}
+		const now = Date.now();
+		for (const { tenantId, sourceScope } of targets) {
+			const entry = kernel.publishCommit({ tenantId, feedName: feed.name, scopeKey, sourceScope, ops, now });
+			if (tenantId === primary) {
+				seq = entry.seq;
+			}
+		}
+	}
+	kernel.broadcastCommitEvents(primarySource, emitted);
+	return seq ?? (primary === undefined ? undefined : log.head(primary));
 }
 
 export const scopeKey = Kernel.makeScopeKey;

@@ -1,6 +1,6 @@
 {
 	"name": "sync-resource",
-	"version": "3.0.0",
+	"version": "3.1.0",
 	"description": "Server-authoritative resource sync with caching, optimistic updates, realtime delivery (HTTP+SSE, WebSocket) and recovery, while remaining framework agnostic.",
 	"keywords": [
 		"cache",

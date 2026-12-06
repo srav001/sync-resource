@@ -119,14 +119,37 @@ class Changes implements ReplicaChanges {
 
 export const VALUE_KEY = '$value';
 
+const windowMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+export function windowMembers(ids: readonly string[]): ReadonlySet<string> {
+	let members = windowMembership.get(ids);
+	if (!members) {
+		members = new Set(ids);
+		windowMembership.set(ids, members);
+	}
+	return members;
+}
+
+function compareWindowRows(a: string, b: string, left?: SortKey, right?: SortKey): number {
+	return left && right
+		? compareSortKeys(left, right) || (a < b ? -1 : Number(a !== b))
+		: Number(!left) - Number(!right);
+}
+
 export function flattenRow(record: RowRecord): JsonValue {
 	if (!record.ropes?.size || !isJsonObject(record.row)) {
 		return record.row;
 	}
-	return {
-		...record.row,
-		...Object.fromEntries([...record.ropes].map(([field, rope]) => [field, flattenRope(rope)]))
-	};
+	const out = { ...record.row };
+	for (const [field, rope] of record.ropes) {
+		const value = flattenRope(rope);
+		if (field === '__proto__') {
+			Object.defineProperty(out, field, { value, enumerable: true, writable: true, configurable: true });
+		} else {
+			out[field] = value;
+		}
+	}
+	return out;
 }
 
 export function authoritativeRow(replica: ScopeReplica, key: string): RowRecord | undefined {
@@ -433,6 +456,7 @@ export class ReplicaStore {
 		const removals = new Map<string, number>();
 		const attachments: Extract<DeltaOp, { op: 'attachUpsert' | 'attachRemove' }>[] = [];
 		let ids: Set<string> | undefined;
+		let checkOrder = false;
 		for (const op of delta.ops) {
 			if (op.op === 'attachUpsert' || op.op === 'attachRemove') {
 				attachments.push(op);
@@ -448,7 +472,12 @@ export class ReplicaStore {
 			const current = staged.has(key) ? staged.get(key) : authoritativeRow(replica, key);
 			const tombstone = removals.get(key) ?? tombstones.get(key)?.rev ?? -Infinity;
 			if (op.op === 'remove') {
-				if (!replica.isValue && op.rev >= tombstone && op.rev >= (current?.rev ?? -Infinity)) {
+				if (
+					!replica.isValue &&
+					op.rev >= tombstone &&
+					op.rev >= (current?.rev ?? -Infinity) &&
+					(ids ?? windowMembers(window.ids)).has(key)
+				) {
 					(ids ??= new Set(window.ids)).delete(key);
 				}
 				if (op.rev > tombstone && op.rev >= (current?.rev ?? -Infinity)) {
@@ -464,15 +493,18 @@ export class ReplicaStore {
 					staged.set(key, row);
 				}
 				if (!replica.isValue && (belongs || current)) {
-					ids ??= new Set(window.ids);
-					if (belongs) {
-						ids.add(key);
-					} else {
-						ids.delete(key);
+					checkOrder = true;
+					if (belongs !== (ids ?? windowMembers(window.ids)).has(key)) {
+						ids ??= new Set(window.ids);
+						if (belongs) {
+							ids.add(key);
+						} else {
+							ids.delete(key);
+						}
 					}
 				}
 			} else {
-				if (!current && !replica.isValue && !(ids?.has(key) ?? window.ids.includes(key))) {
+				if (!current && !replica.isValue && !(ids ?? windowMembers(window.ids)).has(key)) {
 					continue;
 				}
 				if (op.rev < (current?.rev ?? -Infinity)) {
@@ -499,8 +531,8 @@ export class ReplicaStore {
 			}
 		}
 		if (!replica.isValue) {
-			if (ids) {
-				this.#setIds(window, this.#sorted(ids, replica, config, false), c);
+			if (ids || (checkOrder && config.sort && !this.#inOrder(window.ids, replica, config.sort))) {
+				this.#setIds(window, this.#sorted(ids ?? windowMembers(window.ids), replica, config, false), c);
 			}
 			if (removed.size) {
 				for (const sibling of replica.windows.values()) {
@@ -683,7 +715,22 @@ export class ReplicaStore {
 		return match === 'server-filtered' ? trusted : match !== false && (!sortKey || inRange(sortKey, window.range));
 	}
 
-	#sorted(ids: Set<string>, replica: ScopeReplica, config: ReplicaFeedConfig, optimistic: boolean): string[] {
+	#inOrder(ids: readonly string[], replica: ScopeReplica, sort: NonNullable<ReplicaFeedConfig['sort']>): boolean {
+		let previous: string | undefined;
+		let previousSortKey: SortKey | undefined;
+		for (const key of ids) {
+			const row = authoritativeRow(replica, key);
+			const sortKey = row && (row.sortKey ?? sort(flattenRow(row)));
+			if (previous !== undefined && compareWindowRows(previous, key, previousSortKey, sortKey) > 0) {
+				return false;
+			}
+			previous = key;
+			previousSortKey = sortKey;
+		}
+		return true;
+	}
+
+	#sorted(ids: ReadonlySet<string>, replica: ScopeReplica, config: ReplicaFeedConfig, optimistic: boolean): string[] {
 		const keys = [...ids];
 		const { sort } = config;
 		if (!sort) {
@@ -695,13 +742,7 @@ export class ReplicaStore {
 				return [key, row && (row.sortKey ?? sort(flattenRow(row)))] as const;
 			})
 		);
-		return keys.sort((a, b) => {
-			const left = sortKeys.get(a);
-			const right = sortKeys.get(b);
-			return left && right
-				? compareSortKeys(left, right) || (a < b ? -1 : Number(a !== b))
-				: Number(!left) - Number(!right);
-		});
+		return keys.sort((a, b) => compareWindowRows(a, b, sortKeys.get(a), sortKeys.get(b)));
 	}
 
 	#setIds(window: WindowState, ids: readonly string[], c: Changes): void {

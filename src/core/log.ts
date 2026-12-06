@@ -1,6 +1,6 @@
 import type { AnyFeed, HasAnyOutcome } from '../contract/index.ts';
-import { byteLengthUtf8, fnv1aHash, syncError } from '../shared/index.ts';
-import type { DeltaOp, JsonValue, SyncWireError } from '../shared/index.ts';
+import { byteLengthUtf8, fnv1aHash, isJsonObject, syncError } from '../shared/index.ts';
+import type { DeltaOp, JsonArray, JsonObject, JsonValue, SyncWireError } from '../shared/index.ts';
 
 type UpsertOp = Extract<DeltaOp, { readonly op: 'upsert' | 'attachUpsert' }>;
 export type JournalOp =
@@ -284,29 +284,60 @@ function nextLogSequence(head: number): number {
 	return head + 1;
 }
 
+function commitRevision(
+	op: Exclude<JournalOp, { op: 'advance' }>,
+	base: number,
+	end: number,
+	previous: number,
+	count: number
+) {
+	if (!Number.isSafeInteger(op.rev) || op.rev < 0) {
+		throw syncError('Protocol', 'Row revision must be a non-negative safe integer');
+	}
+	const rev = op.rev <= base ? Math.max(base + count, previous + 1) : op.rev;
+	if (count >= REVISION_STRIDE || rev <= previous || rev >= end) {
+		throw syncError('Protocol', 'Invalid commit row revision');
+	}
+	return rev === op.rev ? op : { ...op, rev };
+}
+
 function commitRevisions(input: AppendLogInput, seq: number): AppendLogInput {
 	const base = (seq - 1) * REVISION_STRIDE;
 	const end = seq * REVISION_STRIDE;
+	if (input.ops.length <= 1) {
+		const op = input.ops[0];
+		if (!op || op.op === 'advance') {
+			return input;
+		}
+		const revised = commitRevision(op, base, end, base, 1);
+		return revised === op ? input : { ...input, ops: [revised] };
+	}
 	const revisions = new Map<string, number>();
 	let count = 0;
 	const ops = input.ops.map((op) => {
 		if (op.op === 'advance') {
 			return op;
 		}
-		if (!Number.isSafeInteger(op.rev) || op.rev < 0) {
-			throw syncError('Protocol', 'Row revision must be a non-negative safe integer');
-		}
-		const key = JSON.stringify(['kind' in op ? op.kind : null, op.key]);
-		const previous = revisions.get(key) ?? base;
-		count++;
-		const rev = op.rev <= base ? Math.max(base + count, previous + 1) : op.rev;
-		if (count >= REVISION_STRIDE || rev <= previous || rev >= end) {
-			throw syncError('Protocol', 'Invalid commit row revision');
-		}
-		revisions.set(key, rev);
-		return rev === op.rev ? op : { ...op, rev };
+		const key = 'kind' in op ? `\0${op.kind.length}:${op.kind}${op.key}` : `\x01${op.key}`;
+		const revised = commitRevision(op, base, end, revisions.get(key) ?? base, ++count);
+		revisions.set(key, revised.rev);
+		return revised;
 	});
 	return { ...input, ops };
+}
+
+function deepFreeze(value: Omit<AppendLogInput, 'now'>): void {
+	const pending: (Omit<AppendLogInput, 'now'> | JsonObject | JsonArray)[] = [value];
+	while (pending.length) {
+		const object = pending.pop()!;
+		const children: readonly unknown[] = Array.isArray(object) ? object : Object.values(object);
+		for (const child of children) {
+			if (isJsonObject(child) || Array.isArray(child)) {
+				pending.push(child);
+			}
+		}
+		Object.freeze(object);
+	}
 }
 
 export function memoryLog(options?: MemoryLogOptions): MemoryLog {
@@ -442,21 +473,52 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			}
 			return left < source.entries.length ? [{ entries: source.entries, offset: left }] : [];
 		});
-		while (entries.length < maxEntries && cursors.length) {
-			let first = 0;
-			for (let i = 1; i < cursors.length; i++) {
-				const cursor = cursors[i]!;
-				const best = cursors[first]!;
-				if (cursor.entries[cursor.offset]!.seq < best.entries[best.offset]!.seq) {
-					first = i;
+		if (cursors.length > 4) {
+			type Cursor = (typeof cursors)[number];
+			const sequence = (cursor: Cursor) => cursor.entries[cursor.offset]!.seq;
+			const siftDown = (start: number, cursor: Cursor) => {
+				let index = start;
+				while (index * 2 + 1 < cursors.length) {
+					let child = index * 2 + 1;
+					if (child + 1 < cursors.length && sequence(cursors[child + 1]!) < sequence(cursors[child]!)) {
+						child++;
+					}
+					if (sequence(cursor) <= sequence(cursors[child]!)) {
+						break;
+					}
+					cursors[index] = cursors[child]!;
+					index = child;
+				}
+				cursors[index] = cursor;
+			};
+			for (let i = (cursors.length >>> 1) - 1; i >= 0; i--) {
+				siftDown(i, cursors[i]!);
+			}
+			while (entries.length < maxEntries && cursors.length) {
+				const cursor = cursors[0]!;
+				entries.push(cursor.entries[cursor.offset++]!);
+				const next = cursor.offset === cursor.entries.length ? cursors.pop()! : cursor;
+				if (cursors.length) {
+					siftDown(0, next);
 				}
 			}
-			const cursor = cursors[first]!;
-			const entry = cursor.entries[cursor.offset++]!;
-			entries.push(entry);
-			if (cursor.offset === cursor.entries.length) {
-				cursors[first] = cursors.at(-1)!;
-				cursors.pop();
+		} else {
+			while (entries.length < maxEntries && cursors.length) {
+				let first = 0;
+				for (let i = 1; i < cursors.length; i++) {
+					const cursor = cursors[i]!;
+					const best = cursors[first]!;
+					if (cursor.entries[cursor.offset]!.seq < best.entries[best.offset]!.seq) {
+						first = i;
+					}
+				}
+				const cursor = cursors[first]!;
+				const entry = cursor.entries[cursor.offset++]!;
+				entries.push(entry);
+				if (cursor.offset === cursor.entries.length) {
+					cursors[first] = cursors.at(-1)!;
+					cursors.pop();
+				}
 			}
 		}
 		return { ok: true, epoch, head, entries };
@@ -505,8 +567,10 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			}
 			tenant.lastAppendAt = clock;
 			tenant.head = seq;
+			const detached = JSON.parse(serialized) as typeof data;
+			deepFreeze(detached);
 			const entry: LogEntry = Object.freeze({
-				...(JSON.parse(serialized, (_key, value) => Object.freeze(value)) as typeof data),
+				...detached,
 				seq,
 				epoch,
 				ts: now,

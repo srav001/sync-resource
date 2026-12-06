@@ -27,7 +27,7 @@ import type { CachedWindowRecord, ClientCommand, OpenWindowSpec } from '../core/
 import { TransportLeader } from '../core/leader.ts';
 import type { LeaderRole, LockAdapter } from '../core/leader.ts';
 import type { PendingMutation, RecordedPatchOp } from '../core/ledger.ts';
-import { authoritativeRow, sameIds, VALUE_KEY } from '../core/replica.ts';
+import { authoritativeRow, VALUE_KEY } from '../core/replica.ts';
 import type { ReplicaFeedConfig, RowRecord, Snapshot, WindowState, WindowStatus } from '../core/replica.ts';
 import {
 	byteLengthUtf8,
@@ -62,18 +62,18 @@ import type {
 	SyncError
 } from '../shared/index.ts';
 import type { CacheAdapter, CachePermit } from './cache.ts';
-import { createBroadcastChannelPort, createWebLockAdapter, ResponseWaiters } from './transports.ts';
-import type { SyncTransport, TransportConnection } from './transports.ts';
+import {
+	createBroadcastChannelPort,
+	createWebLockAdapter,
+	httpSseTransport as createHttpSseTransport,
+	ResponseWaiters,
+	wsTransport as createWsTransport
+} from './transports.ts';
+import type { HttpSseOptions, SyncTransport, TransportConnection, WsOptions } from './transports.ts';
 
 export { indexedDbAdapter, memoryCacheAdapter } from './cache.ts';
 export type { IndexedDbOptions } from './cache.ts';
-export {
-	createBroadcastChannelPort,
-	createMemoryMultiTabBus,
-	createWebLockAdapter,
-	httpSseTransport,
-	wsTransport
-} from './transports.ts';
+export { createBroadcastChannelPort, createMemoryMultiTabBus, createWebLockAdapter } from './transports.ts';
 export type {
 	ClientWebSocketLike,
 	HttpSseOptions,
@@ -88,6 +88,25 @@ export type { CachedWindowRecord } from '../core/client-kernel.ts';
 export type { LeaderRole, LockAdapter } from '../core/leader.ts';
 export type { WindowStatus } from '../core/replica.ts';
 export type { Port } from '../shared/index.ts';
+
+// SAFETY: Trust the decoder by function identity, not a transport's advertised kind.
+const validatedSnapshots = new WeakSet<SyncTransport['snapshot']>();
+
+function snapshotMethod(transport: { readonly snapshot: SyncTransport['snapshot'] }): SyncTransport['snapshot'] {
+	return transport.snapshot;
+}
+
+export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
+	const transport = createHttpSseTransport(baseUrl, options);
+	validatedSnapshots.add(snapshotMethod(transport));
+	return transport;
+}
+
+export function wsTransport(url: string, options?: WsOptions): SyncTransport {
+	const transport = createWsTransport(url, options);
+	validatedSnapshots.add(snapshotMethod(transport));
+	return transport;
+}
 
 type Listener = () => void;
 type Subscribe = (listener: Listener) => () => void;
@@ -216,8 +235,7 @@ export interface SyncClientControl extends EventsHandle {
 	actorOn(listener: (payload: JsonValue, event: EventFrame) => void, options?: EventOptions): EventsHandle;
 }
 
-type ReadRequest = SnapshotReqFrame | JobStatusReqFrame;
-type Request = ReadRequest | ActionReqFrame;
+type Request = JobStatusReqFrame | ActionReqFrame;
 interface LensMutation {
 	readonly mutation: PendingMutation;
 	readonly missing: ReadonlyMap<string, JsonObject>;
@@ -258,6 +276,15 @@ function wireValue(cause: unknown): JsonValue {
 	return cause;
 }
 
+function samePatchField(previous: JsonValue, next: JsonValue): boolean {
+	return (
+		previous === next ||
+		((isJsonObject(previous) || Array.isArray(previous)) &&
+			(isJsonObject(next) || Array.isArray(next)) &&
+			stableJson(previous) === stableJson(next))
+	);
+}
+
 function syncValue<T>(value: Awaitable<T>): T {
 	if (value instanceof Promise) {
 		value.catch(() => {});
@@ -270,19 +297,19 @@ function sortKey(cause: unknown): cause is SortKey {
 	return Array.isArray(cause) && cause.every((key) => isString(key) || isFiniteNumber(key));
 }
 
-function snapshotRow(cause: unknown): cause is RowRecord {
+function snapshotRow(cause: unknown, validated: boolean): cause is RowRecord {
 	return (
 		isJsonObject(cause) &&
 		isString(cause.key) &&
 		Number.isSafeInteger(cause.rev) &&
-		isJsonValue(cause.row) &&
+		(validated ? Object.hasOwn(cause, 'row') : isJsonValue(cause.row)) &&
 		(cause.sortKey === undefined || sortKey(cause.sortKey)) &&
 		(cause.sourceScope === undefined || isString(cause.sourceScope))
 	);
 }
 
-function snapshotRows(cause: unknown): cause is readonly RowRecord[] {
-	return Array.isArray(cause) && cause.every(snapshotRow);
+function snapshotRows(cause: unknown, validated: boolean): cause is readonly RowRecord[] {
+	return Array.isArray(cause) && cause.every((row) => snapshotRow(row, validated));
 }
 
 function isSortRange(cause: unknown): cause is SortRange {
@@ -295,7 +322,7 @@ function isSortRange(cause: unknown): cause is SortRange {
 	);
 }
 
-function parseSnapshot(frame: ResOkFrame): Snapshot {
+function parseSnapshot(frame: ResOkFrame, validated: boolean): Snapshot {
 	const data = frame.data;
 	if (!isJsonObject(data)) {
 		throw syncError('Protocol', 'Expected a positioned snapshot.');
@@ -304,7 +331,7 @@ function parseSnapshot(frame: ResOkFrame): Snapshot {
 	const at = frame.at ?? data.at;
 	const epoch = frame.epoch ?? data.epoch;
 	if (
-		!snapshotRows(items) ||
+		!snapshotRows(items, validated) ||
 		!isFiniteNumber(at) ||
 		!Number.isSafeInteger(at) ||
 		at < 0 ||
@@ -319,7 +346,7 @@ function parseSnapshot(frame: ResOkFrame): Snapshot {
 	}
 	const attachedRows = Object.fromEntries(
 		Object.entries(attached ?? {}).map(([kind, rows]) => {
-			if (!snapshotRows(rows)) {
+			if (!snapshotRows(rows, validated)) {
 				throw syncError('Protocol', 'Invalid attached snapshot rows.');
 			}
 			return [kind, rows];
@@ -782,7 +809,7 @@ class Client {
 			});
 	}
 
-	async #request(req: Request, signal?: AbortSignal): Promise<ResFrame> {
+	#relayRequest(req: Request | SnapshotReqFrame, signal?: AbortSignal): Promise<ResFrame> | undefined {
 		if (signal?.aborted) {
 			throw syncError('Cancelled', 'Sync request cancelled.');
 		}
@@ -792,15 +819,14 @@ class Client {
 			}
 			return this.#remote.request(req, (frame) => this.#send(frame), signal);
 		}
-		switch (req.op) {
-			case 'snapshot':
-			case 'extend':
-				return this.#transport.snapshot(req, signal);
-			case 'jobStatus':
-				return this.#transport.jobStatus(req, signal);
-			case 'action':
-				return this.#transport.action(req);
-		}
+		return undefined;
+	}
+
+	async #request(req: Request, signal?: AbortSignal): Promise<ResFrame> {
+		return (
+			this.#relayRequest(req, signal) ??
+			(req.op === 'jobStatus' ? this.#transport.jobStatus(req, signal) : this.#transport.action(req))
+		);
 	}
 
 	async #dispatchAction(frame: ActionReqFrame): Promise<void> {
@@ -905,8 +931,6 @@ class Client {
 							break;
 						case 'mutationFailed':
 							this.#actions.get(command.mutationId)?.reject(command.error);
-							break;
-						case 'response':
 							break;
 						case 'error':
 							this.report(command.error);
@@ -1032,15 +1056,25 @@ class Client {
 			clientNamespace: this.#namespace,
 			gen
 		};
-		const frame = successful(
-			await this.#request(request, signal).catch((cause) => {
-				throw signal.aborted ? syncError('Cancelled', 'Snapshot cancelled.') : normalizeSyncError(cause);
-			})
-		);
+		let response: ResFrame;
+		let validated = false;
+		try {
+			const relay = this.#relayRequest(request, signal);
+			if (relay) {
+				response = await relay;
+			} else {
+				const snapshot = snapshotMethod(this.#transport);
+				validated = validatedSnapshots.has(snapshot);
+				response = await (validated ? snapshot(request, signal) : this.#transport.snapshot(request, signal));
+			}
+		} catch (cause) {
+			throw signal.aborted ? syncError('Cancelled', 'Snapshot cancelled.') : normalizeSyncError(cause);
+		}
+		const frame = successful(response);
 		if (signal.aborted || state.repairGen !== repairGen) {
 			throw syncError('Cancelled', 'Snapshot cancelled.');
 		}
-		const page = parseSnapshot(frame);
+		const page = parseSnapshot(frame, validated);
 		const applied = extend
 			? this.#kernel.applyExtend(subId, gen, page)
 			: this.#kernel.applySnapshot(subId, gen, page, repairGen);
@@ -1156,8 +1190,7 @@ class Client {
 								const patch = Object.fromEntries(
 									Object.entries(after).filter(
 										([key, value]) =>
-											!Object.hasOwn(before, key) ||
-											stableJson(before[key]!) !== stableJson(value)
+											!Object.hasOwn(before, key) || !samePatchField(before[key]!, value)
 									)
 								);
 								if (Object.keys(patch).length) {
@@ -1431,13 +1464,6 @@ function coversMutation(window: WindowState, mutation: PendingMutation): boolean
 	);
 }
 
-interface WindowView {
-	readonly ids: readonly string[];
-	readonly status: WindowStatus;
-	readonly hasMore: boolean;
-	readonly meta?: JsonValue;
-}
-
 interface WindowRead {
 	readonly task: Task<void>;
 	readonly gen: number;
@@ -1457,7 +1483,6 @@ class ClientWindow implements EventsHandle {
 	readonly #cleanup = new Set<Listener>();
 	readonly #lens?: AnyLensContract;
 	#state?: WindowState;
-	#view?: WindowView;
 	#params: JsonValue = null;
 	#pending?: WindowRead;
 	#repairTimer?: ReturnType<typeof setTimeout>;
@@ -1482,18 +1507,18 @@ class ClientWindow implements EventsHandle {
 
 	install(state: WindowState): void {
 		this.#state = state;
-		for (const sub of this.#subscriptions) {
-			sub.remove = sub.bind(state);
-		}
-		this.subscribe((window) =>
-			this.#client.kernel.subscribeWindowIds(window.subId, () => {
-				if (window.status === 'revoked') {
+		this.onDispose(
+			this.#client.kernel.subscribeWindowIds(state.subId, () => {
+				if (state.status === 'revoked') {
 					this.#pending?.task.controller.abort();
 					clearTimeout(this.#repairTimer);
 				}
 				this.#notifyView();
 			})
 		);
+		for (const sub of this.#subscriptions) {
+			sub.remove = sub.bind(state);
+		}
 		for (const sub of this.#subscriptions) {
 			if (sub.initial) {
 				this.#notify(sub.initial);
@@ -1538,36 +1563,22 @@ class ClientWindow implements EventsHandle {
 			this.#client.closeWindow(this.#state);
 		}
 		this.#state = undefined;
-		this.#view = undefined;
 	};
 
 	readonly [Symbol.dispose] = this.dispose;
-	readonly status = (): WindowStatus => (this.#disposed ? 'idle' : (this.#state?.status ?? 'loading'));
-	readonly hasMore = () => {
-		const next = this.#state?.next;
-		return !this.#disposed && Boolean(next) && next !== 'end' && this.status() !== 'revoked';
-	};
-	readonly ids = () => {
-		const ids = this.#state ? this.#client.kernel.replica.readWindowIds(this.#state.subId) : [];
-		return this.#view && sameIds(this.#view.ids, ids) ? this.#view.ids : ids;
-	};
+	get #view() {
+		return this.#state && this.#client.kernel.windowView(this.#state.subId);
+	}
+
+	readonly status = (): WindowStatus => (this.#disposed ? 'idle' : (this.#view?.status ?? 'loading'));
+	readonly hasMore = () => this.#view?.hasMore ?? false;
+	readonly ids = () => this.#view?.ids ?? [];
 	readonly extend: ReadEffect = (signal) => this.#read(true, signal);
 	readonly refresh: ReadEffect = (signal) => this.#read(false, signal);
 
 	#notifyView(): void {
-		const view = { ids: this.ids(), status: this.status(), meta: this.meta(), hasMore: this.hasMore() };
-		const previous = this.#view;
-		this.#view = view;
-		if (
-			!previous ||
-			view.ids !== previous.ids ||
-			view.status !== previous.status ||
-			view.meta !== previous.meta ||
-			view.hasMore !== previous.hasMore
-		) {
-			for (const listener of this.#viewListeners) {
-				this.#notify(listener);
-			}
+		for (const listener of this.#viewListeners) {
+			this.#notify(listener);
 		}
 	}
 
@@ -1658,7 +1669,7 @@ class ClientWindow implements EventsHandle {
 	}
 
 	meta(): JsonValue | undefined {
-		return this.#state?.meta;
+		return this.#view?.meta;
 	}
 
 	repair(gen: number, repairGen: number): void {
@@ -1713,14 +1724,11 @@ class ClientWindow implements EventsHandle {
 		}
 		pending?.task.controller.abort();
 		const task = new Task((active) =>
-			this.#client
-				.read(state, this.#params, extend, active)
-				.then(() => this.#notifyView())
-				.finally(() => {
-					if (this.#pending?.task === task) {
-						this.#pending = undefined;
-					}
-				})
+			this.#client.read(state, this.#params, extend, active).finally(() => {
+				if (this.#pending?.task === task) {
+					this.#pending = undefined;
+				}
+			})
 		);
 		this.#pending = { task, gen, repairGen, extend };
 		return task.join(signal);

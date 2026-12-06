@@ -975,6 +975,7 @@ describe('transport leader', () => {
 		const { first, second, tab, request } = transportPair();
 		const late = tab('t3');
 		try {
+			vi.stubGlobal('localStorage', undefined);
 			selectTab(page, document);
 			first.start();
 			await vi.advanceTimersByTimeAsync(0);

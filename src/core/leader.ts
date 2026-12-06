@@ -453,9 +453,7 @@ export class TransportLeader {
 		} else if (message.startsWith('F	')) {
 			const termEnd = message.indexOf('	', 2);
 			const tabEnd = message.indexOf('	', termEnd + 1);
-			const coalesced = message.charCodeAt(0) === 76;
-			const target = message.slice(termEnd + 1, tabEnd);
-			const tab = coalesced ? tabPrefix(target) : target;
+			const tab = message.slice(termEnd + 1, tabEnd);
 			if (
 				termEnd > 2 &&
 				tabEnd > termEnd &&
@@ -464,7 +462,7 @@ export class TransportLeader {
 				this.#state !== 'leader'
 			) {
 				this.#watchLeader();
-				this.#deliver(message.slice((coalesced ? termEnd : tabEnd) + 1));
+				this.#deliver(message.slice(tabEnd + 1));
 			}
 		}
 	}

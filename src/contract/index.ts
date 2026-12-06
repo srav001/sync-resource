@@ -42,6 +42,7 @@ export type {
 	ReplayConfig,
 	SnapshotContext,
 	SnapshotResult,
+	StateFeedKeys,
 	Tx,
 	ValueContract,
 	ValueSnapshotResult,

@@ -107,7 +107,6 @@ export type ClientCommand =
 	  }
 	| { readonly type: 'mutationReceipt'; readonly mutationId: string; readonly response: ResFrame }
 	| { readonly type: 'mutationFailed'; readonly mutationId: string; readonly error: SyncError }
-	| { readonly type: 'response' }
 	| { readonly type: 'error'; readonly error: SyncError };
 
 type Listener = () => void;
@@ -121,17 +120,16 @@ interface Subscription {
 	remainingCredit: number;
 }
 
-interface WindowListenerState {
+interface WindowView {
 	readonly ids: readonly string[];
 	readonly status: WindowState['status'];
 	readonly meta?: JsonValue;
-	readonly debt: boolean;
-	readonly next: string;
+	readonly hasMore: boolean;
 }
 
 interface WindowListeners {
 	readonly listeners: Set<Listener>;
-	previous: WindowListenerState;
+	view: WindowView;
 }
 
 function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): () => void {
@@ -193,10 +191,6 @@ export class ClientKernel {
 		this.options = options;
 		this.ledger = new PendingLedger(options.maxPendingWrites);
 		this.#presenter = options.presenter ?? new EventPresenter(options.tabId);
-	}
-
-	get defaultCredit(): number {
-		return this.#defaultCredit;
 	}
 
 	drainCommands(): readonly ClientCommand[] {
@@ -331,6 +325,10 @@ export class ClientKernel {
 		this.#notify(mutation.scopeKey, undefined, changes);
 	}
 
+	windowView(subId: string): WindowView | undefined {
+		return this.#windowListeners.get(subId)?.view;
+	}
+
 	subscribeWindowIds(subId: string, listener: Listener): () => void {
 		const window = this.#subscriptions.get(subId)?.window;
 		if (!window) {
@@ -338,7 +336,7 @@ export class ClientKernel {
 		}
 		const state = this.#windowListeners.get(subId) ?? {
 			listeners: new Set<Listener>(),
-			previous: this.#windowView(window)
+			view: this.#windowView(window)
 		};
 		this.#windowListeners.set(subId, state);
 		state.listeners.add(listener);
@@ -835,13 +833,13 @@ export class ClientKernel {
 		}
 	}
 
-	#windowView(window: WindowState): WindowListenerState {
+	#windowView(window: WindowState, previous?: WindowView): WindowView {
+		const ids = this.replica.readWindowIds(window.subId);
 		return {
-			ids: this.replica.readWindowIds(window.subId),
+			ids: previous && sameIds(previous.ids, ids) ? previous.ids : ids,
 			status: window.status,
-			debt: window.debt,
 			meta: window.meta,
-			next: window.next
+			hasMore: Boolean(window.next) && window.next !== 'end' && window.status !== 'revoked'
 		};
 	}
 
@@ -850,19 +848,15 @@ export class ClientKernel {
 		if (!registered) {
 			return;
 		}
-		const next = this.#windowView(window);
-		const previous = registered.previous;
-		registered.previous = next;
+		const previous = registered.view;
+		const next = this.#windowView(window, previous);
 		if (
+			previous.ids !== next.ids ||
 			previous.status !== next.status ||
-			previous.debt !== next.debt ||
-			previous.next !== next.next ||
-			!sameIds(previous.ids, next.ids) ||
-			(previous.meta !== next.meta &&
-				(previous.meta === undefined ||
-					next.meta === undefined ||
-					stableJson(previous.meta) !== stableJson(next.meta)))
+			previous.meta !== next.meta ||
+			previous.hasMore !== next.hasMore
 		) {
+			registered.view = next;
 			for (const listener of registered.listeners) {
 				listeners.add(listener);
 			}
@@ -894,8 +888,18 @@ export class ClientKernel {
 				listeners.add(listener);
 			}
 		}
-		const windows = this.replica.replicas.get(scopeKey)?.windows;
-		const candidates = ledger?.affectedKeys.size ? windows?.keys() : update?.changedWindows;
+		const replica = this.replica.replicas.get(scopeKey);
+		const windows = replica?.windows;
+		let overlayHit = false;
+		if (replica?.overlayRows.size && update?.changedRowKeys.size) {
+			for (const key of update.changedRowKeys) {
+				if (replica.overlayRows.has(key)) {
+					overlayHit = true;
+					break;
+				}
+			}
+		}
+		const candidates = ledger?.affectedKeys.size || overlayHit ? windows?.keys() : update?.changedWindows;
 		for (const subId of candidates ?? []) {
 			const window = windows?.get(subId);
 			if (window) {

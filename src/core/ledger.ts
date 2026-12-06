@@ -1,13 +1,26 @@
 import type { Tx } from '../contract/index.ts';
 import { isJsonObject, normalizeSyncError, syncError } from '../shared/index.ts';
 import type { JsonObject, JsonValue, SyncError } from '../shared/index.ts';
-import { authoritativeRow, bumpRow, flattenRow, VALUE_KEY } from './replica.ts';
+import { authoritativeRow, bumpRow, flattenRow, VALUE_KEY, windowMembers } from './replica.ts';
 import type { RowRecord, ScopeReplica } from './replica.ts';
 
 export type RecordedPatchOp =
 	| { readonly kind: 'put'; readonly key: string; readonly row: JsonValue }
 	| { readonly kind: 'patch'; readonly key: string; readonly fields: JsonObject }
 	| { readonly kind: 'remove'; readonly key: string };
+
+function intersects(ids: readonly string[], keys: ReadonlySet<string>): boolean {
+	if (!ids.length || !keys.size) {
+		return false;
+	}
+	const members = windowMembers(ids);
+	for (const key of keys) {
+		if (members.has(key)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 export type PendingMutationState = 'queued' | 'in_flight' | 'acked_waiting_coverage' | 'settled' | 'failed';
 
@@ -510,9 +523,7 @@ export class PendingLedger {
 		if (!windows.length) {
 			return true;
 		}
-		const affected = windows.filter(
-			(window) => window.isValue || window.ids.some((key) => mutation.writtenKeys.has(key))
-		);
+		const affected = windows.filter((window) => window.isValue || intersects(window.ids, mutation.writtenKeys));
 		const { ackAt, ackEpoch } = mutation;
 		const retired = ackEpoch !== undefined && replica.pastEpochs.has(ackEpoch);
 		return (

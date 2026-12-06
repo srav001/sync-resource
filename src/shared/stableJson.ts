@@ -110,15 +110,18 @@ export interface SortRange {
 	readonly toInclusive?: boolean;
 }
 
-export function compareSortKeys(a: SortKey, b: SortKey): number {
-	for (const key of [a, b]) {
-		for (let index = 0; index < key.length; index++) {
-			const part = key[index];
-			if (!isString(part) && !isFiniteNumber(part)) {
-				throw new RangeError('Sort keys must contain only strings and finite numbers.');
-			}
+function validateSortKey(key: SortKey): void {
+	for (let index = 0; index < key.length; index++) {
+		const part = key[index];
+		if (!isString(part) && !isFiniteNumber(part)) {
+			throw new RangeError('Sort keys must contain only strings and finite numbers.');
 		}
 	}
+}
+
+export function compareSortKeys(a: SortKey, b: SortKey): number {
+	validateSortKey(a);
+	validateSortKey(b);
 	const length = Math.min(a.length, b.length);
 	for (let i = 0; i < length; i++) {
 		const left = a[i]!;

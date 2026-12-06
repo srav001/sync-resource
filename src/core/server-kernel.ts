@@ -38,6 +38,7 @@ import { MAX_SAFE_LOG_SEQ } from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
+	LogEntry,
 	MutationReceiptKey,
 	MutationReceiptRecord,
 	ReplayResult,
@@ -128,10 +129,13 @@ export interface PublishCommitInput extends AppendLogInput {
 	readonly events?: readonly CommitEvent[];
 }
 
+type LensDecodeCache = Map<AnyLensContract['from']['item'], readonly DecodedOp[]>;
+
 export type LensProjection = (
 	lens: AnyLensContract,
 	sourceScope: string,
-	ops: readonly DeltaOp[]
+	ops: readonly DeltaOp[],
+	cache?: LensDecodeCache
 ) => readonly DeltaOp[];
 
 interface MutationAction {
@@ -278,9 +282,22 @@ export function projectLensFromDecoded<Target>(
 		: projected.filter((op): op is DeltaOp => !(op instanceof Promise));
 }
 
-function decodeLensOps(lens: AnyLensContract, ops: readonly DeltaOp[]): readonly DecodedOp[] {
-	const codec = standardCodecAdapter.compile(lens.from.item);
-	return ops.map((op) => (op.op === 'upsert' ? { ...op, row: syncCodec(codec.decode(op.row)) } : op));
+export function decodeLensOps(
+	lens: AnyLensContract,
+	ops: readonly DeltaOp[],
+	decode: (row: JsonValue) => unknown,
+	cache?: LensDecodeCache
+): readonly DecodedOp[] {
+	// SAFETY: User mapping, matching and target encoding must not share decoded rows.
+	const shared = lens.pick && !lens.map && lens.where === undefined && lens.item === undefined ? cache : undefined;
+	const schema = lens.from.item;
+	const cached = shared?.get(schema);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const decoded = ops.map((op) => (op.op === 'upsert' ? { ...op, row: decode(op.row) } : op));
+	shared?.set(schema, decoded);
+	return decoded;
 }
 
 function encodeLensOps(lens: AnyLensContract, sourceScope: string, ops: readonly DecodedOp[]): readonly DeltaOp[] {
@@ -295,9 +312,14 @@ function encodeLensOps(lens: AnyLensContract, sourceScope: string, ops: readonly
 	});
 }
 
-function projectLensOps(lens: AnyLensContract, sourceScope: string, ops: readonly DeltaOp[]): readonly DeltaOp[] {
-	return encodeLensOps(lens, sourceScope, decodeLensOps(lens, ops));
-}
+const projectLensOps: LensProjection = (lens, sourceScope, ops, cache) => {
+	const codec = standardCodecAdapter.compile(lens.from.item);
+	return encodeLensOps(
+		lens,
+		sourceScope,
+		decodeLensOps(lens, ops, (row) => syncCodec(codec.decode(row)), cache)
+	);
+};
 
 function getSentSeq(this: SubSlot): number {
 	return this.sentSeq;
@@ -1113,46 +1135,48 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		};
 	}
 
-	publishCommit(input: PublishCommitInput): { readonly seq: number; readonly epoch: string } {
-		const { events, ...data } = input;
-		checkTenant(data.tenantId);
-		const tenantPrefix = `${data.tenantId}\0`;
+	appendCommit(input: PublishCommitInput, beforeAppend?: () => void) {
+		const { events = [], ...delta } = input;
+		checkTenant(delta.tenantId);
+		const tenantPrefix = `${delta.tenantId}\0`;
 		if (
-			!data.sourceScope.startsWith(`${tenantPrefix}${data.feedName}\0`) ||
-			events?.some((event) => event.sourceScope !== undefined && !event.sourceScope.startsWith(tenantPrefix))
+			!delta.sourceScope.startsWith(`${tenantPrefix}${delta.feedName}\0`) ||
+			events.some((event) => event.sourceScope !== undefined && !event.sourceScope.startsWith(tenantPrefix))
 		) {
 			throw syncError('Protocol', 'Commit source scope is outside its tenant or feed');
 		}
-		const entry = this.log.append(data);
-		let decoded: readonly DecodedOp[] | undefined;
+		beforeAppend?.();
+		return { entry: this.log.append(delta), events };
+	}
+
+	publishCommit(input: PublishCommitInput): { readonly seq: number; readonly epoch: string } {
+		const { entry, events } = this.appendCommit(input);
+		this.broadcastCommit(entry, events);
+		return { seq: entry.seq, epoch: entry.epoch };
+	}
+
+	broadcastCommit(entry: LogEntry, events: readonly CommitEvent[]): void {
+		const cache: LensDecodeCache = new Map();
 		this.router.broadcastDelta({
-			sourceScope: entry.sourceScope,
-			epoch: entry.epoch,
+			...entry,
 			fromExclusive: entry.seq - 1,
 			throughInclusive: entry.seq,
-			ops: entry.ops,
-			writerNamespace: entry.writerNamespace,
-			writerActorId: entry.writerActorId,
-			mutationId: entry.mutationId,
-			tenantId: entry.tenantId,
 			projectLens: (slot, ops) => {
 				const lens = this.contract.feedByName.get(slot.feedName)?.feed;
-				if (lens?._kind !== 'lens') {
-					return ops;
-				}
-				return this.#projectLens === projectLensOps
-					? encodeLensOps(lens, entry.sourceScope, (decoded ??= decodeLensOps(lens, ops)))
-					: this.#projectLens(lens, entry.sourceScope, ops);
+				return lens?._kind === 'lens' ? this.#projectLens(lens, entry.sourceScope, ops, cache) : ops;
 			}
 		});
-		for (const event of events ?? []) {
+		this.broadcastCommitEvents(entry.sourceScope, events);
+	}
+
+	broadcastCommitEvents(sourceScope: string, events: readonly CommitEvent[]): void {
+		for (const event of events) {
 			this.router.broadcastEvent(
-				event.sourceScope ?? entry.sourceScope,
+				event.sourceScope ?? sourceScope,
 				event.eventId ?? crypto.randomUUID(),
 				event.payload
 			);
 		}
-		return { seq: entry.seq, epoch: entry.epoch };
 	}
 
 	publishEvent(tenantId: string, feedName: string, scopeId: JsonValue, payload: JsonValue) {

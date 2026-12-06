@@ -11,6 +11,7 @@ import type { ConnectionSink } from '../../src/core/router.ts';
 import { makeScopeKey, makeSourceScope, projectLensFromDecoded, ServerKernel } from '../../src/core/server-kernel.ts';
 import type { PositionedSnapshot, PrincipalContext } from '../../src/core/server-kernel.ts';
 import { createNodeSseSink, createWebSseSink, serve } from '../../src/server/index.ts';
+import { snapshotPlan } from '../../src/server/shared.ts';
 import { decodeDeltaBody, decodeServerFrame, PROTOCOL_VERSION } from '../../src/shared/index.ts';
 import type { ActionReqFrame, DeltaOp, ServerWireFrame, SubAddSpec } from '../../src/shared/index.ts';
 
@@ -357,7 +358,7 @@ describe('kernel mutation preparation', () => {
 });
 
 describe('kernel routing', () => {
-	it('encodes one payload per window class, and sends mutation-only advances only to the writer', () => {
+	it('shares one encoded payload across identical window classes while keeping routing groups separate, and sends mutation-only advances only to the writer', () => {
 		const kernel = new ServerKernel(definition, memoryLog({ epoch: 'live' }));
 		const first = connect(kernel, 'first', writer);
 		const second = connect(kernel, 'second', { ...writer, actorId: 'reader', principalId: 'reader' });
@@ -365,7 +366,7 @@ describe('kernel routing', () => {
 		subscribe(kernel, 'second', sub('t5.1'));
 		using broadcast = vi.spyOn(kernel.router, 'broadcastDelta');
 		expect(kernel.publishCommit(commit)).toEqual({ seq: 1, epoch: 'live' });
-		expect(broadcast).toHaveReturnedWith({ encodedPayloads: 2, connectionsWritten: 2, delivered: 5, evicted: 0 });
+		expect(broadcast).toHaveReturnedWith({ encodedPayloads: 1, connectionsWritten: 2, delivered: 5, evicted: 0 });
 		const body = { epoch: 'live', fromExclusive: 0, throughInclusive: 1, ops: [upsert] };
 		expect(first.lines.map(unpack)).toEqual([
 			{ header: 't1.1@1,t2.1@1,t3.1@1', body },
@@ -506,8 +507,8 @@ describe('kernel routing', () => {
 					throughInclusive: 1,
 					ops: [{ ...upsert, row: { ...row, title: 'é'.repeat(70 * 1024) } }]
 				})
-			).toEqual({ delivered: 96, connectionsWritten: 96, encodedPayloads: 8, evicted: 0 });
-			expect(encode.mock.calls.filter(([text]) => text?.startsWith('{"epoch":'))).toHaveLength(8);
+			).toEqual({ delivered: 96, connectionsWritten: 96, encodedPayloads: 1, evicted: 0 });
+			expect(encode.mock.calls.filter(([text]) => text?.startsWith('{"epoch":'))).toHaveLength(1);
 			expect(write).toHaveBeenCalledTimes(96);
 		} finally {
 			encode.mockRestore();
@@ -1466,5 +1467,13 @@ describe('server transports and persistence', () => {
 		expect(committed.journal.getReceipt(key)).toBeUndefined();
 		expect(peer.lines).toEqual([]);
 		expect(peer.frames).toEqual([]);
+	});
+});
+
+describe('server snapshot positions', () => {
+	it.each([-1, 0.5, MAX_SAFE_LOG_SEQ + 1])('rejects an invalid explicit cut (%s) instead of defaulting', (at) => {
+		expect(() => snapshotPlan(notes, { at, items: [] }, 2).next()).toThrow(
+			expect.objectContaining({ _tag: 'Protocol' })
+		);
 	});
 });

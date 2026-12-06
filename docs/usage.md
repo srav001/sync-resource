@@ -1,4 +1,4 @@
-# Sync Resource 3.0.0 usage
+# Sync Resource 3.1.0 usage
 
 Share a contract between the server and client. Keep authentication, authorization, database access, and job
 execution on the server. The client opens typed handles, installs snapshots, and applies ordered changes. The server
@@ -60,9 +60,11 @@ export const definition = contract({
 
 ## 2. Serve snapshots and actions
 
-Use `serve(definition, handlers, options)` from `sync-resource/server`. Implement a `check` for every feed and both
-`check` and `commit` for every action. Use authenticated identity and decoded params to enforce access, not caller
-claims. Fail an authorization check by throwing a `syncError` (or failing the Effect on the Effect server).
+Use `serve(definition, handlers, options)` from `sync-resource/server`. Implement a `check` for every feed and a
+`commit` for every action. An action's optional `check` replaces the feed check; if omitted, the action uses the feed
+check. Supply an action check when writes need different permissions from reads. Omit `actions` entirely on feeds that
+declare no actions. Enforce access using authenticated identity and decoded params, not caller claims. Reject access
+by throwing a `syncError` (or failing the Effect on the Effect server).
 
 This wiring assumes app-provided `authenticate`, `access`, and `db` functions. The database helpers return the
 snapshot shapes described below.
@@ -90,7 +92,7 @@ export const server = serve(
 				}
 			}
 		},
-		settings: { check: access.read, snapshot: db.settingsSnapshot, actions: {} },
+		settings: { check: access.read, snapshot: db.settingsSnapshot },
 		index: {
 			check: access.read,
 			scopes: ({ principal, params }) => [makeSourceScope(principal.tenantId, 'articles', params)],
@@ -104,16 +106,20 @@ export const server = serve(
 
 ### Snapshot and change contracts
 
-1. A collection snapshot receives `limit`, optional `after`, and `query` if declared, along with `params`, `principal`,
-   and `signal`. Return `{ at, items, range, next }`, plus `bound`, `meta`, `attached`, or `includedMutations` as needed.
-   Keep ordering consistent with the contract. Describe the covered sort range and use `bound` for a partial window's
-   sort boundary. Return an opaque continuation as `next`, or `'end'` when complete.
-2. A value snapshot returns `{ at, item }`. An explicit lens snapshot uses positioned rows (`key`, `rev`, `row`,
-   and optional `sortKey`); its `scopes` handler resolves the authorized source scopes even if it supplies a snapshot.
-   Without a lens snapshot handler the server projects from the source journal.
-3. Read the data and its tenant journal position consistently. `at` is the position the result actually covers, not
-   an unrelated latest head sampled after reading. Reconnect uses the journal epoch and position to replay retained
-   changes; an epoch change or retention gap can require a fresh snapshot.
+1. A collection snapshot receives `limit`, optional `after`, and `query` if declared, along with `params`,
+   `principal`, `signal` on the Promise server, and `at`. A full window can return just `{ items }`: omitted `range`
+   defaults to `{}` (unbounded) for a complete window and omitted `next` defaults to `'end'`. For a partial window,
+   return a `bound` for the upper sort boundary and the opaque `next` cursor. If you omit `range`, replay uses
+   `{ to: bound }` when a bound is present; supply `range` explicitly when you need other limits. Keep ordering consistent with the
+   contract; add `meta`, `attached`, or `includedMutations` as needed.
+2. A value snapshot can return just `{ item }`. A lens with initial snapshot or reset support provides a `snapshot`
+   handler (receiving `at` and returning positioned rows: `key`, `rev`, `row`, and optional `sortKey`) alongside its
+   `scopes` handler; live updates after snapshot are projected from the source journal.
+3. The server samples `ctx.at` from the tenant journal immediately before invoking the read (before launching the read
+   and check for speculative reads). For collections and values, omitted `at` defaults to that position, so concurrent
+   journal writes can be replayed. The returned data must represent the state at `ctx.at` when you omit `at`. If the database read
+   establishes a different consistent position, return it explicitly. Reconnect uses the epoch and position to replay
+   retained changes; an epoch change or retention gap can require a fresh snapshot.
 4. Emit authoritative changes from `commit`: `emit.upsert(row)`, `emit.remove(key)`, `emit.set(item)` for a value, or
    `emit.attachUpsert(kind, row)` / `emit.attachRemove(kind, key)` for attachments. The journal allocates revisions
    when omitted. Use `emit.append({ key, field, textGen, baseOffset, chunk })` for incremental text. The offset is
@@ -126,6 +132,32 @@ The contract's optional `apply` function edits the local optimistic overlay. It 
 An action result reports the server's receipt; the overlay is reconciled when the replica receives authoritative
 coverage. `retry` defaults to `'unsafe'`. Declare `'safe'` only when retrying under the same mutation identity is safe.
 Handle `OutcomeUnknown` as uncertainty, not proof that a write failed.
+
+### Publish changes and refresh subscriptions from server code
+
+Use the contract's object keys, not wire names:
+
+```ts
+const at = await server.commit('articles', { tenantId, params: { board: 'main' } }, (emit) => {
+	emit.upsert(savedArticle);
+});
+
+await server.resetScope('articles', { tenantId, params: { board: 'main' }, actorId });
+```
+
+- **Targets:** `commit` journals changes for the primary `tenantId` and any explicit `tenants`.
+  `broadcastConnected: true` also includes tenants with a direct subscription to the same feed and scope, not
+  tenants subscribed only through a lens. Targets are deduplicated. Only target tenants that should receive the same
+  data. Leave revisions to the journal when writing to multiple tenants.
+- **Return value:** `commit` returns the primary tenant's journal position, its current head for an empty or
+  event-only write, or `undefined` when no primary is supplied.
+- **Events:** Emitting an event from `commit` requires a primary `tenantId`. Events go only to that tenant and do not replay.
+- **Reset:** `resetScope` tells matching state subscribers to resnapshot and event subscribers to re-register without
+  a snapshot. Pass `tenantId`, `tenants`, or both; optional `actorId` narrows the reset and `reason` defaults to
+  `'manual'`. A reset does not write to the journal or revoke access.
+- Both APIs are for trusted server code. `commit`'s emitter callback is synchronous and does not perform a domain
+  transaction. Keep durable domain writes and their journal entries in the same backing transaction when required.
+  On the Effect server, yield the returned Effects instead of using `await`.
 
 ### Journal and durable outcomes
 

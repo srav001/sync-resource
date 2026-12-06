@@ -387,13 +387,13 @@ function isReq(value: JsonObject): boolean {
 	}
 }
 
-function isRes(value: JsonObject): boolean {
+function isRes(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 	if (!isString(value.reqId) || !optional(value.at, isNonNegInt)) {
 		return false;
 	}
 	if (value.ok === true) {
 		return (
-			isJsonValue(value.data) &&
+			jsonValue(value.data) &&
 			optional(value.epoch, isString) &&
 			optional(value.chunkId, isNonNegInt) &&
 			(value.done === undefined || (isBoolean(value.done) && isNonNegInt(value.chunkId)))
@@ -403,7 +403,7 @@ function isRes(value: JsonObject): boolean {
 		value.ok === false &&
 		isSyncWireError(value.error) &&
 		optional(value.outcomeUnknown, isBoolean) &&
-		optional(value.actionError, isJsonValue)
+		optional(value.actionError, jsonValue)
 	);
 }
 
@@ -411,7 +411,7 @@ function isSortPart(value: unknown): value is string | number {
 	return isString(value) || isFiniteNumber(value);
 }
 
-function isDeltaOp(value: unknown): value is DeltaOp {
+function isDeltaOp(value: unknown, jsonValue: typeof isJsonValue): value is DeltaOp {
 	if (!isJsonObject(value)) {
 		return false;
 	}
@@ -424,7 +424,7 @@ function isDeltaOp(value: unknown): value is DeltaOp {
 	switch (value.op) {
 		case 'upsert':
 			return (
-				isJsonValue(value.row) &&
+				jsonValue(value.row) &&
 				optional(value.sortKey, (key) => listOf(key, isSortPart)) &&
 				optional(value.sourceScope, isString)
 			);
@@ -438,7 +438,7 @@ function isDeltaOp(value: unknown): value is DeltaOp {
 				isString(value.chunk)
 			);
 		case 'attachUpsert':
-			return isString(value.kind) && isJsonValue(value.row);
+			return isString(value.kind) && jsonValue(value.row);
 		case 'attachRemove':
 			return isString(value.kind);
 		default:
@@ -446,13 +446,13 @@ function isDeltaOp(value: unknown): value is DeltaOp {
 	}
 }
 
-function hasDeltaBody(value: JsonObject): boolean {
+function hasDeltaBody(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 	return (
 		isString(value.epoch) &&
 		isNonNegInt(value.fromExclusive) &&
 		isNonNegInt(value.throughInclusive) &&
 		value.throughInclusive >= value.fromExclusive &&
-		listOf(value.ops, isDeltaOp) &&
+		listOf(value.ops, (op): op is DeltaOp => isDeltaOp(op, jsonValue)) &&
 		optional(value.includedMutations, (ids) => listOf(ids, isString))
 	);
 }
@@ -461,13 +461,19 @@ function isHandshake({ v, contractVersion, term }: JsonObject): boolean {
 	return v === PROTOCOL_VERSION && isString(contractVersion) && isFiniteNumber(term);
 }
 
-type FrameChecks<F extends { readonly t: string }> = Readonly<Record<F['t'], (value: JsonObject) => boolean>>;
+type FrameChecks<F extends { readonly t: string }> = Readonly<
+	Record<F['t'], (value: JsonObject, jsonValue: typeof isJsonValue) => boolean>
+>;
 
-function hasTag<F extends { readonly t: string }>(value: unknown, checks: FrameChecks<F>): value is F {
+function hasTag<F extends { readonly t: string }>(
+	value: unknown,
+	checks: FrameChecks<F>,
+	jsonValue = isJsonValue
+): value is F {
 	if (!isJsonObject(value) || !isString(value.t) || !Object.hasOwn(checks, value.t)) {
 		return false;
 	}
-	return checks[value.t as F['t']](value);
+	return checks[value.t as F['t']](value, jsonValue);
 }
 
 const heartbeat = ({ ts }: JsonObject) => isFiniteNumber(ts);
@@ -485,6 +491,16 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 	ping: heartbeat,
 	pong: heartbeat
 };
+type ControlFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'ack' | 'credit' }>;
+
+export function isControlFrame(value: unknown): value is ControlFrame {
+	if (!isJsonObject(value)) {
+		return false;
+	}
+	const { t } = value;
+	return (t === 'sub' || t === 'ack' || t === 'credit') && clientChecks[t](value, isJsonValue);
+}
+
 const serverChecks: FrameChecks<ServerWireFrame> = {
 	welcome: (value) =>
 		isHandshake(value) &&
@@ -495,7 +511,7 @@ const serverChecks: FrameChecks<ServerWireFrame> = {
 		isFiniteNumber(value.heartbeatMs),
 	subResult: ({ results }) => listOf(results, isSubResult),
 	res: isRes,
-	delta: (value) => hasSubTarget(value) && hasDeltaBody(value),
+	delta: (value, jsonValue) => hasSubTarget(value) && hasDeltaBody(value, jsonValue),
 	event: (value) => hasSubTarget(value) && isString(value.eventId) && isJsonValue(value.payload),
 	reset: (value) => hasSubTarget(value) && resetReasonSet.has(value.reason),
 	revoked: (value) => hasSubTarget(value) && isString(value.scope) && optional(value.reason, isString),
@@ -511,6 +527,9 @@ function decodeJson<T>(
 	if (!isByteLimit(maxBytes)) {
 		return err(syncError('Protocol', 'Wire byte limit must be finite and positive.'));
 	}
+	if (!isString(raw)) {
+		return err(syncError('Protocol', 'Expected a wire JSON string.'));
+	}
 	if (exceedsBytes(raw, maxBytes)) {
 		return err(syncError('Protocol', 'Wire payload exceeds its byte limit.'));
 	}
@@ -523,11 +542,50 @@ function decodeJson<T>(
 	return validate(value) ? ok(value) : err(syncError('Protocol', 'Invalid wire payload.'));
 }
 
+function parsedJsonCheck(raw: string): typeof isJsonValue {
+	let trusted: boolean | undefined;
+	return (value): value is JsonValue => {
+		if (value === undefined) {
+			return false;
+		}
+		trusted ??= hasBoundedJsonNumbersAndDepth(raw);
+		return trusted || isJsonValue(value);
+	};
+}
+
+function hasBoundedJsonNumbersAndDepth(raw: string): boolean {
+	// JSON.parse guarantees plain values, but permits numeric overflow and arbitrary nesting.
+	const tokens = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|[[{}\]]|\d(?:[eE]\+?\d|\d{308})/gu;
+	let depth = 0;
+	let token: RegExpExecArray | null;
+	while ((token = tokens.exec(raw)) !== null) {
+		switch (raw[token.index]) {
+			case '"':
+				break;
+			case '[':
+			case '{':
+				if (++depth > 128) {
+					return false;
+				}
+				break;
+			case ']':
+			case '}':
+				depth--;
+				break;
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
 export function decodeServerFrame(
 	raw: string,
 	maxBytes = DEFAULT_MAX_FRAME_BYTES
 ): SyncResult<ServerWireFrame, SyncError> {
-	return decodeJson(raw, maxBytes, (value): value is ServerWireFrame => hasTag<ServerWireFrame>(value, serverChecks));
+	return decodeJson(raw, maxBytes, (value): value is ServerWireFrame =>
+		hasTag<ServerWireFrame>(value, serverChecks, parsedJsonCheck(raw))
+	);
 }
 
 export function decodeClientFrame(
@@ -538,7 +596,11 @@ export function decodeClientFrame(
 }
 
 export function decodeDeltaBody(raw: string, maxBytes = DEFAULT_MAX_FRAME_BYTES): SyncResult<DeltaBody, SyncError> {
-	return decodeJson(raw, maxBytes, (value): value is DeltaBody => isJsonObject(value) && hasDeltaBody(value));
+	return decodeJson(
+		raw,
+		maxBytes,
+		(value): value is DeltaBody => isJsonObject(value) && hasDeltaBody(value, parsedJsonCheck(raw))
+	);
 }
 
 export function encodeWireFrame(frame: ClientWireFrame | ServerWireFrame): string {

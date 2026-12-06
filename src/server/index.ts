@@ -14,6 +14,7 @@ import type {
 	OutcomeVal,
 	SnapshotContext,
 	SnapshotResult,
+	StateFeedKeys,
 	Val,
 	ValueSnapshotResult
 } from '../contract/index.ts';
@@ -33,6 +34,7 @@ import type {
 	HelloFrame,
 	JsonValue,
 	ResFrame,
+	ResetReason,
 	SnapshotReqFrame,
 	SubAddSpec,
 	SubFrame,
@@ -53,29 +55,27 @@ import {
 import type { DriverLimits, SyncHttpDriver, SyncHttpOptions, WebSocketLike } from './http.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
 import {
-	broadcastCommit,
+	commitPlan,
 	checkNamespace,
 	checkSubScope,
 	codecCache,
 	commitValue,
 	contractLookup,
-	createKernel,
-	jobStatusPlan,
+	jobStatusRequestPlan,
 	lensProjector,
 	collectEmission,
 	persistCommit,
 	prepareReply,
+	resetScopePlan,
 	resolvedSub,
-	snapshotPlan,
-	snapshotReplyPlan,
+	snapshotRequestPlan,
+	subscriptionPlan,
 	transactionKernel,
 	transactionRunner,
 	sourceScopeKey,
-	success,
-	verifyJob,
 	wireJson
 } from './shared.ts';
-import type { EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
 type ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string, AnyFeed>> = Kernel.ServerKernel<Feeds>;
 
@@ -156,6 +156,32 @@ export interface MutationEmitter<Item, Attached, Feeds extends Record<string, An
 	): void;
 }
 
+export type FeedEmitter<F extends AnyFeed, Feeds extends Record<string, AnyFeed>> = F extends {
+	readonly _kind: 'collection';
+	readonly attached?: infer Attached;
+}
+	? MutationEmitter<FeedItem<F>, NonNullable<Attached>, Feeds>
+	: F extends { readonly _kind: 'value' }
+		? Omit<MutationEmitter<FeedItem<F>, never, Feeds>, 'attachUpsert' | 'attachRemove'> & {
+				readonly set: (item: FeedItem<F>, rev?: number) => void;
+			}
+		: never;
+
+export interface CommitTarget<P> {
+	readonly tenantId?: string;
+	readonly tenants?: Iterable<string>;
+	readonly broadcastConnected?: boolean;
+	readonly params: P;
+}
+
+export interface ResetScopeTarget<P> {
+	readonly tenantId?: string;
+	readonly tenants?: Iterable<string>;
+	readonly params: P;
+	readonly actorId?: string;
+	readonly reason?: ResetReason;
+}
+
 export interface CommitContext<Params, Input, Emit> extends ActionContext<Params, Input> {
 	readonly emit: Emit;
 	readonly mutationId: string;
@@ -173,15 +199,10 @@ export type JobStatus<Outcome> =
 	| { readonly status: 'done'; readonly outcome: Outcome }
 	| { readonly status: 'failed'; readonly error: SyncError | SyncWireError };
 
-type ActionImpl<F extends AnyFeed, A extends AnyActionSpec, Attached, Feeds extends Record<string, AnyFeed>> = {
-	readonly check: (ctx: ActionContext<FeedParams<F>, Val<A['input']>>) => Awaitable<void>;
+type ActionImpl<F extends AnyFeed, A extends AnyActionSpec, Feeds extends Record<string, AnyFeed>> = {
+	readonly check?: (ctx: ActionContext<FeedParams<F>, Val<A['input']>>) => Awaitable<void>;
 	readonly commit: (
-		ctx: CommitContext<
-			FeedParams<F>,
-			Val<A['input']>,
-			MutationEmitter<FeedItem<F>, Attached, Feeds> &
-				(F['_kind'] extends 'value' ? { readonly set: (item: FeedItem<F>, rev?: number) => void } : {})
-		>
+		ctx: CommitContext<FeedParams<F>, Val<A['input']>, FeedEmitter<F, Feeds>>
 	) => Awaitable<CommitResult<A>>;
 } & (HasOutcome<A> extends true
 	? { readonly status: (ctx: JobStatusContext<FeedParams<F>>) => Awaitable<JobStatus<OutcomeVal<A>>> }
@@ -203,10 +224,9 @@ export type ServerImpl<Feeds extends Record<string, AnyFeed>> = {
 					readonly snapshot: (
 						ctx: SnapshotContext<P, Q> & ReadContext<FeedParams<Feeds[K]>>
 					) => Awaitable<SnapshotResult<I, M, Attached>>;
-					readonly actions: {
-						readonly [A in keyof Actions]: ActionImpl<Feeds[K], Actions[A], Attached, Feeds>;
-					};
-				}
+				} & ActionHandlers<{
+					readonly [A in keyof Actions]: ActionImpl<Feeds[K], Actions[A], Feeds>;
+				}>
 			: Feeds[K] extends {
 						readonly _kind: 'value';
 						readonly item: infer I;
@@ -215,16 +235,16 @@ export type ServerImpl<Feeds extends Record<string, AnyFeed>> = {
 				? {
 						readonly speculativeRead?: boolean;
 						readonly snapshot: (
-							ctx: ReadContext<FeedParams<Feeds[K]>>
+							ctx: ReadContext<FeedParams<Feeds[K]>> & { readonly at: number }
 						) => Awaitable<ValueSnapshotResult<I>>;
-						readonly actions: {
-							readonly [A in keyof Actions]: ActionImpl<Feeds[K], Actions[A], never, Feeds>;
-						};
-					}
+					} & ActionHandlers<{
+						readonly [A in keyof Actions]: ActionImpl<Feeds[K], Actions[A], Feeds>;
+					}>
 				: Feeds[K] extends { readonly _kind: 'lens' }
 					? FeedScopes<Feeds[K]> & {
 							readonly snapshot?: (
 								ctx: ReadContext<FeedParams<Feeds[K]>> & {
+									readonly at: number;
 									readonly limit: number;
 									readonly after?: string;
 								}
@@ -280,6 +300,15 @@ export interface SyncServer<Feeds extends Record<string, AnyFeed>> {
 		principal: PrincipalContext,
 		options?: WebSocketSessionOptions
 	) => WebSocketSession;
+	readonly commit: <K extends StateFeedKeys<Feeds>>(
+		feed: K,
+		target: CommitTarget<FeedParams<Feeds[K]>>,
+		write: (emit: FeedEmitter<Feeds[K], Feeds>) => void
+	) => Promise<number | undefined>;
+	readonly resetScope: <K extends keyof Feeds>(
+		feed: K,
+		target: ResetScopeTarget<FeedParams<Feeds[K]>>
+	) => Promise<void>;
 	readonly publish: <K extends EventsFeedKeys<Feeds>>(
 		feed: K,
 		scope: string,
@@ -301,7 +330,7 @@ interface RuntimeReadContext extends ReadContext<unknown> {
 }
 
 interface RuntimeAction {
-	readonly check: (ctx: ActionContext<unknown, unknown>) => Awaitable<void>;
+	readonly check?: (ctx: ActionContext<unknown, unknown>) => Awaitable<void>;
 	readonly commit: (ctx: CommitContext<unknown, unknown, RuntimeEmit>) => Awaitable<unknown>;
 	readonly status?: (ctx: JobStatusContext<unknown>) => Awaitable<JobStatus<unknown>>;
 }
@@ -309,7 +338,7 @@ interface RuntimeAction {
 interface RuntimeFeed {
 	readonly check: (ctx: ReadContext<unknown>) => Awaitable<void>;
 	readonly scopes?: (ctx: ReadContext<unknown>) => Awaitable<readonly string[]>;
-	readonly snapshot?: (ctx: RuntimeReadContext) => Awaitable<RuntimeSnapshot>;
+	readonly snapshot?: (ctx: RuntimeReadContext & { readonly at: number }) => Awaitable<RuntimeSnapshot>;
 	readonly speculativeRead?: boolean;
 	readonly actions?: Readonly<Record<string, RuntimeAction>>;
 }
@@ -321,7 +350,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 ): SyncServer<Feeds> {
 	const codec = codecCache(options.codecs ?? standardCodecAdapter);
 	const project = lensProjector(codec);
-	const kernel = createKernel(contract, options.log, options.limits, project);
+	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, project);
 	const { router, log } = kernel;
 	const withTransaction = transactionRunner(log);
 	const lifecycle = createServerLifecycle(kernel);
@@ -341,7 +370,15 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		}
 	}
 
-	const encode = async <T>(schema: AnyActionSpec['input'], value: T) => wireJson(await codec(schema).encode(value));
+	async function encode<T>(schema: AnyActionSpec['input'], value: T): Promise<JsonValue> {
+		let encoded: unknown;
+		try {
+			encoded = await codec(schema).encode(value);
+		} catch (cause) {
+			throw isSyncError(cause) ? cause : syncError('Validation', 'Invalid output', { cause });
+		}
+		return wireJson(encoded);
+	}
 
 	async function encodePlan<T>(plan: EncodePlan<T>): Promise<T> {
 		let step = plan.next();
@@ -388,13 +425,10 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		revoked: readonly string[],
 		signal: AbortSignal
 	) {
-		lifecycle.ensureOpen();
-		const { policyGen } = kernel.validateTerm(connId);
-		const resolved = await Promise.all(
-			(frame.add ?? []).map((spec) => resolveSub(principal, spec, revoked, signal))
-		);
+		const plan = subscriptionPlan(kernel, lifecycle.ensureOpen, subscriptions, connId, frame);
+		const resolved = await Promise.all(plan.add.map((spec) => resolveSub(principal, spec, revoked, signal)));
 		signal.throwIfAborted();
-		return subscriptions.stage(connId, kernel.handleSub(connId, frame, resolved, Date.now(), policyGen));
+		return plan.apply(resolved);
 	}
 
 	async function snapshot(
@@ -404,38 +438,36 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		signal?: AbortSignal
 	): Promise<ResFrame> {
 		const { feed, handler } = lookup(frame.feed);
-		const read = handler.snapshot;
-		if (!read || feed._kind === 'events') {
-			throw syncError('NotFound', 'Feed has no snapshot');
-		}
+		const plan = snapshotRequestPlan(kernel, feed, handler, frame, principal, namespace);
+		const read = plan.read;
 		const limit = readLimit(frame, options.limits);
 		const params = await decode(feed.params, frame.params);
-		const query =
-			feed._kind === 'collection' && feed.query !== undefined
-				? await decode(feed.query, frame.query ?? null)
-				: undefined;
+		const query = plan.querySchema !== undefined ? await decode(plan.querySchema, frame.query ?? null) : undefined;
 		const ctx = { principal, params, query, limit, after: frame.after, signal };
 		signal?.throwIfAborted();
+		let at: number;
 		let data: RuntimeSnapshot;
 		let sourceScopes: readonly string[] | undefined;
-		if (feed._kind !== 'lens' && handler.speculativeRead) {
+		if (plan.speculative) {
+			at = plan.cut();
 			[data] = await Promise.all([
-				Promise.resolve().then(() => read(ctx)),
+				Promise.resolve().then(() => read({ ...ctx, at })),
 				Promise.resolve().then(() => handler.check(ctx))
 			]);
 		} else {
 			await handler.check(ctx);
 			signal?.throwIfAborted();
-			if (feed._kind === 'lens') {
+			if (plan.lens) {
 				sourceScopes = await handler.scopes?.(ctx);
 			}
 			signal?.throwIfAborted();
-			data = await read(ctx);
+			at = plan.cut();
+			data = await read({ ...ctx, at });
 		}
 		signal?.throwIfAborted();
-		const page = await encodePlan(snapshotPlan(feed, data));
+		const page = await encodePlan(plan.encode(data, at));
 		signal?.throwIfAborted();
-		const replay = snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, sourceScopes, query);
+		const replay = plan.reply(page, sourceScopes, query);
 		let step = replay.next();
 		while (!step.done) {
 			signal?.throwIfAborted();
@@ -447,7 +479,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 	}
 
 	async function mutate(frame: ActionReqFrame, principal: PrincipalContext, signal?: AbortSignal): Promise<ResFrame> {
-		const { feed, spec, action } = actionFor(frame.feed, frame.action);
+		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
 		const { reqId, mutationId, attempt, clientNamespace } = frame;
 		if (!mutationId || !clientNamespace) {
 			throw syncError('Validation', 'A mutation requires a mutation ID and client namespace');
@@ -464,7 +496,8 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				: encode(spec.error, cause).catch(() => undefined);
 		signal?.throwIfAborted();
 		try {
-			await action.check({ ...ctx, signal });
+			const checkContext = { ...ctx, signal };
+			await (action.check ? action.check(checkContext) : handler.check(checkContext));
 		} catch (cause) {
 			const error = await actionError(cause);
 			return {
@@ -558,7 +591,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 					)
 				: await execute(kernel);
 			if (result.entry && result.events) {
-				broadcastCommit(kernel, result.entry, result.events);
+				kernel.broadcastCommit(result.entry, result.events);
 			}
 			return result.response;
 		} finally {
@@ -585,20 +618,13 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 					return await mutate(frame, principal, signal);
 				case 'jobStatus': {
 					const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
-					if (!action.status || spec.outcome === undefined) {
-						throw syncError('NotFound', 'Action has no durable status');
-					}
+					const plan = jobStatusRequestPlan(log, principal.tenantId, frame, action, spec);
 					const ctx = { params: await decode(feed.params, frame.params), principal, signal };
 					signal?.throwIfAborted();
 					await handler.check(ctx);
-					verifyJob(log, principal.tenantId, frame.jobId, frame);
+					plan.verify();
 					signal?.throwIfAborted();
-					return success(
-						frame.reqId,
-						await encodePlan(
-							jobStatusPlan(spec.outcome, await action.status({ ...ctx, jobId: frame.jobId }))
-						)
-					);
+					return await encodePlan(plan.reply(await action.status!({ ...ctx, jobId: frame.jobId })));
 				}
 			}
 		} catch (cause) {
@@ -655,6 +681,8 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		stopHeartbeat,
 		dispose,
 		attachWebSocket: websocketDriver(kernel, lifecycle, subscriptions, request, applySub, options.limits),
+		commit: (key, target, write) => encodePlan(commitPlan(kernel, lifecycle.ensureOpen, key, target, write)),
+		resetScope: (key, target) => encodePlan(resetScopePlan(kernel, lifecycle.ensureOpen, String(key), target)),
 		async publish(key, scope, payload) {
 			lifecycle.ensureOpen();
 			const feed = publishFeed(String(key), scope);

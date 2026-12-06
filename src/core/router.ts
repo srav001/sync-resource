@@ -93,9 +93,42 @@ interface BroadcastPayload {
 	sseCache?: SseFrameCache;
 }
 
-interface DeltaClass extends BroadcastPayload {
+type DeltaClass = {
 	readonly body: DeltaBody;
 	recipients?: Map<ConnectionSlot, SubSlot | SubSlot[]>;
+} & (BroadcastPayload | { readonly shared: BroadcastPayload });
+
+function payloadOf(group: DeltaClass): BroadcastPayload {
+	return 'shared' in group ? group.shared : group;
+}
+
+class DeltaPayloads {
+	readonly #byOps = new Map<readonly DeltaOp[], Map<number, BroadcastPayload>>();
+	#byJson?: Map<string, Map<number, BroadcastPayload>>;
+
+	at(ops: readonly DeltaOp[]): Map<number, BroadcastPayload> {
+		let positions = this.#byOps.get(ops);
+		if (!positions) {
+			if (!this.#byOps.size) {
+				positions = new Map();
+			} else {
+				if (!this.#byJson) {
+					this.#byJson = new Map();
+					for (const [prior, payloads] of this.#byOps) {
+						this.#byJson.set(JSON.stringify(prior), payloads);
+					}
+				}
+				const json = JSON.stringify(ops);
+				positions = this.#byJson.get(json);
+				if (!positions) {
+					positions = new Map();
+					this.#byJson.set(json, positions);
+				}
+			}
+			this.#byOps.set(ops, positions);
+		}
+		return positions;
+	}
 }
 
 const SSE_PREFIX = 'data: ';
@@ -245,6 +278,10 @@ export class ConnectionRouter {
 		this.#maxConnections = options?.maxConnectionsPerPrincipal ?? 128;
 		this.#maxCredit = options?.maxCredit ?? 16 * DEFAULT_CREDIT;
 		this.#maxSubscriptions = options?.maxSubscriptionsPerConnection ?? 4096;
+	}
+
+	activeTenants(): IterableIterator<string> {
+		return this.#tenantProgress.keys();
 	}
 
 	registerConnection(conn: ConnectionSlot): boolean {
@@ -649,12 +686,12 @@ export class ConnectionRouter {
 			}
 		} else if (!this.#eligible(targets, body)) {
 			return 0;
-		} else if (header.length + 1 + this.#bodyLength(group) > (conn.maxFrameBytes ?? Infinity)) {
+		} else if (header.length + 1 + this.#bodyLength(payloadOf(group)) > (conn.maxFrameBytes ?? Infinity)) {
 			this.resetSub(targets, 'overflow');
 			return 0;
 		}
 
-		if (!this.#sendPayload(conn, header, group, budget, '\t')) {
+		if (!this.#sendPayload(conn, header, payloadOf(group), budget, '\t')) {
 			return 0;
 		}
 		if (Array.isArray(targets)) {
@@ -722,7 +759,8 @@ export class ConnectionRouter {
 		const encodedClasses = new Map<string, Map<number, DeltaClass>>();
 		const frameBudget = { bytes: 0 };
 		let singleWritten = 0;
-		const projections = new Map<string, readonly DeltaOp[] | null>();
+		let projections: Map<string, readonly DeltaOp[] | null> | undefined;
+		let sharedPayloads: DeltaPayloads | undefined;
 		const baseOps = input.ops.some((op) => op.op === 'advance')
 			? input.ops.filter((op) => op.op !== 'advance')
 			: input.ops;
@@ -769,7 +807,7 @@ export class ConnectionRouter {
 				input.writerActorId === (conn.actorId ?? conn.principalId);
 			let ops = baseOps;
 			if (sub.kind === 'lens' && input.projectLens) {
-				let projection = projections.get(sub.feedName);
+				let projection = (projections ??= new Map()).get(sub.feedName);
 				if (projection === undefined) {
 					try {
 						projection = input.projectLens(sub, ops);
@@ -790,6 +828,14 @@ export class ConnectionRouter {
 			}
 			let positions = encodedClasses.get(sub.classKey);
 			if (!positions) {
+				if (!sharedPayloads && encodedClasses.size === 1) {
+					sharedPayloads = new DeltaPayloads();
+					for (const prior of encodedClasses.values()) {
+						for (const [position, group] of prior) {
+							sharedPayloads.at(group.body.ops).set(position, payloadOf(group));
+						}
+					}
+				}
 				positions = new Map();
 				encodedClasses.set(sub.classKey, positions);
 			}
@@ -803,9 +849,16 @@ export class ConnectionRouter {
 					ops: ops.length ? ops : [{ op: 'advance', through: input.throughInclusive }],
 					includedMutations: isWriter && input.mutationId !== undefined ? [input.mutationId] : undefined
 				};
-				group = { body, bodyJson: JSON.stringify(body) };
+				const shared = sharedPayloads?.at(body.ops);
+				const payload = shared?.get(key);
+				if (payload) {
+					group = { body, shared: payload };
+				} else {
+					group = { body, bodyJson: JSON.stringify(body) };
+					shared?.set(key, group);
+					encodedPayloads++;
+				}
 				positions.set(key, group);
-				encodedPayloads++;
 			}
 			if (conn.subs.size === 1) {
 				const sent = this.#deliverBroadcast(conn, sub.targetToken, group, sub, frameBudget);
@@ -839,7 +892,7 @@ export class ConnectionRouter {
 							delivered++;
 						}
 					} else {
-						const maxHeader = (conn.maxFrameBytes ?? Infinity) - this.#bodyLength(group) - 1;
+						const maxHeader = (conn.maxFrameBytes ?? Infinity) - this.#bodyLength(payloadOf(group)) - 1;
 						let header = '';
 						let chunk: SubSlot[] = [];
 						const flush = () => {

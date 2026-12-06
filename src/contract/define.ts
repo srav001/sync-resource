@@ -141,7 +141,7 @@ export function collection<
 		readonly attached?: Attached;
 		readonly actions?: (action: ActionBuilder<Val<ParamsS>, Tx<Val<ItemS>>>) => Actions;
 	}
-): CollectionContract<Name, ParamsS, ItemS, QueryS, MetaS, Attached, Actions> {
+): CollectionContract<Name, ParamsS, ItemS, QueryS, MetaS, Attached, NoInfer<Actions>> {
 	validateName(name);
 	const { actions, ...definition } = spec;
 	if (definition.attached !== undefined) {
@@ -170,7 +170,7 @@ export function value<const Name extends string, ParamsS, ItemS, const Actions e
 		readonly replay?: false | ReplayConfig;
 		readonly actions?: (action: ActionBuilder<Val<ParamsS>, ValueTx<Val<ItemS>>>) => Actions;
 	}
-): ValueContract<Name, ParamsS, ItemS, Actions> {
+): ValueContract<Name, ParamsS, ItemS, NoInfer<Actions>> {
 	validateName(name);
 	const { actions, ...definition } = spec;
 	return Object.freeze({ ...definition, _kind: 'value', name, actions: resolveActions(actions) });
@@ -363,6 +363,10 @@ export type OutcomeVal<A extends AnyActionSpec> = Val<A['outcome']>;
 export type CommitResult<A extends AnyActionSpec> =
 	HasOutcome<A> extends true ? { readonly output: ActionOut<A>; readonly jobId: string } : ActionOut<A>;
 
+export type StateFeedKeys<Feeds extends Record<string, AnyFeed>> = {
+	[K in keyof Feeds]: Feeds[K] extends { readonly _kind: 'collection' | 'value' } ? K : never;
+}[keyof Feeds];
+
 export type EventsFeedKeys<Feeds extends Record<string, AnyFeed>> = {
 	[K in keyof Feeds]: Feeds[K] extends AnyEventsContract ? K : never;
 }[keyof Feeds];
@@ -384,17 +388,18 @@ export type WindowArgs<Q> =
 	IsMissing<Q> extends true ? [options?: WindowOptions] : [query: Val<Q>, options?: WindowOptions];
 
 export type SnapshotContext<P, Q> = {
+	readonly at: number;
 	readonly params: Val<P>;
 	readonly limit: number;
 	readonly after?: string;
 } & (IsMissing<Q> extends true ? EmptyMap : { readonly query: Val<Q> });
 
 export type SnapshotResult<I, M, Att extends Readonly<Record<string, AnyCollectionContract>>> = {
-	readonly at: number;
+	readonly at?: number;
 	readonly items: readonly Val<I>[];
-	readonly range: SortRange;
+	readonly range?: SortRange;
 	readonly bound?: SortKey;
-	readonly next: string;
+	readonly next?: string;
 	readonly includedMutations?: readonly string[];
 } & (IsMissing<M> extends true ? EmptyMap : { readonly meta?: Val<M> }) &
 	(keyof Att extends never
@@ -402,7 +407,7 @@ export type SnapshotResult<I, M, Att extends Readonly<Record<string, AnyCollecti
 		: { readonly attached?: { readonly [K in keyof Att]?: readonly FeedItem<Att[K]>[] } });
 
 export interface ValueSnapshotResult<I> {
-	readonly at: number;
+	readonly at?: number;
 	readonly item: Val<I>;
 }
 

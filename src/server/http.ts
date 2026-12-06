@@ -18,7 +18,6 @@ import type {
 	ClientWireFrame,
 	CreditItem,
 	HelloFrame,
-	JsonObject,
 	JsonValue,
 	ReqFrame,
 	ResErrFrame,
@@ -26,9 +25,9 @@ import type {
 	ResOkFrame,
 	ServerWireFrame,
 	SubAddSpec,
-	SubFrame,
-	SubRemoveSpec
+	SubFrame
 } from '../shared/index.ts';
+import { isControlFrame } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
 import { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
@@ -363,60 +362,8 @@ function subId(value: unknown): value is string {
 	return isString(value) && parseSubTarget(`${value}@1`) !== undefined;
 }
 
-function target(value: unknown): value is SubRemoveSpec {
-	return isJsonObject(value) && subId(value.subId) && integer(value.gen, 1);
-}
-
-function arrayOf(value: JsonValue | undefined, check: (entry: JsonValue) => boolean) {
-	return Array.isArray(value) && value.every(check);
-}
-
 function windowFields({ limit, after }: Readonly<Record<string, JsonValue | undefined>>) {
 	return optional(limit, isFiniteNumber) && optional(after, isString);
-}
-
-function isControl(value: JsonValue): value is JsonObject & ControlFrame {
-	if (!isJsonObject(value)) {
-		return false;
-	}
-	switch (value.t) {
-		case 'sub':
-			return (
-				optional(value.remove, (items) => arrayOf(items, target)) &&
-				optional(value.add, (items) =>
-					arrayOf(
-						items,
-						(item) =>
-							isJsonObject(item) &&
-							target(item) &&
-							isString(item.feed) &&
-							Object.hasOwn(item, 'params') &&
-							(item.at === undefined
-								? optional(item.epoch, isString)
-								: integer(item.at, 0) && isString(item.epoch)) &&
-							optional(item.window, (window) => isJsonObject(window) && windowFields(window)) &&
-							optional(
-								item.attachedRefs,
-								(refs) =>
-									isJsonObject(refs) && Object.values(refs).every((ids) => arrayOf(ids, isString))
-							)
-					)
-				)
-			);
-		case 'ack':
-			return arrayOf(value.items, (item) => isJsonObject(item) && target(item) && integer(item.seq, 0));
-		case 'credit':
-			return arrayOf(
-				value.items,
-				(item) =>
-					isJsonObject(item) &&
-					target(item) &&
-					isFiniteNumber(item.add) &&
-					optional(item.grantSeq, (seq) => integer(seq, 1))
-			);
-		default:
-			return false;
-	}
 }
 
 export function httpControls(
@@ -445,7 +392,7 @@ export function httpControls(
 	}
 	const entries: readonly JsonValue[] = Array.isArray(body) ? body : [body];
 	const frames = entries.map((entry) => {
-		if (!isControl(entry)) {
+		if (!isControlFrame(entry)) {
 			throw protocol('Unsupported or invalid control frame');
 		}
 		// SAFETY: Also enforce the negotiated per-frame budget after parsing the bounded batch.

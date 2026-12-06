@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { Effect, Schema } from 'effect';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
@@ -10,8 +10,8 @@ import {
 } from '../../src/client/core.ts';
 import type { ClientWebSocketLike, ConnectOptions, StreamHandlers, SyncTransport } from '../../src/client/core.ts';
 import { effectClientCodecAdapter } from '../../src/client/effect.ts';
-import { collection, contract, events, lens } from '../../src/contract/index.ts';
-import { effectCodecAdapter } from '../../src/server/effect.ts';
+import { collection, contract, events, lens, value } from '../../src/contract/index.ts';
+import { effectCodecAdapter, serveEffectScoped } from '../../src/server/effect.ts';
 import {
 	createNodeSseSink,
 	createWsSink,
@@ -29,6 +29,7 @@ import type {
 	NodeSseResponseLike,
 	ServeOptions,
 	ServerImpl,
+	SyncServer,
 	WebSocketLike
 } from '../../src/server/index.ts';
 import { createWebSseSink } from '../../src/server/node-sse.ts';
@@ -2190,4 +2191,467 @@ it('enqueues single pre-encoded SSE chunks in createWebSseSink for router SseFra
 		chunks.push(new TextDecoder().decode(next.value));
 	}
 	expect(chunks).toEqual([':ok\n\n', 'data: {"t":"ping"}\n\n', 'data: d:s1:1\t{"ops":[]}\n\n']);
+});
+
+const actionFeed = collection('commands', {
+	params: paramsSchema,
+	item: note,
+	key: (item) => item.id,
+	actions: (action) => ({
+		inherited: action({ input: note }),
+		override: action({ input: note })
+	})
+});
+const readOnly = collection('read-only', {
+	params: paramsSchema,
+	item: Schema.Struct({ id: Schema.String, title: Schema.String.check(Schema.isMinLength(1)) }),
+	key: (item) => item.id,
+	sort: (item) => [item.id]
+});
+const serverFeeds = contract({
+	list: readOnly,
+	projection: lens('projection', { from: readOnly, params: paramsSchema, pick: ['title'] }),
+	settings: value('settings', { params: paramsSchema, item: Schema.String }),
+	actionFeed,
+	noticeFeed: events('notices', { params: Schema.String, event: Schema.String })
+});
+type ErgonomicServer = Pick<SyncServer<typeof serverFeeds.feeds>, 'commit' | 'resetScope' | 'handleNodeSse' | 'fetch'>;
+
+describe.each(['Promise', 'Effect'] as const)('%s server ergonomics', (driver) => {
+	async function exercise(
+		run: (
+			server: ErgonomicServer,
+			fixture: {
+				log: ReturnType<typeof memoryLog>;
+				started: ReturnType<typeof gate>;
+				release: ReturnType<typeof gate>;
+				cuts: number[];
+				setCheck: (check: () => Promise<void>) => void;
+				committed: string[];
+			}
+		) => Promise<void>,
+		speculativeRead = false
+	) {
+		const log = memoryLog();
+		const started = gate();
+		const release = gate();
+		const cuts: number[] = [];
+		const committed: string[] = [];
+		let beforeReadCheck = async () => {};
+		const fixture = {
+			log,
+			started,
+			release,
+			cuts,
+			committed,
+			setCheck: (check: () => Promise<void>) => {
+				beforeReadCheck = check;
+			}
+		};
+		const authenticate = (request: Request) => {
+			const actorId = request.headers.get('x-actor') ?? principal.actorId;
+			return {
+				...principal,
+				actorId,
+				principalId: actorId,
+				tenantId: request.headers.get('x-tenant') ?? principal.tenantId
+			};
+		};
+		const checkAction = ({ params: target }: { params: typeof params }) => {
+			if (target.board === 'denied') {
+				throw syncError('Forbidden', 'Feed access denied');
+			}
+		};
+		const commitAction = ({ input }: { input: Note }) => {
+			committed.push(input.id);
+		};
+		async function readList({ at, params: target }: { at: number; params: typeof params }) {
+			cuts.push(at);
+			if (target.board === 'explicit') {
+				return { at: 0, items: [row('first')], range: { to: ['first'] }, next: 'page-2' };
+			}
+			if (target.board === 'partial') {
+				return { at: 0, items: [row('first')], bound: ['first'], next: 'page-2' };
+			}
+			if (target.board === 'null-cut') {
+				return { at: null as never, items: [] };
+			}
+			if (target.board === 'race') {
+				started.resolve();
+				await release.promise;
+			}
+			return { items: [] };
+		}
+		function readValue({ at }: { at: number }) {
+			cuts.push(at);
+			return { item: 'initial' };
+		}
+		const scopes = ({ principal, params: target }: { principal: { tenantId: string }; params: typeof params }) => [
+			makeSourceScope(principal.tenantId, 'read-only', target)
+		];
+		const readProjection = ({ at }: { at: number }) => ({ at, items: [] });
+		if (driver === 'Promise') {
+			using server = serve(
+				serverFeeds,
+				{
+					list: { speculativeRead, check: () => beforeReadCheck(), snapshot: readList },
+					settings: { check() {}, snapshot: readValue },
+					projection: { check() {}, scopes, snapshot: readProjection },
+					actionFeed: {
+						check(ctx) {
+							expect(this.snapshot).toBeTypeOf('function');
+							checkAction(ctx);
+						},
+						snapshot: () => ({ items: [] }),
+						actions: {
+							inherited: { commit: commitAction },
+							override: {
+								check() {
+									expect(this.commit).toBe(commitAction);
+								},
+								commit: commitAction
+							}
+						}
+					},
+					noticeFeed: { check() {} }
+				},
+				{ log, authenticate, codecs: effectCodecAdapter }
+			);
+			await run(server, fixture);
+		} else {
+			await Effect.runPromise(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const server = yield* serveEffectScoped(
+							serverFeeds,
+							{
+								list: {
+									speculativeRead,
+									check: () => Effect.promise(() => beforeReadCheck()),
+									snapshot: (ctx) => Effect.promise(() => readList(ctx))
+								},
+								settings: {
+									check: () => Effect.void,
+									snapshot: (ctx) => Effect.sync(() => readValue(ctx))
+								},
+								projection: {
+									check: () => Effect.void,
+									scopes: (ctx) => Effect.succeed(scopes(ctx)),
+									snapshot: (ctx) => Effect.succeed(readProjection(ctx))
+								},
+								actionFeed: {
+									check(ctx) {
+										expect(this.snapshot).toBeTypeOf('function');
+										return Effect.try({
+											try: () => checkAction(ctx),
+											catch: () => syncError('Forbidden', 'Feed access denied')
+										});
+									},
+									snapshot: () => Effect.succeed({ items: [] }),
+									actions: {
+										inherited: { commit: (ctx) => Effect.sync(() => commitAction(ctx)) },
+										override: {
+											check() {
+												expect(this.commit).toBeTypeOf('function');
+												return Effect.void;
+											},
+											commit: (ctx) => Effect.sync(() => commitAction(ctx))
+										}
+									}
+								},
+								noticeFeed: { check: () => Effect.void }
+							},
+							{ log, authenticate: (request) => Effect.sync(() => authenticate(request)) }
+						);
+						yield* Effect.promise(() =>
+							run(
+								{
+									...server,
+									commit: (key, target, write) =>
+										Effect.runPromise(server.commit(key, target, write)),
+									resetScope: (key, target) => Effect.runPromise(server.resetScope(key, target))
+								},
+								fixture
+							)
+						);
+					})
+				)
+			);
+		}
+	}
+
+	const post = (
+		server: ErgonomicServer,
+		path: string,
+		body: object,
+		tenantId = principal.tenantId,
+		actorId = principal.actorId
+	) =>
+		server.fetch(
+			new Request(base + path, {
+				method: 'POST',
+				body: JSON.stringify(body),
+				headers: { 'x-tenant': tenantId, 'x-actor': actorId }
+			})
+		);
+
+	it('inherits and overrides authorization on the action route', () =>
+		exercise(async (server, { committed }) => {
+			const action = (name: string, board: string, id: string) =>
+				post(server, '/commands/actions/' + name, {
+					params: { board },
+					input: row(id),
+					mutationId: id,
+					clientNamespace: 'ergonomics',
+					attempt: 1
+				});
+			expect((await action('inherited', 'main', 'allowed')).status).toBe(200);
+			expect((await action('inherited', 'denied', 'blocked')).status).toBe(403);
+			expect((await action('override', 'denied', 'override')).status).toBe(200);
+			expect(committed).toEqual(['allowed', 'override']);
+		}));
+
+	it.each([false, true])('captures the cut and replays writes with speculativeRead=%s', (speculativeRead) =>
+		exercise(async (server, { cuts, started, release, setCheck }) => {
+			const target = { params: { board: 'race' }, tenantId: principal.tenantId };
+			setCheck(async () => {
+				await server.commit('list', { ...target, params }, (emit) => emit.upsert(row('other-scope')));
+			});
+			const read = post(server, '/read-only', { params: target.params });
+			try {
+				await started.promise;
+				expect(cuts).toEqual([speculativeRead ? 0 : 1]);
+				await server.commit('list', target, (emit) => emit.upsert(row('during-read')));
+			} finally {
+				release.resolve();
+			}
+			expect(await (await read).json()).toMatchObject({
+				ok: true,
+				at: 2,
+				data: { items: [{ key: 'during-read' }], range: {}, next: 'end' }
+			});
+			setCheck(async () => {});
+			await server.commit('list', { ...target, params: { board: 'explicit' } }, (emit) =>
+				emit.upsert(row('z-outside-range'))
+			);
+			expect(await (await post(server, '/read-only', { params: { board: 'explicit' } })).json()).toMatchObject({
+				ok: true,
+				at: 3,
+				data: { items: [{ key: 'first', rev: 0 }], range: { to: ['first'] }, next: 'page-2' }
+			});
+			expect(await (await post(server, '/settings', { params })).json()).toMatchObject({
+				ok: true,
+				at: 3,
+				data: { items: [{ key: '$value', row: 'initial', rev: 3 * REVISION_STRIDE }] }
+			});
+			expect(cuts.slice(1)).toEqual([3, 3]);
+		}, speculativeRead)
+	);
+
+	it('preserves a partial snapshot bound and rejects an explicit null cut', () =>
+		exercise(async (server) => {
+			const target = { tenantId: principal.tenantId, params: { board: 'partial' } };
+			await server.commit('list', target, (emit) => {
+				emit.upsert(row('early', 'inside the bound'));
+				emit.upsert(row('z-outside'));
+			});
+			expect(await (await post(server, '/read-only', { params: target.params })).json()).toMatchObject({
+				ok: true,
+				at: 1,
+				data: {
+					items: [{ key: 'early' }, { key: 'first', rev: 0 }],
+					bound: ['first'],
+					range: { to: ['first'] },
+					next: 'page-2'
+				}
+			});
+			expect(await (await post(server, '/read-only', { params: { board: 'null-cut' } })).json()).toMatchObject({
+				ok: false,
+				error: { _tag: 'Protocol', message: 'Snapshot position is outside the log' }
+			});
+		}));
+
+	it('rejects invalid commit plans before writing to any tenant', () =>
+		exercise(async (server, { log }) => {
+			const tenantId = principal.tenantId;
+			const target = { tenantId, params };
+			await server.commit('list', target, (emit) => emit.upsert(row('seed')));
+			await expect(
+				server.commit('list', target, async (emit) => {
+					emit.upsert(row('before-await'));
+					await Promise.resolve();
+					emit.upsert(row('after-await'));
+				})
+			).rejects.toMatchObject({
+				_tag: 'Protocol',
+				message: 'Commit callback must be synchronous and return void'
+			});
+			await expect(
+				server.commit('list', target, (emit) => Effect.sync(() => emit.upsert(row('effect-return'))))
+			).rejects.toMatchObject({
+				_tag: 'Protocol',
+				message: 'Commit callback must be synchronous and return void'
+			});
+			await expect(
+				server.commit('list', { ...target, tenants: ['second'] }, (emit) => {
+					emit.upsert(row('explicit-rev'), REVISION_STRIDE + 1);
+				})
+			).rejects.toMatchObject({
+				_tag: 'Protocol',
+				message: 'Explicit revisions cannot be fanned out across multiple tenants'
+			});
+			await expect(
+				server.commit('list', { params, tenants: ['second'] }, (emit) => {
+					emit.upsert(row('event-only-with-primary'));
+					emit.event('noticeFeed', params.board, 'live');
+				})
+			).rejects.toMatchObject({
+				_tag: 'Protocol',
+				message: 'Event emission in commit requires a primary tenantId'
+			});
+			expect([log.head(tenantId), log.head('second')]).toEqual([1, 0]);
+		}));
+
+	it('journals typed changes once per targeted tenant, streams deltas and resets only matching subscribers', () =>
+		exercise(async (server, { log }) => {
+			async function subscribe(
+				tenantId: string,
+				actorId: string,
+				board = params.board,
+				feeds = ['read-only', 'settings', 'notices']
+			) {
+				const { res, text } = nodeResponse();
+				const { connId } = server.handleNodeSse(
+					res,
+					{ ...principal, tenantId, actorId, principalId: actorId },
+					{
+						...testHello,
+						contractVersion: serverFeeds.version,
+						clientId: actorId
+					}
+				);
+				const response = await post(
+					server,
+					'/control?sessionId=' + connId + '&term=1',
+					{
+						t: 'sub',
+						add: feeds.map((feed) => ({
+							subId: feed,
+							gen: 1,
+							feed,
+							params: feed === 'notices' ? board : { board },
+							at: log.head(tenantId),
+							epoch: log.epoch
+						}))
+					},
+					tenantId,
+					actorId
+				);
+				expect(response.status).toBe(200);
+				const lines = () =>
+					text()
+						.join('')
+						.split('\n')
+						.filter((line) => line.startsWith('data: '))
+						.map((line) => parseWireLine(line.slice(6)));
+				return {
+					deltas: () =>
+						lines().flatMap((line) => (line.kind === 'coalesced' ? [decodeReplay(line.bodyJson)] : [])),
+					frames: () => lines().flatMap((line) => (line.kind === 'frame' ? [decodeServer(line.raw)] : []))
+				};
+			}
+			const tenantId = principal.tenantId;
+			const a = await subscribe(tenantId, 'a');
+			const b = await subscribe(tenantId, 'b');
+			const otherTenant = await subscribe('second', 'c');
+			const otherScope = await subscribe('unrelated', 'd', 'other');
+			const target = { tenantId, params };
+			expect(
+				await server.commit('list', target, (emit) => {
+					emit.upsert(row('one'));
+					emit.append({ key: 'one', field: 'title', textGen: 1, baseOffset: 3, chunk: ' more' });
+					emit.remove('gone');
+				})
+			).toBe(1);
+			expect(await server.commit('settings', target, (emit) => emit.set('changed'))).toBe(2);
+			expect(
+				a
+					.deltas()
+					.flatMap(({ ops }) => ops)
+					.filter(({ op }) => op !== 'advance')
+			).toEqual([
+				{ op: 'upsert', key: 'one', row: row('one'), sortKey: ['one'], rev: 1 },
+				{ op: 'append', key: 'one', field: 'title', textGen: 1, baseOffset: 3, chunk: ' more', rev: 2 },
+				{ op: 'remove', key: 'gone', rev: 3 },
+				{ op: 'upsert', key: '$value', row: 'changed', rev: REVISION_STRIDE + 1 }
+			]);
+			expect(otherTenant.deltas()).toEqual([]);
+
+			expect(
+				await server.commit('list', { params, broadcastConnected: true }, (emit) =>
+					emit.upsert(row('broadcast'))
+				)
+			).toBeUndefined();
+			expect(
+				[a, b, otherTenant].map((peer) =>
+					peer.deltas().some(({ ops }) => ops.some((op) => op.op === 'upsert' && op.key === 'broadcast'))
+				)
+			).toEqual([true, true, true]);
+			expect(otherScope.deltas()).toEqual([]);
+			expect(log.head('')).toBe(0);
+			expect(log.head('unrelated')).toBe(0);
+
+			expect(
+				await server.commit(
+					'list',
+					{
+						...target,
+						tenants: ['second', 'offline', 'second', tenantId],
+						broadcastConnected: true
+					},
+					(emit) => emit.upsert(row('listed'))
+				)
+			).toBe(4);
+			expect(log.head('second')).toBe(2);
+			expect(log.head('offline')).toBe(1);
+			expect(await server.commit('list', target, () => {})).toBe(4);
+			await expect(
+				server.commit('list', target, (emit) => {
+					emit.upsert(row('valid'));
+					emit.upsert(row('invalid', ''));
+				})
+			).rejects.toMatchObject({ _tag: 'Validation' });
+			expect(log.head(tenantId)).toBe(4);
+			expect(
+				await server.commit('list', target, (emit) => {
+					emit.event('noticeFeed', params.board, 'live');
+				})
+			).toBe(4);
+			expect(a.frames().filter(({ t }) => t === 'event')).toMatchObject([{ payload: 'live' }]);
+			expect(otherTenant.frames().filter(({ t }) => t === 'event')).toEqual([]);
+
+			const projection = await subscribe(tenantId, 'lens-user', params.board, ['projection']);
+			await server.resetScope('list', { ...target, actorId: 'a' });
+			expect(a.frames().filter(({ t }) => t === 'reset')).toMatchObject([
+				{ subId: 'read-only', reason: 'manual' }
+			]);
+			expect(b.frames().filter(({ t }) => t === 'reset')).toEqual([]);
+			await server.resetScope('list', {
+				...target,
+				tenants: ['second', 'unrelated', tenantId],
+				reason: 'schema'
+			});
+			for (const peer of [b, otherTenant]) {
+				expect(peer.frames().filter(({ t }) => t === 'reset')).toMatchObject([
+					{ subId: 'read-only', reason: 'schema' }
+				]);
+			}
+			expect(otherScope.frames().filter(({ t }) => t === 'reset')).toEqual([]);
+			expect(projection.frames().filter(({ t }) => t === 'reset')).toEqual([]);
+			await server.resetScope('projection', target);
+			expect(projection.frames().filter(({ t }) => t === 'reset')).toMatchObject([
+				{ subId: 'projection', reason: 'manual' }
+			]);
+			expect(log.head(tenantId)).toBe(4);
+		}));
 });
