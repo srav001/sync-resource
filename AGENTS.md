@@ -39,5 +39,5 @@ Keep adapter-specific logic outside the kernels.
   Keep comments minimal: use `EDGE_CASE:`, `PERF:`, or `SAFETY:` for non-obvious constraints.
 - Prove behavior changes with the smallest public-API regression test. Prioritize snapshot → optimistic action →
   authoritative coverage → reconnect/replay → reset. Update usage docs when public behavior changes.
-- Use Node 22.18+ and pnpm 11.1.2. Run `pnpm run validate` before finishing; it checks, tests, and builds. Never edit
+- Use Node 22.18+ and pnpm 12.26.0. Run `pnpm run validate` before finishing; it checks, tests, and builds. Never edit
   `dist/` by hand. Before an authorized release, inspect `npm pack --dry-run` and confirm the version and npm account.
