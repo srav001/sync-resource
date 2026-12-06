@@ -71,8 +71,7 @@ import {
 } from './transports.ts';
 import type { HttpSseOptions, SyncTransport, TransportConnection, WsOptions } from './transports.ts';
 
-export { indexedDbAdapter, memoryCacheAdapter } from './cache.ts';
-export type { IndexedDbOptions } from './cache.ts';
+export { memoryCacheAdapter, transactionalCacheAdapter } from './cache.ts';
 export { createBroadcastChannelPort, createMemoryMultiTabBus, createWebLockAdapter } from './transports.ts';
 export type {
 	ClientWebSocketLike,
@@ -83,7 +82,15 @@ export type {
 	TransportConnection,
 	WsOptions
 } from './transports.ts';
-export type { CacheAdapter } from './cache.ts';
+export type {
+	CacheAdapter,
+	CacheEntry,
+	CachePermit,
+	CacheStore,
+	CacheTransaction,
+	CacheTransactionMode,
+	CacheWork
+} from './cache.ts';
 export type { CachedWindowRecord } from '../core/client-kernel.ts';
 export type { LeaderRole, LockAdapter } from '../core/leader.ts';
 export type { WindowStatus } from '../core/replica.ts';

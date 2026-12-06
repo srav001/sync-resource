@@ -1,11 +1,11 @@
-# Sync Resource 3.1.0
+# Sync Resource 3.2.0
 
 Sync Resource keeps typed client state in sync with an authoritative server. A shared contract describes what clients
 can read, change, and subscribe to. Clients can render cached data, apply optimistic changes, and recover missed
 updates through replay or fresh snapshots.
 
 ```sh
-npm install sync-resource@3.1.0
+npm install sync-resource@3.2.0
 npm install 'effect@^4'       # optional: Effect server or client
 npm install 'solid-js@^1.9'  # optional: Solid adapter
 ```
@@ -44,6 +44,17 @@ const app = connect(definition, {
 const articles = app.articles({ board: 'main' });
 const window = articles.window({ limit: 25 });
 ```
+
+**Optional persistent cache:** With `keyval-db` v3, add this `cache` option to `connect` or `connectEffect`:
+
+```ts
+import { openStore } from 'keyval-db';
+import { transactionalCacheAdapter } from 'sync-resource/client/core';
+const cache = transactionalCacheAdapter(openStore('board-sync', 'windows').transact);
+```
+
+Pass `cache` in the client options. Sync Resource no longer includes an IndexedDB adapter. Other transactional
+backends can implement `CacheTransaction` (`get`, `put`, `each`), or use `memoryCacheAdapter()` without persistence.
 
 **Effect:** Use native Effect handlers and register client handles for disposal with the calling scope.
 

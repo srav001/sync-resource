@@ -1,10 +1,5 @@
 import type { CacheAdapter as KernelCacheAdapter, CachedWindowRecord } from '../core/client-kernel.ts';
-import { isString, stableJson, syncError } from '../shared/index.ts';
-
-export interface IndexedDbOptions {
-	readonly dbName: string;
-	readonly storeName?: string;
-}
+import { isJsonObject, isString, stableJson } from '../shared/index.ts';
 
 interface CacheIdentity {
 	readonly contractVersion: string;
@@ -39,42 +34,39 @@ interface CacheOpen {
 }
 
 export interface CacheAdapter extends KernelCacheAdapter {
-	saveAtomic(
-		key: string,
-		record: CachedWindowRecord,
-		expectedContractVersion: string,
-		permit?: CachePermit
-	): Promise<boolean>;
+	saveAtomic(...args: [...Parameters<KernelCacheAdapter['saveAtomic']>, permit?: CachePermit]): Promise<boolean>;
 	readForOpen?(key: string, identity: CacheIdentity): Promise<CacheOpen>;
 	fence?(key: string, fence: CacheFence): Promise<void>;
 	revokeScope?(identity: CacheIdentity): Promise<void>;
 }
 
-type Entry = CachedWindowRecord | Tombstone;
+export type CacheEntry = CachedWindowRecord | Tombstone;
 
-interface CacheStore {
-	get(key: string, use: (entry: Entry | undefined) => void): void;
-	put(key: string, entry: Entry): void;
-	each(use: (key: string, entry: Entry) => void): void;
+export type CacheTransactionMode = 'readonly' | 'readwrite';
+
+export interface CacheStore {
+	get(key: string, use: (entry: CacheEntry | undefined) => void): void;
+	put(key: string, entry: CacheEntry): void;
+	each(use: (key: IDBValidKey, entry: CacheEntry) => void): void;
 }
 
-type CacheWork<T> = (store: CacheStore, set: (value: T) => void) => void;
-type Transaction = <T>(mode: IDBTransactionMode, work: CacheWork<T>) => Promise<T>;
+export type CacheWork<T> = (store: CacheStore, set: (value: T) => void) => void;
+export type CacheTransaction = <T>(mode: CacheTransactionMode, work: CacheWork<T>) => Promise<T>;
 
-function recordOf(entry?: Entry): CachedWindowRecord | undefined {
-	return entry && !('fenced' in entry) ? entry : undefined;
+function recordOf(entry?: CacheEntry): CachedWindowRecord | undefined {
+	return isJsonObject(entry) && !('fenced' in entry) ? entry : undefined;
 }
 
 function scopeKey(identity: CacheIdentity): string {
 	return '\0' + stableJson([identity.contractVersion, identity.principalKey, identity.scopeKey]);
 }
 
-function tokenOf(entry?: Entry): string | undefined {
-	return entry && 'fenced' in entry ? entry.token : undefined;
+function tokenOf(entry?: CacheEntry): string | undefined {
+	return isJsonObject(entry) && 'fenced' in entry && isString(entry.token) ? entry.token : undefined;
 }
 
 function canSave(
-	existing: Entry | undefined,
+	existing: CacheEntry | undefined,
 	record: CachedWindowRecord,
 	expected: string,
 	keyToken?: string
@@ -105,7 +97,7 @@ function canSave(
 	);
 }
 
-function tombstone(existing?: Entry, fence?: CacheFence): Entry {
+function tombstone(existing?: CacheEntry, fence?: CacheFence): CacheEntry {
 	if (
 		fence &&
 		existing &&
@@ -129,7 +121,7 @@ function tombstone(existing?: Entry, fence?: CacheFence): Entry {
 	};
 }
 
-function cacheAdapter(transaction: Transaction): CacheAdapter {
+export function transactionalCacheAdapter(transaction: CacheTransaction): CacheAdapter {
 	const fence = (key: string, info?: CacheFence) =>
 		transaction<void>('readwrite', (store) => {
 			store.get(key, (entry) => store.put(key, tombstone(entry, info)));
@@ -182,6 +174,9 @@ function cacheAdapter(transaction: Transaction): CacheAdapter {
 				const key = scopeKey(identity);
 				store.put(key, tombstone());
 				store.each((entryKey, entry) => {
+					if (!isString(entryKey)) {
+						return;
+					}
 					const record = recordOf(entry);
 					if (record && scopeKey(record) === key) {
 						store.put(entryKey, tombstone(entry));
@@ -190,14 +185,18 @@ function cacheAdapter(transaction: Transaction): CacheAdapter {
 			}),
 		clearAll: () =>
 			transaction<void>('readwrite', (store) => {
-				store.each((key, entry) => store.put(key, tombstone(entry)));
+				store.each((key, entry) => {
+					if (isString(key)) {
+						store.put(key, tombstone(entry));
+					}
+				});
 			})
 	};
 }
 
 export function memoryCacheAdapter(): CacheAdapter {
-	const records = new Map<string, Entry>();
-	return cacheAdapter(async <T>(_mode: IDBTransactionMode, work: CacheWork<T>) => {
+	const records = new Map<string, CacheEntry>();
+	return transactionalCacheAdapter(async <T>(_mode: CacheTransactionMode, work: CacheWork<T>) => {
 		let result!: T;
 		work(
 			{
@@ -214,95 +213,5 @@ export function memoryCacheAdapter(): CacheAdapter {
 			}
 		);
 		return result;
-	});
-}
-
-export function indexedDbAdapter(options: IndexedDbOptions): CacheAdapter {
-	const factory = globalThis.indexedDB;
-	if (!factory) {
-		return memoryCacheAdapter();
-	}
-	const storeName = options.storeName ?? 'windows';
-	let opening: Promise<IDBDatabase> | undefined;
-	function open(version?: number): Promise<IDBDatabase> {
-		return new Promise((resolve, reject) => {
-			const request = factory.open(options.dbName, version);
-			request.onupgradeneeded = () => {
-				if (!request.result.objectStoreNames.contains(storeName)) {
-					request.result.createObjectStore(storeName);
-				}
-			};
-			request.onerror = () => reject(request.error);
-			request.onsuccess = () => resolve(request.result);
-		});
-	}
-	async function openStore(): Promise<IDBDatabase> {
-		const db = await open();
-		if (!db.objectStoreNames.contains(storeName)) {
-			const version = db.version + 1;
-			db.close();
-			try {
-				const updated = await open(version);
-				if (updated.objectStoreNames.contains(storeName)) {
-					return updated;
-				}
-				updated.close();
-			} catch (cause) {
-				if (!(cause instanceof DOMException) || cause.name !== 'VersionError') {
-					throw cause;
-				}
-			}
-			return openStore();
-		}
-		return db;
-	}
-	function database(): Promise<IDBDatabase> {
-		return (opening ??= openStore()
-			.then((db) => {
-				db.onversionchange = () => {
-					db.close();
-					opening = undefined;
-				};
-				return db;
-			})
-			.catch((cause) => {
-				opening = undefined;
-				throw cause;
-			}));
-	}
-
-	return cacheAdapter(async <T>(mode: IDBTransactionMode, work: CacheWork<T>) => {
-		const db = await database();
-		return new Promise<T>((resolve, reject) => {
-			const tx = db.transaction(storeName, mode);
-			const store = tx.objectStore(storeName);
-			let result: T;
-			tx.oncomplete = () => resolve(result);
-			tx.onabort = () => reject(tx.error ?? syncError('Unavailable', 'Cache transaction aborted.'));
-			work(
-				{
-					get(key, use) {
-						const request = store.get(key);
-						request.onsuccess = () => use(request.result as Entry | undefined);
-					},
-					put: (key, entry) => store.put(entry, key),
-					each(use) {
-						const request = store.openCursor();
-						request.onsuccess = () => {
-							const cursor = request.result;
-							if (cursor) {
-								if (isString(cursor.key)) {
-									use(cursor.key, cursor.value as Entry);
-								}
-								cursor.continue();
-							}
-						};
-					}
-				},
-				(value) => {
-					result = value;
-				}
-			);
-		});
 	});
 }

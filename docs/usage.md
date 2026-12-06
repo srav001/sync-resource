@@ -1,4 +1,4 @@
-# Sync Resource 3.1.0 usage
+# Sync Resource 3.2.0 usage
 
 Share a contract between the server and client. Keep authentication, authorization, database access, and job
 execution on the server. The client opens typed handles, installs snapshots, and applies ordered changes. The server
@@ -201,13 +201,14 @@ connection per feed. Bound frames and queued bytes separately; a connected socke
 ## 4. Open client handles
 
 ```ts
-import { connect, httpSseTransport, indexedDbAdapter } from 'sync-resource/client/core';
+import { openStore } from 'keyval-db';
+import { connect, httpSseTransport, transactionalCacheAdapter } from 'sync-resource/client/core';
 
 import { definition } from './contract.js';
 
 const app = connect(definition, {
 	transport: httpSseTransport(new URL('/sync', location.origin).href),
-	cache: indexedDbAdapter({ dbName: 'board-sync' }),
+	cache: transactionalCacheAdapter(openStore('board-sync', 'windows').transact),
 	principalKey: signedInCacheKey,
 	multiTab: true
 });
@@ -244,7 +245,11 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   `SyncError` or a schema-decoded action error. An action with an outcome returns `{ output, jobId, outcome }`,
   where `outcome` is a Promise. Await it or save the ID and later await `binding.job.<action>(jobId)`. Actor events
   can wake polling sooner, but status lookup remains the source of truth.
-- `indexedDbAdapter({ dbName, storeName? })` caches authoritative snapshots, not optimistic overlays. Use a distinct
+- `transactionalCacheAdapter` caches authoritative snapshots, not optimistic overlays. The example uses optional
+  `keyval-db` v3 for IndexedDB; Sync Resource no longer includes an IndexedDB adapter. Use a dedicated cache store.
+  Any transactional backend (such as SQLite on OPFS) can implement `CacheTransaction` with `get`, `put`, and `each`.
+  Keep callbacks and their follow-up operations in the same transaction, and resolve with the value passed to `set`
+  only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache
   identity is not server authorization.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible

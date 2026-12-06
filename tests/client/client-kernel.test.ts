@@ -1,8 +1,20 @@
 import { Schema } from 'effect';
-import { describe, expect, it, vi } from 'vite-plus/test';
+import { describe, expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
-import { connect, httpSseTransport, indexedDbAdapter, memoryCacheAdapter, wsTransport } from '../../src/client/core.ts';
-import type { LockAdapter } from '../../src/client/core.ts';
+import {
+	connect,
+	httpSseTransport,
+	memoryCacheAdapter,
+	transactionalCacheAdapter,
+	wsTransport
+} from '../../src/client/core.ts';
+import type {
+	CacheEntry,
+	CacheTransaction,
+	CacheTransactionMode,
+	CacheWork,
+	LockAdapter
+} from '../../src/client/core.ts';
 import { effectClientCodecAdapter } from '../../src/client/effect.ts';
 import { collection, contract, events, value } from '../../src/contract/index.ts';
 import { ClientKernel } from '../../src/core/client-kernel.ts';
@@ -1283,7 +1295,7 @@ function cacheRecord() {
 	return record;
 }
 
-function indexedDbStub() {
+function indexedDbStub(initial: readonly (readonly [IDBValidKey, unknown])[] = []) {
 	const stores = new Map<string, Map<IDBValidKey, unknown>>([['other', new Map()]]);
 	const gate = () => {
 		let release: (() => void) | undefined;
@@ -1300,8 +1312,7 @@ function indexedDbStub() {
 		const db = {
 			version: requested,
 			objectStoreNames: { contains: (name: string) => stores.has(name) },
-			createObjectStore: (name: string) => stores.set(name, new Map()),
-			close: vi.fn(),
+			createObjectStore: (name: string) => stores.set(name, new Map(initial)),
 			transaction(name: string, mode: IDBTransactionMode) {
 				const committed = required(stores.get(name));
 				let entries: Map<IDBValidKey, unknown>;
@@ -1319,6 +1330,7 @@ function indexedDbStub() {
 				};
 				const tx = {
 					oncomplete: () => {},
+					onabort: (_error: unknown) => {},
 					objectStore: () => ({
 						get: (key: IDBValidKey) => enqueue(() => structuredClone(entries.get(key))),
 						put: (value: unknown, key: IDBValidKey) => {
@@ -1350,18 +1362,23 @@ function indexedDbStub() {
 				};
 				// EDGE_CASE: Conflicting transactions share a queue across connections to the same store.
 				const run = async () => {
-					entries = new Map(committed);
-					while (jobs.length) {
-						jobs.shift()?.();
-					}
-					await pause?.();
-					if (mode === 'readwrite') {
-						for (const [key, value] of entries) {
-							committed.set(key, value);
+					try {
+						entries = new Map(committed);
+						while (jobs.length) {
+							jobs.shift()?.();
 						}
+						await pause?.();
+						if (mode === 'readwrite') {
+							for (const [key, value] of entries) {
+								committed.set(key, value);
+							}
+						}
+						tx.oncomplete();
+					} catch (error) {
+						tx.onabort(error);
+					} finally {
+						active--;
 					}
-					active--;
-					tx.oncomplete();
 				};
 				tails.set(name, (tails.get(name) ?? Promise.resolve()).then(run));
 				return tx;
@@ -1377,8 +1394,56 @@ function indexedDbStub() {
 		});
 		return request;
 	});
+	function openDatabase(version?: number) {
+		const request = open('sync-cache', version);
+		request.onupgradeneeded = () => request.result.createObjectStore('windows');
+		return new Promise<typeof request.result>((resolve) => {
+			request.onsuccess = () => resolve(request.result);
+		});
+	}
+
+	function connectStore(): CacheTransaction {
+		let opening: ReturnType<typeof openDatabase> | undefined;
+		return async <T>(mode: CacheTransactionMode, work: CacheWork<T>) => {
+			const db = await (opening ??= openDatabase().then((db) =>
+				db.objectStoreNames.contains('windows') ? db : openDatabase(db.version + 1)
+			));
+			return new Promise<T>((resolve, reject) => {
+				const tx = db.transaction('windows', mode);
+				const store = tx.objectStore();
+				let result: T;
+				tx.oncomplete = () => resolve(result);
+				tx.onabort = reject;
+				work(
+					{
+						get(key, use) {
+							const request = store.get(key);
+							request.onsuccess = () => use(request.result as CacheEntry | undefined);
+						},
+						put: (key, value) => store.put(value, key),
+						each(use) {
+							const request = store.openCursor();
+							request.onsuccess = () => {
+								const cursor = request.result;
+								if (cursor) {
+									use(cursor.key, cursor.value as CacheEntry);
+									cursor.continue();
+								}
+							};
+						}
+					},
+					(value) => {
+						result = value;
+					}
+				);
+			});
+		};
+	}
+
 	return {
 		open,
+		connectStore,
+		stored: (key: IDBValidKey) => required(stores.get('windows')).get(key),
 		get active() {
 			return active;
 		},
@@ -1395,6 +1460,20 @@ function indexedDbStub() {
 }
 
 describe('cache adapters', () => {
+	it('accepts keyval-db v3 transactions without a wrapper', () => {
+		interface TxStore {
+			get<T = unknown>(key: IDBValidKey, onValue: (value: T | undefined) => void): void;
+			put(key: IDBValidKey, value: unknown): void;
+			del(key: IDBValidKey): void;
+			each<T = unknown>(onEntry: (key: IDBValidKey, value: T) => void): void;
+		}
+		type TxWork<T> = (store: TxStore, set: (value: T) => void) => void;
+		interface Db {
+			transact<T>(mode: IDBTransactionMode, work: TxWork<T>): Promise<T>;
+		}
+		expectTypeOf<Db['transact']>().toExtend<Parameters<typeof transactionalCacheAdapter>[0]>();
+	});
+
 	it('enforces version, epoch, key and scope fences in memory', async () => {
 		const cache = memoryCacheAdapter();
 		const record = cacheRecord();
@@ -1427,55 +1506,66 @@ describe('cache adapters', () => {
 		expect(await cache.load(key)).toMatchObject({ epoch: 'new', checkpoint: newer.checkpoint });
 	});
 
+	it('leaves non-string keys with primitive values untouched during revokeScope and clearAll', async () => {
+		const record = cacheRecord();
+		const factory = indexedDbStub([[1, 123]]);
+		const cache = transactionalCacheAdapter(factory.connectStore());
+		expect(await cache.saveAtomic('window', record, record.contractVersion)).toBe(true);
+		const stale = required(await cache.readForOpen?.('window', record)).permit;
+		await cache.revokeScope?.(record);
+		expect(factory.stored(1)).toBe(123);
+		expect(await cache.load('window')).toBeUndefined();
+		expect(await cache.saveAtomic('window', { ...record, checkpoint: 2 }, record.contractVersion, stale)).toBe(
+			false
+		);
+		await cache.clearAll();
+		expect(factory.stored(1)).toBe(123);
+	});
+
 	it.each(['save', 'revoke'] as const)('persists IndexedDB scope fences when %s starts first', async (first) => {
 		const factory = indexedDbStub();
-		vi.stubGlobal('indexedDB', factory);
+		const reopen = () => transactionalCacheAdapter(factory.connectStore());
+		const record = cacheRecord();
+		const version = record.contractVersion;
+		const key = 'window';
+		const writer = reopen();
+		expect(await writer.saveAtomic(key, record, version)).toBe(true);
+		expect(factory.open.mock.calls).toEqual([
+			['sync-cache', undefined],
+			['sync-cache', 2]
+		]);
+		const revoker = reopen();
+		expect(await revoker.load(key)).toEqual(record);
+		const stale = required(await writer.readForOpen?.(key, record)).permit;
+		const staleRecord = { ...record, checkpoint: 2 };
+		const save = () => writer.saveAtomic(key, staleRecord, version, stale);
+		const revoke = () => required(revoker.revokeScope?.(record));
+		const pause = factory.pauseNextCommit();
+		const leading = first === 'save' ? save() : revoke();
+		await Promise.race([
+			pause.reached,
+			leading.then(() => {
+				throw new Error('Leading transaction completed without pausing');
+			})
+		]);
+		const trailing = first === 'save' ? revoke() : save();
 		try {
-			const reopen = () => indexedDbAdapter({ dbName: 'sync-cache', storeName: 'windows' });
-			const record = cacheRecord();
-			const version = record.contractVersion;
-			const key = 'window';
-			const writer = reopen();
-			expect(await writer.saveAtomic(key, record, version)).toBe(true);
-			expect(factory.open.mock.calls).toEqual([
-				['sync-cache', undefined],
-				['sync-cache', 2]
-			]);
-			const revoker = reopen();
-			expect(await revoker.load(key)).toEqual(record);
-			const stale = required(await writer.readForOpen?.(key, record)).permit;
-			const staleRecord = { ...record, checkpoint: 2 };
-			const save = () => writer.saveAtomic(key, staleRecord, version, stale);
-			const revoke = () => required(revoker.revokeScope?.(record));
-			const pause = factory.pauseNextCommit();
-			const leading = first === 'save' ? save() : revoke();
-			await Promise.race([
-				pause.reached,
-				leading.then(() => {
-					throw new Error('Leading transaction completed without pausing');
-				})
-			]);
-			const trailing = first === 'save' ? revoke() : save();
-			try {
-				await expect.poll(() => factory.active).toBe(2);
-			} finally {
-				pause.resume();
-				await Promise.allSettled([leading, trailing]);
-			}
-			const [leadingResult, trailingResult] = await Promise.all([leading, trailing]);
-			expect([leadingResult, trailingResult]).toEqual(first === 'save' ? [true, undefined] : [undefined, false]);
-
-			const reopened = reopen();
-			expect(await reopened.load(key)).toBeUndefined();
-			expect(await reopened.saveAtomic(key, staleRecord, version, stale)).toBe(false);
-			expect(await reopened.saveAtomic('unseen window', staleRecord, version, stale)).toBe(false);
-			const fresh = required(await reopened.readForOpen?.(key, record)).permit;
-			const newer = { ...record, checkpoint: 3, accessGen: 1 };
-			expect(await reopened.saveAtomic(key, newer, version, fresh)).toBe(true);
-			expect(await reopen().load(key)).toEqual(newer);
+			await expect.poll(() => factory.active).toBe(2);
 		} finally {
-			vi.unstubAllGlobals();
+			pause.resume();
+			await Promise.allSettled([leading, trailing]);
 		}
+		const [leadingResult, trailingResult] = await Promise.all([leading, trailing]);
+		expect([leadingResult, trailingResult]).toEqual(first === 'save' ? [true, undefined] : [undefined, false]);
+
+		const reopened = reopen();
+		expect(await reopened.load(key)).toBeUndefined();
+		expect(await reopened.saveAtomic(key, staleRecord, version, stale)).toBe(false);
+		expect(await reopened.saveAtomic('unseen window', staleRecord, version, stale)).toBe(false);
+		const fresh = required(await reopened.readForOpen?.(key, record)).permit;
+		const newer = { ...record, checkpoint: 3, accessGen: 1 };
+		expect(await reopened.saveAtomic(key, newer, version, fresh)).toBe(true);
+		expect(await reopen().load(key)).toEqual(newer);
 	});
 });
 
