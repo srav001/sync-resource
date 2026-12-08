@@ -7,7 +7,7 @@ import {
 	isJsonObject,
 	isString
 } from '../shared/index.ts';
-import type { DeltaBody, DeltaOp, JsonValue, SortKey, SortRange, TextRope } from '../shared/index.ts';
+import type { DeltaBody, DeltaOp, JsonValue, SortKey, SortRange, SyncError, TextRope } from '../shared/index.ts';
 
 export interface RowRecord {
 	readonly key: string;
@@ -28,6 +28,8 @@ export interface AttachedRecord {
 }
 
 export type WindowStatus = 'idle' | 'loading' | 'live' | 'repairing' | 'revoked';
+
+export type WindowDataState = 'none' | 'cached' | 'live';
 
 export interface WindowState {
 	readonly subId: string;
@@ -50,7 +52,8 @@ export interface WindowState {
 	pageAt: number;
 	readonly debt: boolean;
 	status: WindowStatus;
-	revokedReason?: string;
+	dataState: WindowDataState;
+	error?: SyncError;
 	config?: ReplicaFeedConfig;
 	repairGen: number;
 	readonly authorized: boolean;
@@ -170,6 +173,21 @@ export function sameIds(a: readonly string[], b: readonly string[]): boolean {
 	return a === b || (a.length === b.length && a.every((key, index) => key === b[index]));
 }
 
+export function markLive(window: WindowState): void {
+	window.dataState = 'live';
+	window.status = 'live';
+	window.error = undefined;
+}
+
+function discardWindowData(window: WindowState): void {
+	window.ids = [];
+	window.meta = undefined;
+	window.bound = undefined;
+	window.range = {};
+	window.next = 'end';
+	window.dataState = 'none';
+}
+
 function repair(window: WindowState): void {
 	window.repairGen++;
 	window.status = 'repairing';
@@ -191,6 +209,7 @@ export function createWindow(spec: WindowSpec): WindowState {
 			return this.status === 'live';
 		},
 		status: 'idle',
+		dataState: 'none',
 		repairGen: 0
 	};
 }
@@ -357,7 +376,12 @@ export class ReplicaStore {
 		if (
 			past.has(page.epoch) ||
 			(replica.epoch === page.epoch && page.at < replica.prunedThrough) ||
-			(cached && replica.epoch !== undefined && replica.epoch !== page.epoch)
+			(cached &&
+				replica.epoch !== undefined &&
+				(replica.epoch !== page.epoch ||
+					(window.isValue &&
+						(page.at < replica.at ||
+							(page.items.length ? page.at === replica.valueAbsentAt : replica.valueRow !== undefined)))))
 		) {
 			return undefined;
 		}
@@ -377,8 +401,7 @@ export class ReplicaStore {
 			for (const sibling of replica.windows.values()) {
 				this.#replaceAttached(replica, sibling, undefined, false, c);
 				if (sibling !== window && sibling.status !== 'revoked') {
-					sibling.ids = [];
-					sibling.meta = undefined;
+					discardWindowData(sibling);
 					repair(sibling);
 					c.changedWindows.add(sibling.subId);
 				}
@@ -419,7 +442,11 @@ export class ReplicaStore {
 			window.at = page.at;
 		}
 		replica.at = Math.max(replica.at, page.at);
-		window.status = cached ? 'loading' : 'live';
+		if (cached) {
+			window.dataState = 'cached';
+		} else {
+			markLive(window);
+		}
 		c.changedWindows.add(subId);
 		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
 	}
@@ -570,7 +597,7 @@ export class ReplicaStore {
 		return true;
 	}
 
-	applyRevoked(subId: string, gen: number, reason?: string): ReplicaChanges | undefined {
+	applyRevoked(subId: string, gen: number, error: SyncError): ReplicaChanges | undefined {
 		const window = this.#activeWindow(subId, gen);
 		if (!window) {
 			return undefined;
@@ -578,12 +605,8 @@ export class ReplicaStore {
 		const replica = this.replicas.get(window.scopeKey)!;
 		const c = new Changes();
 		window.status = 'revoked';
-		window.revokedReason = reason;
-		window.ids = [];
-		window.meta = undefined;
-		window.bound = undefined;
-		window.range = {};
-		window.next = 'end';
+		window.error = error;
+		discardWindowData(window);
 		window.at = window.pageAt = 0;
 		window.epoch = undefined;
 		this.#replaceAttached(replica, window, undefined, false, c);
@@ -647,7 +670,7 @@ export class ReplicaStore {
 
 	readWindowIds(subId: string): readonly string[] {
 		const window = this.windowsBySubId.get(subId);
-		if (!window || window.status === 'revoked') {
+		if (!window || window.dataState === 'none') {
 			return [];
 		}
 		const replica = this.replicas.get(window.scopeKey)!;

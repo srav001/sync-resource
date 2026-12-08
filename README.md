@@ -1,11 +1,11 @@
-# Sync Resource 3.2.0
+# Sync Resource 3.3.0
 
 Sync Resource keeps typed client state in sync with an authoritative server. A shared contract describes what clients
 can read, change, and subscribe to. Clients can render cached data, apply optimistic changes, and recover missed
 updates through replay or fresh snapshots.
 
 ```sh
-npm install sync-resource@3.2.0
+npm install sync-resource@3.3.0
 npm install 'effect@^4'       # optional: Effect server or client
 npm install 'solid-js@^1.9'  # optional: Solid adapter
 ```

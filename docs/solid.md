@@ -3,7 +3,7 @@
 Use `sync-resource/client/solid` with handles from the Promise client (`sync-resource/client/core`). Connect once for the
 signed-in app. Create reactive handles inside a component or a Solid root.
 
-## Collection windows
+## Collection and lens windows
 
 Render membership with `ids()`. Create each `row(id)` accessor once under the owner that renders that row.
 
@@ -40,6 +40,10 @@ Here `app` is a connected client and `reportError` is the app's error handler. `
   rows from rerunning during append streaming when membership and order stay unchanged.
 - For a collection with attachments, `attached(kind, id)()` tracks one attached row. Create that accessor once under
   its consuming owner, just like `row(id)`.
+- Pass a lens handle to the same `useWindow`, for example `useWindow(() => app.index({ board: 'main' }).window())`.
+  A lens has the same row and sync accessors, but no `meta()` or `attached()`.
+- Both windows and values react to [data availability and errors](./usage.md#4-open-client-handles) through
+  `dataState()` and `error()`.
 - Do not turn `ids()` into an array of eagerly read rows in the parent. That makes the parent depend on every row.
 
 ## Values and events
@@ -59,6 +63,7 @@ are also available. `useEvents` returns the event subscription handle; notificat
 The opener runs once. If scope params or the query change, remount under a new owner to dispose the old handle.
 Solid's `onCleanup` releases windows, value handles, and event subscriptions automatically, and row/attachment
 observers are released with their own consuming owners. This does not dispose the shared connection: its owner should
-dispose `app.$client` when the app shuts down or the signed-in identity changes.
+dispose `app.$client` when the app shuts down or the signed-in identity changes. Any mounted consumers then see
+idle, empty handles with no error.
 
 See [Usage](./usage.md) for contracts, actions, caching, and transports.

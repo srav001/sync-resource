@@ -215,3 +215,43 @@ export function memoryCacheAdapter(): CacheAdapter {
 		return result;
 	});
 }
+
+function settled(work: Promise<unknown>, cleanup = () => {}): Promise<void> {
+	return work.then(cleanup, cleanup);
+}
+
+export class CacheWorkQueue {
+	readonly #reads = new Set<Promise<void>>();
+	readonly #writes = new Map<string, Promise<void>>();
+	#barrier = Promise.resolve();
+
+	get barrier(): Promise<void> {
+		return this.#barrier;
+	}
+
+	read<T>(key: string, work: () => Promise<T>): Promise<T> {
+		const result = Promise.all([this.#barrier, this.#writes.get(key)]).then(work);
+		const done = settled(result, () => {
+			this.#reads.delete(done);
+		});
+		this.#reads.add(done);
+		return result;
+	}
+
+	write<T>(key: string, work: () => Promise<T>): Promise<T> {
+		const result = Promise.all([this.#barrier, this.#writes.get(key)]).then(work);
+		const done = settled(result, () => {
+			if (this.#writes.get(key) === done) {
+				this.#writes.delete(key);
+			}
+		});
+		this.#writes.set(key, done);
+		return result;
+	}
+
+	exclusive(work: () => Promise<void>): Promise<void> {
+		const result = Promise.all([this.#barrier, ...this.#reads, ...this.#writes.values()]).then(work);
+		this.#barrier = settled(result);
+		return result;
+	}
+}

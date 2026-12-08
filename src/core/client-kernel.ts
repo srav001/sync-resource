@@ -21,12 +21,13 @@ import type {
 	SortKey,
 	SortRange,
 	SubAddSpec,
+	SubResultEntry,
 	SyncError
 } from '../shared/index.ts';
 import { EventPresenter } from './leader.ts';
 import { PendingLedger } from './ledger.ts';
 import type { LedgerChanges, MutationSpec, PendingMutation } from './ledger.ts';
-import { authoritativeRow, createWindow, flattenRow, ReplicaStore, sameIds, VALUE_KEY } from './replica.ts';
+import { authoritativeRow, createWindow, flattenRow, markLive, ReplicaStore, sameIds, VALUE_KEY } from './replica.ts';
 import type { ReplicaChanges, ReplicaFeedConfig, RowRecord, Snapshot, WindowState } from './replica.ts';
 
 interface CachedRow {
@@ -53,6 +54,27 @@ export interface CachedWindowRecord {
 	readonly next: string;
 	readonly meta?: JsonValue;
 	readonly attached?: Readonly<Record<string, Readonly<Record<string, CachedRow>>>>;
+}
+
+type CacheIdentity = Pick<CachedWindowRecord, 'contractVersion' | 'feedName' | 'scopeKey' | 'queryKey'> &
+	Partial<Pick<CachedWindowRecord, 'principalKey'>>;
+
+export function cacheIdentityMismatch(
+	cached: CachedWindowRecord,
+	identity: CacheIdentity
+): 'version_mismatch' | 'identity_mismatch' | undefined {
+	if (cached.contractVersion !== identity.contractVersion) {
+		return 'version_mismatch';
+	}
+	if (
+		cached.feedName !== identity.feedName ||
+		cached.scopeKey !== identity.scopeKey ||
+		cached.queryKey !== identity.queryKey ||
+		(identity.principalKey !== undefined && cached.principalKey !== identity.principalKey)
+	) {
+		return 'identity_mismatch';
+	}
+	return undefined;
 }
 
 export interface CacheAdapter {
@@ -95,7 +117,14 @@ interface CacheCheckpoint {
 
 export type ClientCommand =
 	| { readonly type: 'send'; readonly frame: ClientWireFrame }
-	| { readonly type: 'needSnapshot'; readonly subId: string; readonly gen: number; readonly repairGen: number }
+	| {
+			readonly type: 'needSnapshot';
+			readonly subId: string;
+			readonly gen: number;
+			readonly repairGen: number;
+			readonly adoptInitial?: true;
+			readonly expectedEpoch?: string;
+	  }
 	| (CacheCheckpoint & { readonly type: 'saveCache' })
 	| {
 			readonly type: 'evictCache';
@@ -123,6 +152,8 @@ interface Subscription {
 interface WindowView {
 	readonly ids: readonly string[];
 	readonly status: WindowState['status'];
+	readonly dataState: WindowState['dataState'];
+	readonly error?: SyncError;
 	readonly meta?: JsonValue;
 	readonly hasMore: boolean;
 }
@@ -329,6 +360,13 @@ export class ClientKernel {
 		return this.#windowListeners.get(subId)?.view;
 	}
 
+	setWindowError(window: WindowState, error?: SyncError): void {
+		if (this.#active(window.subId, window.gen)?.window === window && window.error !== error) {
+			window.error = error;
+			this.#notifyWindow(window);
+		}
+	}
+
 	subscribeWindowIds(subId: string, listener: Listener): () => void {
 		const window = this.#subscriptions.get(subId)?.window;
 		if (!window) {
@@ -427,19 +465,37 @@ export class ClientKernel {
 				this.#dispatch();
 				break;
 			}
-			case 'subResult':
+			case 'subResult': {
+				const denials = new Map<WindowState, SyncError>();
+				for (const entry of frame.results) {
+					if (entry.status !== 'denied') {
+						continue;
+					}
+					const window = this.#subscriptions.get(entry.subId)?.window;
+					if (!window || window.gen !== entry.gen || (window.status === 'revoked' && !entry.error)) {
+						continue;
+					}
+					const error = entry.error ? fromWireError(entry.error) : syncError('Revoked', 'Access revoked.');
+					denials.set(window, error);
+					if (entry.error) {
+						this.#commands.push({ type: 'error', error });
+					}
+				}
+				for (const [window, error] of denials) {
+					if (window.status !== 'revoked') {
+						this.#revokeScope(window.scopeKey, error, denials);
+					} else if (window.error !== error) {
+						window.error = error;
+						this.#notifyWindow(window);
+					}
+				}
 				for (const entry of frame.results) {
 					const sub = this.#active(entry.subId, entry.gen);
-					if (!sub) {
+					if (!sub || entry.status === 'denied') {
 						continue;
 					}
 					const { window } = sub;
-					if (entry.status === 'denied') {
-						this.#revokeScope(window.scopeKey, entry.error?.message);
-						if (entry.error) {
-							this.#commands.push({ type: 'error', error: fromWireError(entry.error) });
-						}
-					} else if (sub.events) {
+					if (sub.events) {
 						window.status = 'live';
 						this.#notifyWindow(window);
 					} else if (
@@ -450,13 +506,16 @@ export class ClientKernel {
 						entry.at === undefined ||
 						window.at < entry.at
 					) {
-						this.#needSnapshot(sub);
+						this.#needSnapshot(sub, entry);
 					} else if (!window.authorized) {
-						window.status = 'live';
+						markLive(window);
 						this.#transition(window);
+					} else {
+						this.setWindowError(window);
 					}
 				}
 				break;
+			}
 			case 'delta': {
 				const listeners = new Set<Listener>();
 				this.#delta(frame.subId, frame.gen, frame, listeners);
@@ -473,7 +532,7 @@ export class ClientKernel {
 			case 'revoked': {
 				const sub = this.#active(frame.subId, frame.gen);
 				if (sub) {
-					this.#revokeScope(sub.window.scopeKey, frame.reason);
+					this.#revokeScope(sub.window.scopeKey, syncError('Revoked', frame.reason ?? 'Access revoked.'));
 				}
 				break;
 			}
@@ -522,21 +581,24 @@ export class ClientKernel {
 	):
 		| { readonly accepted: true }
 		| { readonly accepted: false; readonly reason: 'version_mismatch' | 'identity_mismatch' | 'obsolete' } {
-		if (cached.contractVersion !== this.contract.version) {
-			return { accepted: false, reason: 'version_mismatch' };
-		}
 		const sub = this.#subscriptions.get(subId);
-		if (!sub || sub.events || (cached.accessGen ?? 0) < this.#accessGen(cached.scopeKey)) {
+		if (!sub || sub.events) {
 			return { accepted: false, reason: 'obsolete' };
 		}
 		const { window } = sub;
-		if (
-			window.feedName !== cached.feedName ||
-			window.scopeKey !== cached.scopeKey ||
-			window.queryKey !== cached.queryKey ||
-			(this.options.principalKey !== undefined && cached.principalKey !== this.options.principalKey)
-		) {
-			return { accepted: false, reason: 'identity_mismatch' };
+		const { feedName, scopeKey, queryKey } = window;
+		const mismatch = cacheIdentityMismatch(cached, {
+			feedName,
+			scopeKey,
+			queryKey,
+			contractVersion: this.contract.version,
+			principalKey: this.options.principalKey
+		});
+		if (mismatch) {
+			return { accepted: false, reason: mismatch };
+		}
+		if ((cached.accessGen ?? 0) < this.#accessGen(scopeKey)) {
+			return { accepted: false, reason: 'obsolete' };
 		}
 		const items: RowRecord[] = [];
 		for (const key of cached.ids) {
@@ -676,7 +738,7 @@ export class ClientKernel {
 		}
 	}
 
-	#needSnapshot(sub: Subscription): void {
+	#needSnapshot(sub: Subscription, registration?: SubResultEntry): void {
 		const { window } = sub;
 		if (sub.events) {
 			window.gen++;
@@ -685,15 +747,18 @@ export class ClientKernel {
 			this.#notifyWindow(window);
 			return;
 		}
+		const adoptInitial =
+			registration?.status === 'snapshot_required' && window.status === 'loading' && window.repairGen === 0;
 		const changed = this.replica.applyReset(window.subId, window.gen);
-		this.#requestSnapshot(window);
+		this.#requestSnapshot(window, adoptInitial, registration?.epoch);
 		if (changed) {
 			this.#notifyWindow(window);
 		}
 	}
 
-	#requestSnapshot({ subId, gen, repairGen }: WindowState): void {
-		this.#commands.push({ type: 'needSnapshot', subId, gen, repairGen });
+	#requestSnapshot({ subId, gen, repairGen }: WindowState, adoptInitial = false, expectedEpoch?: string): void {
+		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
+		this.#commands.push(adoptInitial ? { ...command, adoptInitial, expectedEpoch } : command);
 	}
 
 	#accessGen(scopeKey: string): number {
@@ -715,7 +780,7 @@ export class ClientKernel {
 		}
 	}
 
-	#revokeScope(scopeKey: string, reason?: string): void {
+	#revokeScope(scopeKey: string, fallback: SyncError, denials?: ReadonlyMap<WindowState, SyncError>): void {
 		const replica = this.replica.replicas.get(scopeKey);
 		const listeners = new Set<Listener>();
 		const remove: { subId: string; gen: number }[] = [];
@@ -723,18 +788,19 @@ export class ClientKernel {
 			if (window.scopeKey !== scopeKey || window.status === 'revoked') {
 				continue;
 			}
+			const error = denials?.get(window) ?? fallback;
 			if (events) {
 				window.status = 'revoked';
-				window.revokedReason = reason;
+				window.error = error;
+				this.#collectWindow(window, listeners);
 			} else {
 				this.#collect(
 					scopeKey,
-					this.replica.applyRevoked(window.subId, window.gen, reason),
+					this.replica.applyRevoked(window.subId, window.gen, error),
 					undefined,
 					listeners
 				);
 			}
-			this.#collectWindow(window, listeners);
 			remove.push({ subId: window.subId, gen: window.gen });
 		}
 		for (const [reqId, mutation] of this.#requests) {
@@ -838,6 +904,8 @@ export class ClientKernel {
 		return {
 			ids: previous && sameIds(previous.ids, ids) ? previous.ids : ids,
 			status: window.status,
+			dataState: window.dataState,
+			error: window.error,
 			meta: window.meta,
 			hasMore: Boolean(window.next) && window.next !== 'end' && window.status !== 'revoked'
 		};
@@ -853,6 +921,8 @@ export class ClientKernel {
 		if (
 			previous.ids !== next.ids ||
 			previous.status !== next.status ||
+			previous.dataState !== next.dataState ||
+			previous.error !== next.error ||
 			previous.meta !== next.meta ||
 			previous.hasMore !== next.hasMore
 		) {

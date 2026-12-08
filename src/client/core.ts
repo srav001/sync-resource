@@ -22,13 +22,20 @@ import type {
 	WindowArgs,
 	WindowOptions
 } from '../contract/index.ts';
-import { ClientKernel } from '../core/client-kernel.ts';
+import { cacheIdentityMismatch, ClientKernel } from '../core/client-kernel.ts';
 import type { CachedWindowRecord, ClientCommand, OpenWindowSpec } from '../core/client-kernel.ts';
 import { TransportLeader } from '../core/leader.ts';
 import type { LeaderRole, LockAdapter } from '../core/leader.ts';
 import type { PendingMutation, RecordedPatchOp } from '../core/ledger.ts';
 import { authoritativeRow, VALUE_KEY } from '../core/replica.ts';
-import type { ReplicaFeedConfig, RowRecord, Snapshot, WindowState, WindowStatus } from '../core/replica.ts';
+import type {
+	ReplicaFeedConfig,
+	RowRecord,
+	Snapshot,
+	WindowDataState,
+	WindowState,
+	WindowStatus
+} from '../core/replica.ts';
 import {
 	byteLengthUtf8,
 	decodeServerFrame,
@@ -61,6 +68,7 @@ import type {
 	SubAddSpec,
 	SyncError
 } from '../shared/index.ts';
+import { CacheWorkQueue } from './cache.ts';
 import type { CacheAdapter, CachePermit } from './cache.ts';
 import {
 	createBroadcastChannelPort,
@@ -93,7 +101,7 @@ export type {
 } from './cache.ts';
 export type { CachedWindowRecord } from '../core/client-kernel.ts';
 export type { LeaderRole, LockAdapter } from '../core/leader.ts';
-export type { WindowStatus } from '../core/replica.ts';
+export type { WindowDataState, WindowStatus } from '../core/replica.ts';
 export type { Port } from '../shared/index.ts';
 
 // SAFETY: Trust the decoder by function identity, not a transport's advertised kind.
@@ -131,6 +139,8 @@ export interface LensWindowHandle<Item> extends EventsHandle {
 	ids(): readonly string[];
 	row(id: string): Item | undefined;
 	status(): WindowStatus;
+	dataState(): WindowDataState;
+	error(): SyncError | undefined;
 	hasMore(): boolean;
 	extend(signal?: AbortSignal): Promise<void>;
 	refresh(signal?: AbortSignal): Promise<void>;
@@ -147,6 +157,8 @@ export interface WindowHandle<Item, Meta, Att extends Attached> extends LensWind
 export interface ValueHandle<Item> extends EventsHandle {
 	value(): Item | undefined;
 	status(): WindowStatus;
+	dataState(): WindowDataState;
+	error(): SyncError | undefined;
 	refresh(signal?: AbortSignal): Promise<void>;
 	subscribe(listener: Listener): () => void;
 }
@@ -250,6 +262,8 @@ interface LensMutation {
 
 type LensPatches = ReadonlyMap<string, readonly RecordedPatchOp[]>;
 
+type EvictCommand = Extract<ClientCommand, { type: 'evictCache' }>;
+type RepairCommand = Extract<ClientCommand, { type: 'needSnapshot' }>;
 type SaveCommand = Extract<ClientCommand, { type: 'saveCache' }>;
 type RuntimeAction = ActionSpec<unknown, Tx<unknown> | ValueTx<unknown>, object, object, object, object>;
 type RuntimeActions = Record<string, <Input>(input: Input) => Promise<unknown>>;
@@ -437,14 +451,16 @@ class Client {
 	readonly #jobs = new Map<string, Task<unknown>>();
 	readonly #relayedReads = new Set<string>();
 	readonly #subscriptions = new Map<string, { readonly spec: SubAddSpec; live: boolean }>();
-	readonly #saves = new Map<string, SaveCommand>();
+	readonly #saves = new Map<string, { readonly barrier: Promise<void>; command: SaveCommand }>();
 	readonly #windows = new Map<string, ClientWindow>();
+	readonly #opening = new Set<ClientWindow>();
+	readonly #evictionFailed = new Set<string>();
 	readonly #cacheKeys = new Map<string, Set<string>>();
 	readonly #readLifetime = new AbortController();
 	readonly #actorListeners = new Map<string, Set<Listener>>();
 	readonly #readyListeners = new Set<Listener>();
 	#actorStarted = false;
-	#cacheWork = Promise.resolve();
+	readonly #cacheWork = new CacheWorkQueue();
 	#connection?: TransportConnection;
 	#connected = false;
 	#session = '';
@@ -547,6 +563,9 @@ class Client {
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		this.#disconnect();
 		this.#readLifetime.abort();
+		for (const window of this.#opening) {
+			window.dispose();
+		}
 		for (const window of this.#windows.values()) {
 			window.dispose();
 		}
@@ -905,7 +924,7 @@ class Client {
 							break;
 						}
 						case 'needSnapshot':
-							this.#windows.get(command.subId)?.repair(command.gen, command.repairGen);
+							this.#windows.get(command.subId)?.repair(command);
 							break;
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
@@ -914,25 +933,9 @@ class Client {
 							}
 							break;
 						}
-						case 'evictCache': {
-							const keys = [...(this.#cacheKeys.get(command.scopeKey) ?? [])];
-							for (const key of keys) {
-								this.#saves.delete(key);
-							}
-							const fence = { ...command, principalKey: this.#principal };
-							this.#cache(async (cache) => {
-								if (fence.retiredEpoch === undefined && cache.revokeScope) {
-									await cache.revokeScope(fence);
-								} else {
-									for (const key of keys) {
-										await ((fence.retiredEpoch !== undefined
-											? cache.fence?.(key, fence)
-											: undefined) ?? cache.delete(key));
-									}
-								}
-							}).catch((cause) => this.report(cause));
+						case 'evictCache':
+							this.#evictCache(command);
 							break;
-						}
 						case 'mutationReceipt':
 							this.#actions.get(command.mutationId)?.resolve(command.response);
 							break;
@@ -961,67 +964,123 @@ class Client {
 		}
 	}
 
+	#evictCache(command: EvictCommand): void {
+		const cache = this.#options.cache;
+		if (!cache) {
+			return;
+		}
+		const { scopeKey, retiredEpoch } = command;
+		const keys = [...(this.#cacheKeys.get(scopeKey) ?? [])];
+		const fence = { ...command, principalKey: this.#principal };
+		this.#cacheWork
+			.exclusive(async () => {
+				const permits = new Map<string, CachePermit>();
+				try {
+					if (retiredEpoch === undefined && cache.revokeScope) {
+						await cache.revokeScope(fence);
+					} else {
+						for (const key of keys) {
+							if (retiredEpoch !== undefined && cache.fence) {
+								await cache.fence(key, fence);
+							} else {
+								await cache.delete(key);
+								if (retiredEpoch !== undefined && cache.readForOpen) {
+									permits.set(key, (await cache.readForOpen(key, fence)).permit);
+								}
+							}
+						}
+					}
+					if (retiredEpoch === undefined) {
+						this.#evictionFailed.delete(scopeKey);
+					}
+				} catch (cause) {
+					this.#evictionFailed.add(scopeKey);
+					this.report(cause);
+				} finally {
+					if (permits.size) {
+						for (const owner of this.#windows.values()) {
+							const permit = owner.cacheKey && permits.get(owner.cacheKey);
+							if (permit && owner.cachePermit && owner.cachePermit.scopeToken === permit.scopeToken) {
+								owner.cachePermit = permit;
+							}
+						}
+					}
+				}
+			})
+			.catch((cause) => this.report(cause));
+	}
+
 	#saveCache(key: string, command: SaveCommand): void {
-		const pending = this.#saves.has(key);
-		this.#saves.set(key, command);
-		if (!pending) {
-			this.#cache(async (cache) => {
-				const latest = this.#saves.get(key);
+		const cache = this.#options.cache;
+		if (!cache) {
+			return;
+		}
+		const pending = this.#saves.get(key);
+		const barrier = this.#cacheWork.barrier;
+		if (pending?.barrier === barrier) {
+			pending.command = command;
+			return;
+		}
+		const batch = { barrier, command };
+		this.#saves.set(key, batch);
+		this.#cacheWork
+			.write(key, async () => {
+				if (this.#saves.get(key) !== batch) {
+					return;
+				}
 				this.#saves.delete(key);
-				const record = latest && this.#kernel.exportCacheRecord(latest.subId, this.#principal, latest);
+				const latest = batch.command;
+				const record = this.#kernel.exportCacheRecord(latest.subId, this.#principal, latest);
 				if (record) {
 					const permit = this.#windows.get(latest.subId)?.cachePermit;
 					await cache.saveAtomic(key, record, this.#version, permit);
 				}
-			}).catch((cause) => this.report(cause));
-		}
-	}
-
-	#cache<T>(work: (cache: CacheAdapter) => Promise<T>): Promise<T | undefined> {
-		const cache = this.#options.cache;
-		if (!cache) {
-			return Promise.resolve(undefined);
-		}
-		const result = this.#cacheWork.then(() => work(cache));
-		this.#cacheWork = result.then(
-			() => {},
-			() => {}
-		);
-		return result;
+			})
+			.catch((cause) => this.report(cause));
 	}
 
 	async openWindow(owner: ClientWindow, spec: OpenWindowSpec, events: boolean): Promise<WindowState | undefined> {
 		const scopeKey = spec.scopeKey ?? `${spec.feedName}\0${stableJson(spec.params)}`;
 		const queryKey = spec.queryKey ?? stableJson([spec.query ?? null, spec.limit ?? null, spec.after ?? null]);
 		let record: CachedWindowRecord | undefined;
-		if (!events && this.#options.cache) {
+		const cache = this.#options.cache;
+		if (!events && cache) {
 			const key = stableJson([this.#principal, scopeKey, queryKey]);
 			owner.cacheKey = key;
 			const keys = this.#cacheKeys.get(scopeKey) ?? new Set<string>();
 			keys.add(key);
 			this.#cacheKeys.set(scopeKey, keys);
+			const identity = { contractVersion: this.#version, principalKey: this.#principal, scopeKey };
+			const read = async () =>
+				(await cache.readForOpen?.(key, identity)) ?? { record: await cache.load(key), permit: undefined };
+			const expected = { ...identity, feedName: spec.feedName, queryKey };
+			const invalid = (cached?: CachedWindowRecord) => cached && cacheIdentityMismatch(cached, expected);
 			try {
-				record = await this.#cache(async (cache) => {
-					const loaded = await cache.readForOpen?.(key, {
-						contractVersion: this.#version,
-						principalKey: this.#principal,
-						scopeKey
-					});
-					const cached = loaded ? loaded.record : await cache.load(key);
-					owner.cachePermit = loaded?.permit;
+				while (!this.#disposed && !owner.disposed) {
+					const barrier = this.#cacheWork.barrier;
+					let loaded = await this.#cacheWork.read(key, read);
 					if (
-						cached &&
-						(cached.contractVersion !== this.#version ||
-							cached.principalKey !== this.#principal ||
-							cached.feedName !== spec.feedName ||
-							cached.scopeKey !== scopeKey ||
-							cached.queryKey !== queryKey)
+						barrier === this.#cacheWork.barrier &&
+						!this.#evictionFailed.has(scopeKey) &&
+						invalid(loaded.record)
 					) {
-						await cache.delete(key);
-						return undefined;
+						loaded = await this.#cacheWork.write(key, async () => {
+							const current = await read();
+							if (!invalid(current.record)) {
+								return current;
+							}
+							await cache.delete(key);
+							return read();
+						});
 					}
-					return cached;
-				});
+					// SAFETY: Do not install a record or permit read before a newly queued eviction.
+					if (barrier === this.#cacheWork.barrier) {
+						record =
+							this.#evictionFailed.has(scopeKey) || invalid(loaded.record) ? undefined : loaded.record;
+						owner.cachePermit = loaded.permit;
+						break;
+					}
+				}
 			} catch (cause) {
 				this.report(cause);
 			}
@@ -1030,6 +1089,7 @@ class Client {
 			return undefined;
 		}
 		const state = this.#kernel.openWindow({ ...spec, scopeKey, queryKey });
+		this.#opening.delete(owner);
 		this.#windows.set(state.subId, owner);
 		if (record) {
 			this.#kernel.hydrateFromCache(state.subId, record);
@@ -1042,14 +1102,27 @@ class Client {
 		return state;
 	}
 
+	trackOpening(owner: ClientWindow): void {
+		if (this.#disposed) {
+			owner.dispose();
+			return;
+		}
+		this.#opening.add(owner);
+		owner.onDispose(() => this.#opening.delete(owner));
+	}
+
 	closeWindow(state: WindowState): void {
 		this.#windows.delete(state.subId);
 		this.#kernel.closeWindow(state.subId);
 		this.drain();
 	}
 
-	async read(state: WindowState, params: JsonValue, extend: boolean, signal: AbortSignal): Promise<void> {
-		const { subId, gen, query, limit, feedName, repairGen } = state;
+	async read(state: WindowState, params: JsonValue, attempt: WindowReadAttempt, signal: AbortSignal): Promise<void> {
+		const { subId, query, limit, feedName } = state;
+		const { gen, extend } = attempt;
+		if (signal.aborted) {
+			throw syncError('Cancelled', 'Snapshot cancelled.');
+		}
 		const request: SnapshotReqFrame & { readonly clientNamespace: string } = {
 			t: 'req',
 			op: extend ? 'extend' : 'snapshot',
@@ -1077,11 +1150,14 @@ class Client {
 		} catch (cause) {
 			throw signal.aborted ? syncError('Cancelled', 'Snapshot cancelled.') : normalizeSyncError(cause);
 		}
-		const frame = successful(response);
-		if (signal.aborted || state.repairGen !== repairGen) {
+		const { repairGen } = attempt;
+		if (signal.aborted || state.gen !== gen || state.repairGen !== repairGen) {
 			throw syncError('Cancelled', 'Snapshot cancelled.');
 		}
-		const page = parseSnapshot(frame, validated);
+		const page = parseSnapshot(successful(response), validated);
+		if (attempt.expectedEpoch !== undefined && page.epoch !== attempt.expectedEpoch) {
+			throw syncError('Cancelled', 'Initial snapshot belongs to a different epoch.');
+		}
 		const applied = extend
 			? this.#kernel.applyExtend(subId, gen, page)
 			: this.#kernel.applySnapshot(subId, gen, page, repairGen);
@@ -1471,11 +1547,16 @@ function coversMutation(window: WindowState, mutation: PendingMutation): boolean
 	);
 }
 
+interface WindowReadAttempt {
+	readonly gen: number;
+	repairGen: number;
+	readonly extend: boolean;
+	expectedEpoch?: string;
+}
+
 interface WindowRead {
 	readonly task: Task<void>;
-	readonly gen: number;
-	readonly repairGen: number;
-	readonly extend: boolean;
+	readonly attempt: WindowReadAttempt;
 }
 
 class ClientWindow implements EventsHandle {
@@ -1483,6 +1564,7 @@ class ClientWindow implements EventsHandle {
 	readonly #subscriptions = new Set<{
 		readonly bind: (state: WindowState) => () => void;
 		readonly initial?: Listener;
+		readonly visibility?: Listener;
 		remove?: () => void;
 	}>();
 	readonly #client: Client;
@@ -1490,6 +1572,7 @@ class ClientWindow implements EventsHandle {
 	readonly #cleanup = new Set<Listener>();
 	readonly #lens?: AnyLensContract;
 	#state?: WindowState;
+	#openError?: SyncError;
 	#params: JsonValue = null;
 	#pending?: WindowRead;
 	#repairTimer?: ReturnType<typeof setTimeout>;
@@ -1501,11 +1584,22 @@ class ClientWindow implements EventsHandle {
 	constructor(client: Client, spec: Awaitable<OpenWindowSpec>, events = false, lens?: AnyLensContract) {
 		this.#client = client;
 		this.#lens = lens;
-		this.#ready = Promise.resolve(spec).then((resolved) => {
-			this.#params = resolved.params;
-			return client.openWindow(this, resolved, events);
-		});
-		this.#ready.catch((cause) => client.report(cause));
+		this.#ready = Promise.resolve(spec)
+			.then((resolved) => {
+				this.#params = resolved.params;
+				return client.openWindow(this, resolved, events);
+			})
+			.catch((cause) => {
+				const error = normalizeSyncError(cause);
+				client.report(error);
+				if (!this.#disposed && error._tag !== 'Cancelled') {
+					this.#openError = error;
+					this.#notifyView();
+				}
+				throw error;
+			});
+		this.#ready.catch(() => {});
+		client.trackOpening(this);
 	}
 
 	get disposed(): boolean {
@@ -1514,11 +1608,17 @@ class ClientWindow implements EventsHandle {
 
 	install(state: WindowState): void {
 		this.#state = state;
+		let visible = this.#hasData();
 		this.onDispose(
 			this.#client.kernel.subscribeWindowIds(state.subId, () => {
 				if (state.status === 'revoked') {
 					this.#pending?.task.controller.abort();
 					clearTimeout(this.#repairTimer);
+				}
+				const next = this.#hasData();
+				if (next !== visible) {
+					visible = next;
+					this.#notifyVisibility();
 				}
 				this.#notifyView();
 			})
@@ -1534,11 +1634,11 @@ class ClientWindow implements EventsHandle {
 		this.#notifyView();
 	}
 
-	subscribe(bind: (state: WindowState) => () => void, initial?: Listener): () => void {
+	subscribe(bind: (state: WindowState) => () => void, initial?: Listener, visibility?: Listener): () => void {
 		if (this.#disposed) {
 			return () => {};
 		}
-		const sub = { bind, initial, remove: this.#state && bind(this.#state) };
+		const sub = { bind, initial, visibility, remove: this.#state && bind(this.#state) };
 		this.#subscriptions.add(sub);
 		return () => {
 			sub.remove?.();
@@ -1555,6 +1655,8 @@ class ClientWindow implements EventsHandle {
 			return;
 		}
 		this.#disposed = true;
+		this.#notifyVisibility();
+		this.#notifyView();
 		for (const cleanup of this.#cleanup) {
 			cleanup();
 		}
@@ -1574,14 +1676,29 @@ class ClientWindow implements EventsHandle {
 
 	readonly [Symbol.dispose] = this.dispose;
 	get #view() {
-		return this.#state && this.#client.kernel.windowView(this.#state.subId);
+		return !this.#disposed && this.#state ? this.#client.kernel.windowView(this.#state.subId) : undefined;
 	}
 
-	readonly status = (): WindowStatus => (this.#disposed ? 'idle' : (this.#view?.status ?? 'loading'));
+	readonly status = (): WindowStatus =>
+		this.#disposed || this.#openError ? 'idle' : (this.#view?.status ?? 'loading');
+	readonly dataState = (): WindowDataState => this.#view?.dataState ?? 'none';
+	readonly error = (): SyncError | undefined => (this.#disposed ? undefined : (this.#view?.error ?? this.#openError));
 	readonly hasMore = () => this.#view?.hasMore ?? false;
 	readonly ids = () => this.#view?.ids ?? [];
 	readonly extend: ReadEffect = (signal) => this.#read(true, signal);
 	readonly refresh: ReadEffect = (signal) => this.#read(false, signal);
+
+	#hasData(): boolean {
+		return !this.#disposed && this.#state !== undefined && this.#state.dataState !== 'none';
+	}
+
+	#notifyVisibility(): void {
+		for (const { visibility } of this.#subscriptions) {
+			if (visibility) {
+				this.#notify(visibility);
+			}
+		}
+	}
 
 	#notifyView(): void {
 		for (const listener of this.#viewListeners) {
@@ -1612,7 +1729,8 @@ class ClientWindow implements EventsHandle {
 				if (this.row(id) !== undefined) {
 					listener();
 				}
-			}
+			},
+			listener
 		);
 
 	readonly subscribeAttached = (kind: string, id: string, listener: Listener) =>
@@ -1622,7 +1740,8 @@ class ClientWindow implements EventsHandle {
 				if (this.attached(kind, id) !== undefined) {
 					listener();
 				}
-			}
+			},
+			listener
 		);
 
 	awaitsLens(mutation: PendingMutation): boolean {
@@ -1636,14 +1755,14 @@ class ClientWindow implements EventsHandle {
 
 	revision(id: string): number {
 		const state = this.#state;
-		return state && state.status !== 'revoked'
+		return state && this.#hasData()
 			? (this.#client.kernel.replica.replicas.get(state.scopeKey)?.rowRevisions.get(id) ?? 0)
 			: 0;
 	}
 
 	row(id: string, lens?: AnyLensContract): JsonValue | undefined {
 		const state = this.#state;
-		if (!state || state.status === 'revoked') {
+		if (!state || !this.#hasData()) {
 			return undefined;
 		}
 		const replica = this.#client.kernel.replica;
@@ -1670,7 +1789,7 @@ class ClientWindow implements EventsHandle {
 
 	attached(kind: string, id: string): JsonValue | undefined {
 		const state = this.#state;
-		return state && !this.#disposed && state.status !== 'revoked'
+		return state && this.#hasData()
 			? this.#client.kernel.replica.readAttached(state.scopeKey, kind, id)
 			: undefined;
 	}
@@ -1679,21 +1798,15 @@ class ClientWindow implements EventsHandle {
 		return this.#view?.meta;
 	}
 
-	repair(gen: number, repairGen: number): void {
-		const active = () =>
-			!this.#disposed &&
-			this.#state?.gen === gen &&
-			this.#state.repairGen === repairGen &&
-			this.#state.debt &&
-			this.status() !== 'revoked';
-		if (!active()) {
+	repair(command: RepairCommand): void {
+		const { gen, repairGen } = command;
+		const state = this.#state;
+		const active = () => !this.#disposed && state?.gen === gen && state.repairGen === repairGen && state.debt;
+		if (!state || !active()) {
 			return;
 		}
 		clearTimeout(this.#repairTimer);
-		if (this.#pending?.repairGen !== repairGen || this.#pending.gen !== gen) {
-			this.#pending?.task.controller.abort();
-		}
-		this.refresh()
+		this.#readWindow(state, false, undefined, command)
 			.then(() => {
 				this.#repairDelay = 250;
 			})
@@ -1701,7 +1814,10 @@ class ClientWindow implements EventsHandle {
 				if (active()) {
 					this.#client.report(cause);
 					clearTimeout(this.#repairTimer);
-					this.#repairTimer = setTimeout(() => this.repair(gen, repairGen), this.#repairDelay);
+					this.#repairTimer = setTimeout(
+						() => this.repair({ ...command, adoptInitial: undefined }),
+						this.#repairDelay
+					);
 					this.#repairDelay = Math.min(10000, this.#repairDelay * 2);
 				}
 			});
@@ -1713,31 +1829,52 @@ class ClientWindow implements EventsHandle {
 			throw syncError('Cancelled', 'Window read cancelled.');
 		}
 		if (state.status === 'revoked') {
-			throw syncError('Revoked', 'Window access revoked.');
+			throw state.error ?? syncError('Revoked', 'Window access revoked.');
 		}
-		if (extend && !this.hasMore()) {
-			return;
+		if (!extend || this.hasMore()) {
+			await this.#readWindow(state, extend, signal);
 		}
+	}
+
+	#readWindow(state: WindowState, extend: boolean, signal?: AbortSignal, repair?: RepairCommand): Promise<void> {
 		const pending = this.#pending;
 		const { gen, repairGen } = state;
-		if (
-			pending &&
-			pending.gen === gen &&
-			pending.repairGen === repairGen &&
-			!pending.task.controller.signal.aborted &&
-			(extend || !pending.extend)
-		) {
-			return pending.task.join(signal);
+		if (pending && !pending.task.controller.signal.aborted && (extend || !pending.attempt.extend)) {
+			const attempt = pending.attempt;
+			if (attempt.gen === gen) {
+				if (repair?.adoptInitial && attempt.repairGen === 0) {
+					attempt.repairGen = repairGen;
+					attempt.expectedEpoch = repair.expectedEpoch;
+				}
+				if (attempt.repairGen === repairGen) {
+					return pending.task.join(signal);
+				}
+			}
 		}
 		pending?.task.controller.abort();
-		const task = new Task((active) =>
-			this.#client.read(state, this.#params, extend, active).finally(() => {
+		const attempt: WindowReadAttempt = { gen, repairGen, extend };
+		const task: Task<void> = new Task(async (active) => {
+			await Promise.resolve();
+			try {
+				await this.#client.read(state, this.#params, attempt, active);
+			} catch (cause) {
+				const error = normalizeSyncError(cause);
+				if (
+					!active.aborted &&
+					state.gen === gen &&
+					state.repairGen === attempt.repairGen &&
+					error._tag !== 'Cancelled'
+				) {
+					this.#client.kernel.setWindowError(state, error);
+				}
+				throw error;
+			} finally {
 				if (this.#pending?.task === task) {
 					this.#pending = undefined;
 				}
-			})
-		);
-		this.#pending = { task, gen, repairGen, extend };
+			}
+		});
+		this.#pending = { task, attempt };
 		return task.join(signal);
 	}
 }
@@ -1889,6 +2026,8 @@ function windowHandle(
 			return value;
 		},
 		status: window.status,
+		dataState: window.dataState,
+		error: window.error,
 		hasMore: window.hasMore,
 		extend: window.extend,
 		refresh: window.refresh,
@@ -2000,13 +2139,15 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 					...disposable(window.dispose),
 					value: value.get,
 					status: window.status,
+					dataState: window.dataState,
+					error: window.error,
 					refresh: window.refresh,
 					subscribe(listener: Listener) {
 						const stopValue = value.subscribe(listener);
-						const stopStatus = window.subscribeIds(listener);
+						const stopView = window.subscribeIds(listener);
 						return () => {
 							stopValue();
-							stopStatus();
+							stopView();
 						};
 					}
 				};

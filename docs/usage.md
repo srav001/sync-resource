@@ -1,4 +1,4 @@
-# Sync Resource 3.2.0 usage
+# Sync Resource 3.3.0 usage
 
 Share a contract between the server and client. Keep authentication, authorization, database access, and job
 execution on the server. The client opens typed handles, installs snapshots, and applies ordered changes. The server
@@ -241,6 +241,15 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   `meta()` or `attached(kind, id)`. Listen with `subscribeIds`, `subscribeRow`, or `subscribeAttached`. Use
   `refresh()` to reload and `extend()` to request the next page. Values expose `value()`, `status()`, `subscribe()`,
   and `refresh()`.
+- Collection, lens, and value handles expose `dataState()` separately from `status()`: `'none'` means no installed
+  data, `'cached'` means a saved snapshot is available while loading or repairing, and `'live'` means the server
+  has confirmed the data. Empty collections, `null` values, and known-absent values can all be cached or live.
+  A reset can keep data visible during repair. Revocation clears it, and an epoch change clears sibling windows
+  and their pagination cursors until they repair.
+- `error()` exposes the latest window read failure or access denial, including failures from automatic repair.
+  Cancellation does not set an error. A successful read or resume clears it; `extend()` with no next page leaves
+  the error unchanged. If opening fails before a handle can register, its status is `'idle'`. `subscribeIds` (windows) and
+  `subscribe` (values) also notify when status, data availability, or error changes.
 - Promise actions return the decoded output (or `undefined` without an output schema). Failures reject with a
   `SyncError` or a schema-decoded action error. An action with an outcome returns `{ output, jobId, outcome }`,
   where `outcome` is a Promise. Await it or save the ID and later await `binding.job.<action>(jobId)`. Actor events
@@ -251,7 +260,8 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   Keep callbacks and their follow-up operations in the same transaction, and resolve with the value passed to `set`
   only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache
-  identity is not server authorization.
+  identity is not server authorization. If eviction fails, that client will not restore cached data for the affected
+  scope until a full-scope eviction succeeds.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable

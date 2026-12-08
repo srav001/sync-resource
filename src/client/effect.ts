@@ -51,6 +51,7 @@ export type {
 	Port,
 	SyncClientControl,
 	SyncTransport,
+	WindowDataState,
 	WindowStatus,
 	WsOptions
 } from './core.ts';
