@@ -40,6 +40,7 @@ interface Handshake {
 export interface HelloFrame extends Handshake {
 	readonly t: 'hello';
 	readonly clientId: string;
+	readonly cutGrant?: boolean;
 }
 
 export interface WelcomeFrame extends Required<Handshake> {
@@ -499,7 +500,8 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 		isHandshake(value) &&
 		isString(value.clientId) &&
 		optional(value.sessionGen, isFiniteNumber) &&
-		optional(value.maxFrameBytes, isFiniteNumber),
+		optional(value.maxFrameBytes, isFiniteNumber) &&
+		optional(value.cutGrant, isBoolean),
 	sub: ({ add, remove }) =>
 		optional(add, (items) => listOf(items, isSubAdd)) && optional(remove, (items) => listOf(items, isSubRemove)),
 	req: isReq,

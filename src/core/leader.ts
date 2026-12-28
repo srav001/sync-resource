@@ -32,23 +32,14 @@ export interface LeaderOptions {
 	readonly toastLruSize?: number;
 }
 
-export type CacheSavePhase = 'pending' | 'accepted' | 'failed';
-
 type RelayFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'req' | 'ack' | 'credit' }>;
 type Control =
-	| { readonly type: 'pong' | 'become_leader' | 'abdicate' }
-	| { readonly type: 'close'; readonly pendingSaves?: boolean }
+	| { readonly type: 'pong' | 'become_leader' | 'abdicate' | 'close' }
 	| { readonly type: 'reset_session'; readonly target: string }
 	| { readonly type: 'present'; readonly eventId: string; readonly winner: string }
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
-	| {
-			readonly type: 'cache_save';
-			readonly key: string;
-			readonly phase: CacheSavePhase;
-			readonly fingerprint: string;
-	  }
 	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
@@ -57,6 +48,8 @@ type Control =
 			readonly error: SyncWireError;
 	  }
 	| { readonly type: RelayFrame['t']; readonly raw: string };
+
+const MAX_EXPIRED_TABS = 256;
 
 export interface ServerLineRoute {
 	readonly tabs: readonly string[];
@@ -158,10 +151,8 @@ export class TransportLeader {
 	readonly #rawRelays = new Set<(line: string) => void>();
 	readonly #roles = new Set<(role: LeaderRole, term: number) => void>();
 	readonly #closedTabs = new Set<(tabId: string) => void>();
-	readonly #expiredPeers = new Set<(tabId: string) => void>();
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
-	readonly #cacheSaves = new Set<(tabId: string, key: string, phase: CacheSavePhase, fingerprint: string) => void>();
 	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
@@ -170,7 +161,6 @@ export class TransportLeader {
 	readonly #winners = new Map<string, string>();
 	readonly #removePortListener: () => void;
 	#state: LeaderRole | 'paused' | 'disposed' = 'paused';
-	#portClosed = false;
 	#attempt?: AbortController;
 	#heartbeat?: ReturnType<typeof setInterval>;
 	#leaderDeadline = 0;
@@ -249,11 +239,6 @@ export class TransportLeader {
 		return () => this.#closedTabs.delete(listener);
 	}
 
-	onPeerExpired(listener: (tabId: string) => void): () => void {
-		this.#expiredPeers.add(listener);
-		return () => this.#expiredPeers.delete(listener);
-	}
-
 	onSessionReset(listener: () => void): () => void {
 		this.#sessionResets.add(listener);
 		return () => this.#sessionResets.delete(listener);
@@ -276,19 +261,6 @@ export class TransportLeader {
 	publishCacheOwner(key: string, owner?: string): void {
 		if (this.#state === 'leader') {
 			this.#sendControl({ type: 'cache_owner', key, owner });
-		}
-	}
-
-	onCacheSave(
-		listener: (tabId: string, key: string, phase: CacheSavePhase, fingerprint: string) => void
-	): () => void {
-		this.#cacheSaves.add(listener);
-		return () => this.#cacheSaves.delete(listener);
-	}
-
-	publishCacheSave(key: string, phase: CacheSavePhase, fingerprint: string): void {
-		if (!this.#portClosed) {
-			this.#sendControl({ type: 'cache_save', key, phase, fingerprint });
 		}
 	}
 
@@ -405,36 +377,26 @@ export class TransportLeader {
 		this.#state = 'paused';
 		this.#welcome = undefined;
 		clearInterval(this.#heartbeat);
+		this.#notifyRole();
 		this.#cancelElection();
 		if (leading) {
 			this.#sendControl({ type: 'abdicate' });
 		}
-		this.#notifyRole();
 	}
 
-	dispose(pendingSaves?: Promise<void>): void {
+	dispose(): void {
 		if (this.#state === 'disposed') {
 			return;
 		}
 		this.abdicate();
 		this.#state = 'disposed';
-		this.#sendControl(pendingSaves ? { type: 'close', pendingSaves: true } : { type: 'close' });
+		this.#sendControl({ type: 'close' });
 		globalThis.removeEventListener?.('pagehide', this.#onHide);
 		globalThis.document?.removeEventListener('freeze', this.#onHide);
 		globalThis.removeEventListener?.('pageshow', this.#onResume);
 		globalThis.document?.removeEventListener('resume', this.#onResume);
 		this.#removePortListener();
-		const closePort = () => {
-			if (!this.#portClosed) {
-				this.#portClosed = true;
-				this.options.port.dispose();
-			}
-		};
-		if (pendingSaves) {
-			void pendingSaves.finally(closePort);
-		} else {
-			closePort();
-		}
+		this.options.port.dispose();
 	}
 
 	readonly #onHide = () => this.abdicate();
@@ -528,18 +490,24 @@ export class TransportLeader {
 	#removeTab(tab: string, expired: boolean): void {
 		const removed = this.#tabs.delete(tab);
 		if (expired) {
-			this.#expiredTabs.add(tab);
+			if (this.#state === 'leader') {
+				this.#expiredTabs.delete(tab);
+				this.#expiredTabs.add(tab);
+				if (this.#expiredTabs.size > MAX_EXPIRED_TABS) {
+					const oldest = this.#expiredTabs.values().next().value;
+					if (oldest !== undefined) {
+						this.#expiredTabs.delete(oldest);
+					}
+				}
+			}
+		} else {
+			this.#expiredTabs.delete(tab);
 		}
 		if (!removed) {
 			return;
 		}
 		this.#cacheTabs.delete(tab);
 		this.#presenter.remove(tab);
-		if (expired) {
-			for (const listener of this.#expiredPeers) {
-				listener(tab);
-			}
-		}
 		if (this.#state === 'leader') {
 			for (const listener of this.#closedTabs) {
 				listener(tab);
@@ -602,20 +570,7 @@ export class TransportLeader {
 		}
 		const { tab, term, type } = value;
 		if (type === 'close') {
-			if (term === this.#term || value.pendingSaves !== true) {
-				this.#removeTab(tab, value.pendingSaves !== true);
-			}
-			return;
-		}
-		if (
-			type === 'cache_save' &&
-			isString(value.key) &&
-			(value.phase === 'pending' || value.phase === 'accepted' || value.phase === 'failed') &&
-			isString(value.fingerprint)
-		) {
-			for (const listener of this.#cacheSaves) {
-				listener(tab, value.key, value.phase, value.fingerprint);
-			}
+			this.#removeTab(tab, false);
 			return;
 		}
 		const first = !this.#tabs.has(tab);

@@ -221,30 +221,41 @@ function parseHelloFields(
 	const termRaw = get('term', 'x-sync-term');
 	const session = get('sessionGen', 'x-sync-session-gen');
 	const frameBytes = get('maxFrameBytes', 'x-sync-max-frame-bytes');
+	const cutGrantRaw = get('cutGrant', 'x-sync-cut-grant');
 	if (
 		allowAbsent &&
 		clientId === undefined &&
 		contractVersion === undefined &&
 		termRaw === undefined &&
 		session === undefined &&
-		frameBytes === undefined
+		frameBytes === undefined &&
+		cutGrantRaw === undefined
 	) {
 		return undefined;
 	}
 	const term = Number(termRaw ?? NaN);
 	const sessionGen = session === undefined ? undefined : Number(session);
 	const maxFrameBytes = frameBytes === undefined ? undefined : Number(frameBytes);
+	const cutGrant =
+		cutGrantRaw === undefined
+			? undefined
+			: cutGrantRaw === 'true' || cutGrantRaw === '1'
+				? true
+				: cutGrantRaw === 'false' || cutGrantRaw === '0'
+					? false
+					: null;
 	if (
 		Number(versionRaw ?? PROTOCOL_VERSION) !== PROTOCOL_VERSION ||
 		clientId === undefined ||
 		contractVersion === undefined ||
 		!isFiniteNumber(term) ||
 		!optional(sessionGen, isFiniteNumber) ||
-		!optional(maxFrameBytes, isFiniteNumber)
+		!optional(maxFrameBytes, isFiniteNumber) ||
+		cutGrant === null
 	) {
 		throw protocol('Expected hello');
 	}
-	return { t: 'hello', v: PROTOCOL_VERSION, clientId, contractVersion, term, sessionGen, maxFrameBytes };
+	return { t: 'hello', v: PROTOCOL_VERSION, clientId, contractVersion, term, sessionGen, maxFrameBytes, cutGrant };
 }
 
 export function readHello(url: URL, headers: Headers): HelloFrame {
@@ -292,7 +303,8 @@ function sameHello(left: HelloFrame, right: HelloFrame): boolean {
 		left.contractVersion === right.contractVersion &&
 		left.term === right.term &&
 		(left.sessionGen ?? 1) === (right.sessionGen ?? 1) &&
-		left.maxFrameBytes === right.maxFrameBytes
+		left.maxFrameBytes === right.maxFrameBytes &&
+		Boolean(left.cutGrant) === Boolean(right.cutGrant)
 	);
 }
 

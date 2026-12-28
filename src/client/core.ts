@@ -25,7 +25,7 @@ import type {
 import { cacheIdentityMismatch, ClientKernel } from '../core/client-kernel.ts';
 import type { CachedWindowRecord, ClientCommand, OpenWindowSpec } from '../core/client-kernel.ts';
 import { TransportLeader } from '../core/leader.ts';
-import type { CacheSavePhase, LeaderRole, LockAdapter } from '../core/leader.ts';
+import type { LeaderRole, LockAdapter } from '../core/leader.ts';
 import { projectPickRow } from '../core/ledger.ts';
 import type { PendingMutation } from '../core/ledger.ts';
 import { authoritativeRow, VALUE_KEY } from '../core/replica.ts';
@@ -652,15 +652,40 @@ type CacheSaveEntry =
 	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
 	| QueuedCacheEntry;
 
+function isSupersededByExisting(
+	existing: CachedWindowRecord,
+	existingFp: string | undefined,
+	record: CachedWindowRecord,
+	fingerprint: string,
+	owned: boolean,
+	lastLocalPersisted: string | undefined
+): boolean {
+	if (existingFp === fingerprint) {
+		return true;
+	}
+	const existingGen = existing.accessGen ?? 0;
+	const recordGen = record.accessGen ?? 0;
+	if (existingGen > recordGen) {
+		return true;
+	}
+	if (existingGen < recordGen || existing.epoch !== record.epoch) {
+		return false;
+	}
+	if (existing.checkpoint > record.checkpoint) {
+		return true;
+	}
+	return !owned && existing.checkpoint === record.checkpoint && existingFp !== lastLocalPersisted;
+}
+
 interface CacheSchedulerDeps {
 	readonly cache: CacheAdapter;
 	readonly work: CacheWorkQueue;
+	readonly locks?: LockAdapter;
 	readonly version: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
 	readonly isCurrent: (command: SaveCommand) => boolean;
 	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
-	readonly onSave: (key: string, phase: CacheSavePhase, fingerprint: string) => void;
 	readonly onError: (cause: unknown) => void;
 }
 
@@ -668,10 +693,7 @@ class CacheSaveScheduler {
 	readonly #entries = new Map<string, CacheSaveEntry>();
 	readonly #tracked = new Map<string, number>();
 	readonly #persisted = new Map<string, string>();
-	readonly #peerInFlight = new Map<string, { readonly tab: string; readonly fingerprint: string }>();
-	readonly #localInFlight = new Map<string, string>();
 	readonly #activeWrites = new Map<string, number>();
-	readonly #pendingPromises = new Set<Promise<void>>();
 	readonly #deps: CacheSchedulerDeps;
 
 	constructor(deps: CacheSchedulerDeps) {
@@ -685,7 +707,7 @@ class CacheSaveScheduler {
 			if (fingerprint !== undefined) {
 				this.#persisted.set(key, fingerprint);
 			}
-		} else if (!this.#activeWrites.has(key) && !this.#peerInFlight.has(key)) {
+		} else if (!this.#activeWrites.has(key)) {
 			this.#persisted.delete(key);
 		}
 	}
@@ -698,60 +720,6 @@ class CacheSaveScheduler {
 		}
 		this.#tracked.delete(key);
 		this.#cleanupIfUntracked(key);
-	}
-
-	pendingWrites(): Promise<void> | undefined {
-		return this.#pendingPromises.size ? Promise.all(this.#pendingPromises).then(() => undefined) : undefined;
-	}
-
-	notePeerSave(tab: string, key: string, phase: CacheSavePhase, fingerprint: string): void {
-		if (!this.#tracked.has(key) && !this.#entries.has(key)) {
-			return;
-		}
-		if (phase === 'pending') {
-			this.#peerInFlight.set(key, { tab, fingerprint });
-			return;
-		}
-		const currentPeer = this.#peerInFlight.get(key);
-		if (currentPeer?.tab === tab && currentPeer.fingerprint === fingerprint) {
-			this.#peerInFlight.delete(key);
-		}
-		if (phase === 'accepted') {
-			this.#persisted.set(key, fingerprint);
-			const entry = this.#entries.get(key);
-			if (entry?.state === 'dirty') {
-				const capture = this.#deps.capture(entry.command);
-				if (!capture || this.#safeFingerprint(capture.record) === fingerprint) {
-					this.#entries.delete(key);
-					this.#cleanupIfUntracked(key);
-				}
-			}
-			return;
-		}
-		if (this.#deps.isOwner(key)) {
-			const entry = this.#entries.get(key);
-			if (entry?.state === 'dirty') {
-				this.schedule(key, { ...entry.command, immediate: true });
-			}
-		}
-	}
-
-	notePeerExpired(tab: string): void {
-		const released: string[] = [];
-		for (const [key, peer] of this.#peerInFlight) {
-			if (peer.tab === tab) {
-				released.push(key);
-			}
-		}
-		for (const key of released) {
-			this.#peerInFlight.delete(key);
-			if (this.#deps.isOwner(key)) {
-				const entry = this.#entries.get(key);
-				if (entry?.state === 'dirty') {
-					this.schedule(key, { ...entry.command, immediate: true });
-				}
-			}
-		}
 	}
 
 	schedule(key: string, command: SaveCommand): void {
@@ -770,7 +738,7 @@ class CacheSaveScheduler {
 			return;
 		}
 		if (existing?.state === 'queued') {
-			if (this.#replaceQueued(key, existing, command, { mode: 'lazy' })) {
+			if (this.#replaceQueued(existing, command, { mode: 'lazy' })) {
 				return;
 			}
 			this.#entries.delete(key);
@@ -836,7 +804,6 @@ class CacheSaveScheduler {
 	): void {
 		for (const key of keys) {
 			this.#persisted.delete(key);
-			this.#peerInFlight.delete(key);
 		}
 		for (const [key, entry] of this.#entries) {
 			if (
@@ -845,9 +812,6 @@ class CacheSaveScheduler {
 					(retiredEpoch !== undefined && entry.command.epoch === retiredEpoch))
 			) {
 				this.#clearTimer(entry);
-				if (entry.state === 'queued' && entry.payload.mode === 'captured') {
-					this.#deps.onSave(key, 'failed', entry.payload.fingerprint);
-				}
 				this.#entries.delete(key);
 				this.#cleanupIfUntracked(key);
 			} else if (entry.state === 'scheduled') {
@@ -868,7 +832,6 @@ class CacheSaveScheduler {
 	#cleanupIfUntracked(key: string): void {
 		if (!this.#tracked.has(key) && !this.#activeWrites.has(key) && !this.#entries.has(key)) {
 			this.#persisted.delete(key);
-			this.#peerInFlight.delete(key);
 		}
 	}
 
@@ -885,12 +848,9 @@ class CacheSaveScheduler {
 		this.#entries.set(key, { state: 'dirty', command });
 	}
 
-	#replaceQueued(key: string, entry: QueuedCacheEntry, command: SaveCommand, payload: QueuedSavePayload): boolean {
+	#replaceQueued(entry: QueuedCacheEntry, command: SaveCommand, payload: QueuedSavePayload): boolean {
 		if (entry.barrier !== this.#deps.work.barrier) {
 			return false;
-		}
-		if (entry.payload.mode === 'captured') {
-			this.#deps.onSave(key, 'failed', entry.payload.fingerprint);
 		}
 		entry.command = command;
 		entry.payload = payload;
@@ -917,16 +877,12 @@ class CacheSaveScheduler {
 			this.#cleanupIfUntracked(key);
 			return;
 		}
-		if (
-			this.#persisted.get(key) === fingerprint ||
-			this.#localInFlight.get(key) === fingerprint ||
-			this.#peerInFlight.get(key)?.fingerprint === fingerprint
-		) {
+		const otherWrites = (this.#activeWrites.get(key) ?? 0) - (entry.state === 'queued' ? 1 : 0);
+		if (!this.#deps.locks && otherWrites === 0 && this.#persisted.get(key) === fingerprint) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
 		}
-		this.#deps.onSave(key, 'pending', fingerprint);
 		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint };
 		if (entry.state === 'queued') {
 			entry.payload = payload;
@@ -937,86 +893,76 @@ class CacheSaveScheduler {
 
 	#enqueue(key: string, command: SaveCommand, payload: QueuedSavePayload): void {
 		const existing = this.#entries.get(key);
-		if (existing?.state === 'queued' && this.#replaceQueued(key, existing, command, payload)) {
+		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, payload)) {
 			return;
 		}
 		const queued: QueuedCacheEntry = { state: 'queued', barrier: this.#deps.work.barrier, command, payload };
 		this.#entries.set(key, queued);
 		this.#activeWrites.set(key, (this.#activeWrites.get(key) ?? 0) + 1);
-		const task = this.#deps.work
-			.write(key, async () => {
-				let pendingFingerprint = queued.payload.mode === 'captured' ? queued.payload.fingerprint : undefined;
-				let settled = false;
-				const settle = (phase: 'accepted' | 'failed', fp: string) => {
-					settled = true;
-					this.#deps.onSave(key, phase, fp);
-				};
-				try {
-					if (this.#entries.get(key) !== queued) {
-						return;
-					}
-					const latest = queued.command;
-					if (queued.payload.mode === 'lazy' && !this.#deps.isOwner(key)) {
-						this.#entries.set(key, { state: 'dirty', command: latest });
-						return;
-					}
-					this.#entries.delete(key);
-					if (!this.#deps.isCurrent(latest)) {
-						return;
-					}
-					const resolved =
-						queued.payload.mode === 'captured' ? queued.payload.capture : this.#deps.capture(latest);
-					if (!resolved) {
-						return;
-					}
-					const fingerprint =
-						queued.payload.mode === 'captured'
-							? queued.payload.fingerprint
-							: this.#safeFingerprint(resolved.record);
-					if (fingerprint === undefined) {
-						return;
-					}
-					if (queued.payload.mode === 'lazy') {
-						if (this.#persisted.get(key) === fingerprint || this.#localInFlight.get(key) === fingerprint) {
-							return;
-						}
-						if (this.#peerInFlight.get(key)?.fingerprint === fingerprint) {
-							if (!this.#entries.has(key)) {
-								this.#entries.set(key, { state: 'dirty', command: latest });
-							}
-							return;
-						}
-						pendingFingerprint = fingerprint;
-						this.#deps.onSave(key, 'pending', fingerprint);
-					}
-					this.#localInFlight.set(key, fingerprint);
-					try {
-						const accepted = await this.#deps.cache.saveAtomic(
-							key,
+		const run = async () => {
+			if (this.#entries.get(key) !== queued) {
+				return;
+			}
+			const latest = queued.command;
+			const owned = this.#deps.isOwner(key);
+			if (queued.payload.mode === 'lazy' && !owned) {
+				this.#entries.set(key, { state: 'dirty', command: latest });
+				return;
+			}
+			this.#entries.delete(key);
+			if (!this.#deps.isCurrent(latest)) {
+				return;
+			}
+			const resolved = queued.payload.mode === 'captured' ? queued.payload.capture : this.#deps.capture(latest);
+			if (!resolved) {
+				return;
+			}
+			const fingerprint =
+				queued.payload.mode === 'captured'
+					? queued.payload.fingerprint
+					: this.#safeFingerprint(resolved.record);
+			if (fingerprint === undefined) {
+				return;
+			}
+			if (this.#deps.locks) {
+				const stored = await this.#deps.cache.load(key);
+				if (stored) {
+					const storedFp = this.#safeFingerprint(stored);
+					if (
+						isSupersededByExisting(
+							stored,
+							storedFp,
 							resolved.record,
-							this.#deps.version,
-							resolved.permit
-						);
-						if (accepted) {
-							this.#persisted.set(key, fingerprint);
-							settle('accepted', fingerprint);
-						} else {
-							settle('failed', fingerprint);
+							fingerprint,
+							owned,
+							this.#persisted.get(key)
+						)
+					) {
+						if (storedFp !== undefined) {
+							this.#persisted.set(key, storedFp);
 						}
-					} finally {
-						if (this.#localInFlight.get(key) === fingerprint) {
-							this.#localInFlight.delete(key);
-						}
-					}
-				} finally {
-					if (pendingFingerprint !== undefined && !settled) {
-						this.#deps.onSave(key, 'failed', pendingFingerprint);
+						return;
 					}
 				}
-			})
+			} else if (this.#persisted.get(key) === fingerprint) {
+				return;
+			}
+			const accepted = await this.#deps.cache.saveAtomic(
+				key,
+				resolved.record,
+				this.#deps.version,
+				resolved.permit
+			);
+			if (accepted) {
+				this.#persisted.set(key, fingerprint);
+			}
+		};
+		this.#deps.work
+			.write(key, () =>
+				this.#deps.locks ? this.#deps.locks.request(`sync-resource:cache:${key}`, {}, () => run()) : run()
+			)
 			.catch((cause) => this.#deps.onError(cause))
 			.finally(() => {
-				this.#pendingPromises.delete(task);
 				const remaining = (this.#activeWrites.get(key) ?? 0) - 1;
 				if (remaining > 0) {
 					this.#activeWrites.set(key, remaining);
@@ -1025,7 +971,6 @@ class CacheSaveScheduler {
 					this.#cleanupIfUntracked(key);
 				}
 			});
-		this.#pendingPromises.add(task);
 	}
 }
 
@@ -1189,6 +1134,7 @@ class Client {
 			this.#cacheSaves = new CacheSaveScheduler({
 				cache: options.cache,
 				work: this.#cacheWork,
+				locks: this.#leader ? locks : undefined,
 				version: this.#version,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
 				isOwner: (key) => this.#isCacheOwner(key),
@@ -1197,7 +1143,6 @@ class Client {
 					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
 					return record && { record, permit: this.#windows.get(command.subId)?.cachePermit };
 				},
-				onSave: (key, phase, fingerprint) => this.#leader?.publishCacheSave(key, phase, fingerprint),
 				onError: (cause) => this.report(cause)
 			});
 		}
@@ -1224,10 +1169,6 @@ class Client {
 				}
 				this.#cacheSaves?.setOwned(key, owned);
 			});
-			this.#leader.onCacheSave((tab, key, phase, fingerprint) =>
-				this.#cacheSaves?.notePeerSave(tab, key, phase, fingerprint)
-			);
-			this.#leader.onPeerExpired((tab) => this.#cacheSaves?.notePeerExpired(tab));
 			this.#leader.onSubFailed((subId, gen, wireError) => {
 				const error = fromWireError(wireError);
 				this.report(error);
@@ -1334,7 +1275,7 @@ class Client {
 		for (const window of this.#windows.values()) {
 			window.dispose();
 		}
-		this.#leader?.dispose(this.#cacheSaves?.pendingWrites());
+		this.#leader?.dispose();
 		for (const action of this.#actions.values()) {
 			action.reject(syncError('Cancelled', 'Sync client disposed.'));
 		}
@@ -1417,7 +1358,8 @@ class Client {
 					clientId: this.#namespace,
 					term: this.#term,
 					contractVersion: this.#version,
-					sessionGen: generation
+					sessionGen: generation,
+					cutGrant: true
 				},
 				{
 					onLine: (line) =>

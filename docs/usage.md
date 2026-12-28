@@ -274,9 +274,9 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   (`hidden`), `pagehide`, `abdicate()`, window `dispose()`, and client `dispose()` request an immediate flush; durable
   completion depends on the underlying cache transaction completing. Under `multiTab: true`, the leader coordinates
   per-key cache ownership so the leader persists shared or leader-held windows and one assigned cache-capable follower
-  persists follower-only windows; tabs share pending, accepted, and failed persistence signals for open keys so an
-  ownership handoff waits for an in-flight write, skips writing an identical accepted record, persists distinct records
-  at the same checkpoint, and falls back to the successor if a predecessor write fails or is rejected.
+  persists follower-only windows; tabs serialize persistence per cache key through the multi-tab lock adapter and
+  compare against storage before writing, so ownership handoffs, late joiners, and failed or abandoned predecessor
+  writes avoid duplicate writes and prevent older teardown saves from overwriting newer persisted records.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable

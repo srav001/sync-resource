@@ -469,7 +469,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			readonly bySub: Map<
 				string,
 				{
-					readonly token: string;
+					readonly token?: string;
 					readonly gen: number;
 					readonly scopeKey: string;
 					readonly epoch: string;
@@ -520,15 +520,21 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			return undefined;
 		}
 		if (grant !== true && grant !== undefined) {
-			const token = grant.subId !== undefined && grant.gen !== undefined ? crypto.randomUUID() : undefined;
+			let token: string | undefined;
+			const scopedSub = grant.subId !== undefined && grant.gen !== undefined;
 			for (const conn of this.matchingConnections(tenantId, grant)) {
 				let grants = this.#connGrants.get(conn);
 				if (!grants) {
 					grants = { bySub: new Map(), byScope: new Map() };
 					this.#connGrants.set(conn, grants);
 				}
-				if (token !== undefined) {
-					grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
+				if (scopedSub) {
+					if (conn.cutGrant) {
+						token ??= crypto.randomUUID();
+						grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
+					} else {
+						grants.bySub.set(grant.subId!, { gen: grant.gen!, scopeKey, epoch, at });
+					}
 				} else {
 					grants.byScope.set(scopeKey, { epoch, at });
 				}
@@ -579,8 +585,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 		if (entry) {
 			return (
-				cutGrant !== undefined &&
-				entry.token === cutGrant &&
+				(entry.token === undefined ? cutGrant === undefined : cutGrant === entry.token) &&
 				entry.scopeKey === scopeKey &&
 				entry.epoch === epoch &&
 				entry.at === at &&
@@ -672,6 +677,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			subs: new Map(),
 			maxPendingBytes: this.limits.maxPendingBytesPerConn,
 			maxFrameBytes,
+			cutGrant: frame.cutGrant === true,
 			closed: false
 		};
 		const welcome: WelcomeFrame = {
