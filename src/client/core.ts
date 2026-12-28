@@ -652,12 +652,19 @@ type CacheSaveEntry =
 	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
 	| QueuedCacheEntry;
 
+function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit): CachedWindowRecord {
+	if (permit?.minimumAccessGen === undefined || (record.accessGen ?? 0) >= permit.minimumAccessGen) {
+		return record;
+	}
+	return { ...record, accessGen: permit.minimumAccessGen };
+}
+
 function isSupersededByExisting(
 	existing: CachedWindowRecord,
 	existingFp: string | undefined,
 	record: CachedWindowRecord,
 	fingerprint: string,
-	owned: boolean,
+	liveOwned: boolean,
 	lastLocalPersisted: string | undefined
 ): boolean {
 	if (existingFp === fingerprint) {
@@ -674,7 +681,10 @@ function isSupersededByExisting(
 	if (existing.checkpoint > record.checkpoint) {
 		return true;
 	}
-	return !owned && existing.checkpoint === record.checkpoint && existingFp !== lastLocalPersisted;
+	if (existing.checkpoint === record.checkpoint && existingFp !== lastLocalPersisted) {
+		return !liveOwned || existing.ids.length > record.ids.length;
+	}
+	return false;
 }
 
 interface CacheSchedulerDeps {
@@ -934,7 +944,7 @@ class CacheSaveScheduler {
 							storedFp,
 							resolved.record,
 							fingerprint,
-							owned,
+							owned && queued.payload.mode === 'lazy',
 							this.#persisted.get(key)
 						)
 					) {
@@ -1141,7 +1151,11 @@ class Client {
 				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
 				capture: (command) => {
 					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
-					return record && { record, permit: this.#windows.get(command.subId)?.cachePermit };
+					if (!record) {
+						return undefined;
+					}
+					const permit = this.#windows.get(command.subId)?.cachePermit;
+					return { record: positionCacheRecord(record, permit), permit };
 				},
 				onError: (cause) => this.report(cause)
 			});
@@ -1650,7 +1664,14 @@ class Client {
 
 	#isCacheOwner(key: string): boolean {
 		const role = this.role();
-		return role === 'leader' || role === 'standalone' || this.#ownedCacheKeys.has(key);
+		if (role === 'standalone') {
+			return true;
+		}
+		if (role === 'leader') {
+			const published = this.#publishedOwners.get(key);
+			return published === undefined || published === this.#tabId;
+		}
+		return this.#ownedCacheKeys.has(key);
 	}
 
 	#physicalSend(frame: ClientWireFrame): void {

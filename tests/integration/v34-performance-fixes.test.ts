@@ -4983,5 +4983,236 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				leader.dispose();
 			}
 		});
+
+		it('R5.1 #1 (P1): multiTab: true persists extend() and publish() after dispose() + clearAll() + reopen', async () => {
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (r) => r.id,
+				sort: (r) => [r.score, r.id]
+			});
+			const c = contract({ items });
+			const log = txLog();
+			const rows = new Map<string, Row>([
+				['1', { id: '1', score: 1, title: 'old' }],
+				['2', { id: '2', score: 2, title: 'two' }]
+			]);
+			const server = serve(
+				c,
+				{
+					items: {
+						check: () => {},
+						snapshot: ({ limit, after }) => {
+							const list = [...rows.values()];
+							const start = after ? Number(after) : 0;
+							const size = limit ?? 1;
+							const page = list.slice(start, start + size);
+							const next = start + size < list.length ? String(start + size) : 'end';
+							return { at: log.head(principal.tenantId), items: page, range: {}, next };
+						}
+					}
+				},
+				{ log, authenticate: () => principal }
+			);
+			const bus = createMemoryMultiTabBus();
+			const store = memoryCacheAdapter();
+			const accepted: number[] = [];
+			let savedKey = '';
+			const cache: CacheAdapter = {
+				...store,
+				async saveAtomic(key, record, expected, permit) {
+					savedKey = key;
+					const ok = await store.saveAtomic(key, record, expected, permit);
+					if (ok) {
+						accepted.push(record.checkpoint);
+					}
+					return ok;
+				}
+			};
+			const app = connect(c, {
+				tabId: 'a',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('a'), locks: bus.locks }
+			});
+			let x: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+			let y: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+			let z: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+			try {
+				x = app.items({ board: 'b1' }).window({ limit: 1 });
+				await expect.poll(() => x!.status()).toBe('live');
+				await expect.poll(() => accepted).toEqual([0]);
+				x.dispose();
+
+				await store.clearAll();
+				expect(await store.load(savedKey)).toBeUndefined();
+
+				y = app.items({ board: 'b1' }).window({ limit: 1 });
+				await expect.poll(() => y!.status()).toBe('live');
+				await expect.poll(() => accepted).toEqual([0, 0]);
+
+				await y.extend();
+				expect(y.ids()).toEqual(['1', '2']);
+				await expect.poll(async () => (await store.load(savedKey))?.ids).toEqual(['1', '2']);
+
+				const updated: Row = { id: '1', score: 1, title: 'new' };
+				rows.set('1', updated);
+				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+					emit.upsert(updated);
+				});
+				await expect.poll(() => y!.row('1')?.title).toBe('new');
+				await expect.poll(async () => (await store.load(savedKey))?.checkpoint).toBe(1);
+				const cached = await store.load(savedKey);
+				expect(cached?.ids).toEqual(['1', '2']);
+				expect(readRowTitle(cached?.rows['1']?.row)).toBe('new');
+				expect(accepted).toEqual([0, 0, 0, 1]);
+				y.dispose();
+
+				z = app.items({ board: 'b1' }).window({ limit: 1 });
+				await expect.poll(() => z!.status()).toBe('live');
+				expect(z.ids()).toEqual(['1', '2']);
+				expect(z.row('1')?.title).toBe('new');
+			} finally {
+				x?.dispose();
+				y?.dispose();
+				z?.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R5.1 #2 (P1): predecessor captured teardown save at checkpoint 1 never overwrites successor extended 2-row record written first', async () => {
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (r) => r.id,
+				sort: (r) => [r.score, r.id]
+			});
+			const c = contract({ items });
+			const log = txLog();
+			const rows = new Map<string, Row>([
+				['1', { id: '1', score: 1, title: 'old' }],
+				['2', { id: '2', score: 2, title: 'two' }]
+			]);
+			const server = serve(
+				c,
+				{
+					items: {
+						check: () => {},
+						snapshot: ({ limit, after }) => {
+							const list = [...rows.values()];
+							const start = after ? Number(after) : 0;
+							const size = limit ?? 1;
+							const page = list.slice(start, start + size);
+							const next = start + size < list.length ? String(start + size) : 'end';
+							return { at: log.head(principal.tenantId), items: page, range: {}, next };
+						}
+					}
+				},
+				{ log, authenticate: () => principal }
+			);
+			const bus = createMemoryMultiTabBus();
+			const store = memoryCacheAdapter();
+			const writes: Array<readonly [string, number, number]> = [];
+			let savedKey = '';
+
+			// Delay tab A's cache lock acquisition for checkpoint-1 teardown so tab B acquires first and writes ['1', '2'].
+			const delayALock = gate();
+			let holdANextCacheLock = false;
+			const delayedLocksForA = {
+				request(
+					name: string,
+					options: {
+						readonly steal?: boolean;
+						readonly ifAvailable?: boolean;
+						readonly signal?: AbortSignal;
+					},
+					callback: (acquired: boolean) => Promise<void>
+				) {
+					if (holdANextCacheLock && name.startsWith('sync-resource:cache:')) {
+						holdANextCacheLock = false;
+						return delayALock.promise.then(() => bus.locks.request(name, options, callback));
+					}
+					return bus.locks.request(name, options, callback);
+				}
+			};
+			const trackedFor = (who: string): CacheAdapter => ({
+				...store,
+				async saveAtomic(key, record, expected, permit) {
+					savedKey = key;
+					const ok = await store.saveAtomic(key, record, expected, permit);
+					if (ok) {
+						writes.push([who, record.checkpoint, record.ids.length]);
+					}
+					return ok;
+				}
+			});
+			const tabA = connect(c, {
+				tabId: 'a',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: trackedFor('a'),
+				cacheSaveDebounceMs: 5000,
+				multiTab: { port: bus.createTabPort('a'), locks: delayedLocksForA }
+			});
+			const tabB = connect(c, {
+				tabId: 'b',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: trackedFor('b'),
+				cacheSaveDebounceMs: 5000,
+				multiTab: { port: bus.createTabPort('b'), locks: bus.locks }
+			});
+			const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+			const wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+			let reopenClient: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+			let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+			try {
+				await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+				await expect.poll(() => writes).toEqual([['a', 0, 1]]);
+
+				// Commit checkpoint 1 (debounced on leader A, dirty on follower B).
+				const v1: Row = { id: '1', score: 1, title: 'v1' };
+				rows.set('1', v1);
+				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+					emit.upsert(v1);
+				});
+				await expect.poll(() => wA.row('1')?.title === 'v1' && wB.row('1')?.title === 'v1').toBe(true);
+
+				// Hold tab A's teardown cache lock acquisition, then close A's window (A remains leader while B takes key ownership!).
+				holdANextCacheLock = true;
+				wA.dispose();
+
+				// Successor B extends to 2 rows and persists checkpoint 1 with ['1', '2'] BEFORE A acquires the lock.
+				await wB.extend();
+				expect(wB.ids()).toEqual(['1', '2']);
+				await expect.poll(async () => (await store.load(savedKey))?.ids).toEqual(['1', '2']);
+
+				// Release A's delayed captured teardown save of ['1'] at checkpoint 1: it MUST NOT overwrite B's ['1', '2']!
+				delayALock.resolve();
+				await new Promise((resolve) => setTimeout(resolve, 40));
+
+				expect((await store.load(savedKey))?.ids).toEqual(['1', '2']);
+				expect(writes.filter(([who, cp]) => who === 'a' && cp === 1)).toEqual([]);
+				expect(writes.at(-1)).toEqual(['b', 1, 2]);
+
+				// Reopening from cache restores BOTH rows ['1', '2'].
+				reopenClient = connect(c, {
+					multiTab: false,
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: store
+				});
+				wReopen = reopenClient.items({ board: 'b1' }).window({ limit: 1 });
+				await expect.poll(() => wReopen!.ids()).toEqual(['1', '2']);
+			} finally {
+				delayALock.resolve();
+				wReopen?.dispose();
+				reopenClient?.$client.dispose();
+				wA.dispose();
+				wB.dispose();
+				tabA.$client.dispose();
+				tabB.$client.dispose();
+				server.dispose();
+			}
+		});
 	});
 });
