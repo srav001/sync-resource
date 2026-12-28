@@ -17,6 +17,8 @@ import type { JsonObject, JsonValue, SortKey } from './stableJson.ts';
 export const PROTOCOL_VERSION = 3 as const;
 export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
 export const DEFAULT_CREDIT = 64;
+export const UPGRADE_HELLO_PREFIX = '_sr_';
+export const UPGRADE_HELLO_MARKER = '_sr_hello';
 
 interface Handshake {
 	readonly v: 3;
@@ -125,6 +127,7 @@ export interface ResOkFrame extends ResponseFrame {
 	readonly ok: true;
 	readonly data: JsonValue;
 	readonly epoch?: string;
+	readonly cutOffered?: boolean;
 	readonly chunkId?: number;
 	readonly done?: boolean;
 }
@@ -395,6 +398,7 @@ function isRes(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 		return (
 			jsonValue(value.data) &&
 			optional(value.epoch, isString) &&
+			optional(value.cutOffered, isBoolean) &&
 			optional(value.chunkId, isNonNegInt) &&
 			(value.done === undefined || (isBoolean(value.done) && isNonNegInt(value.chunkId)))
 		);

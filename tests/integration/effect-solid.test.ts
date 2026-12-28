@@ -248,8 +248,9 @@ describe('native Effect server and client', () => {
 			expect.arrayContaining(['check', 'snapshot', 'scopes', 'actionCheck', 'commit', 'status'])
 		);
 		expect(calls.some((call) => call.step === 'check' && !call.parallelSub)).toBe(true);
-		for (const { fiber, caller, now, parallelSub } of calls) {
-			if (!parallelSub) {
+		const parallelSubSteps = new Set(['check', 'lensCheck', 'scopes']);
+		for (const { step, fiber, caller, now, parallelSub } of calls) {
+			if (!parallelSub || !parallelSubSteps.has(step)) {
 				expect(fiber).toBe(caller);
 			}
 			expect(now).toEqual(requestTime);

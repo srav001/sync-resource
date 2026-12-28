@@ -197,8 +197,10 @@ job status mounted at the same prefix.
 Forward incoming text to `session.onMessage(raw)` and close/error cleanup to `session.onClose()`.
 Use `wsTransport(url, options?)` on the client. By default `wsTransport` preserves the supplied URL unchanged and sends
 `hello` after open. To enable 0-RTT `welcome` on upgrade, pass `{ hello: readUpgradeHello(req.url, req.headers) }` to
-`attachWebSocket` and opt in with `upgradeHello: true` on `wsTransport` (which appends hello parameters without
-overwriting existing query parameters or altering relative URLs). One transport multiplexes logical subscriptions; do
+`attachWebSocket` and opt in with `upgradeHello: true` on `wsTransport` (which appends `_sr_*` hello query parameters
+without overwriting existing query parameters or altering relative URLs; note that `_sr_clientId` carries the client
+namespace, which includes a `principalKey`-derived identifier when `multiTab` is enabled, so consider URL logging
+policies before enabling it). One transport multiplexes logical subscriptions; do
 not open a connection per feed. Concurrent WebSocket reads are bounded separately (`maxConcurrentWsReads`, default
 `32`) from frame-size (`maxFrameBytes`) and queued-byte (`maxPendingBytesPerConn`) limits; a connected socket is not a
 guarantee of delivery.

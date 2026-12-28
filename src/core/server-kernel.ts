@@ -109,6 +109,8 @@ export interface PositionedSnapshot {
 export interface SnapshotReplayOptions {
 	readonly now?: number;
 	readonly actorId?: string;
+	readonly principalId?: string;
+	readonly grant?: boolean;
 	readonly query?: JsonValue;
 	readonly matches?: (wire: JsonValue) => boolean | 'server-filtered';
 	readonly sourceScopes?: readonly string[];
@@ -451,12 +453,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
 	readonly #snapshotGrants = new Map<string, number>();
 
-	#grantKey(tenantId: string, scopeKey: string, epoch: string, at: number): string {
-		return `${tenantId}\0${scopeKey}\0${epoch}\0${at}`;
+	#grantKey(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): string {
+		return `${tenantId}\0${principalId}\0${scopeKey}\0${epoch}\0${at}`;
 	}
 
-	#grantSnapshot(tenantId: string, scopeKey: string, epoch: string, at: number): void {
-		const key = this.#grantKey(tenantId, scopeKey, epoch, at);
+	#grantSnapshot(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): void {
+		const key = this.#grantKey(tenantId, principalId, scopeKey, epoch, at);
 		this.#snapshotGrants.set(key, (this.#snapshotGrants.get(key) ?? 0) + 1);
 		if (this.#snapshotGrants.size > 4096) {
 			const oldest = this.#snapshotGrants.keys().next().value;
@@ -466,8 +468,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 	}
 
-	#consumeSnapshotGrant(tenantId: string, scopeKey: string, epoch: string, at: number): boolean {
-		const key = this.#grantKey(tenantId, scopeKey, epoch, at);
+	#consumeSnapshotGrant(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): boolean {
+		const key = this.#grantKey(tenantId, principalId, scopeKey, epoch, at);
 		const count = this.#snapshotGrants.get(key) ?? 0;
 		if (count <= 0) {
 			return false;
@@ -659,7 +661,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				allowsReplay ||
 				(spec.at !== undefined &&
 					spec.epoch !== undefined &&
-					this.#consumeSnapshotGrant(conn.tenantId, scopeKey, spec.epoch, spec.at));
+					this.#consumeSnapshotGrant(conn.tenantId, conn.principalId, scopeKey, spec.epoch, spec.at));
 			const replay =
 				kind !== 'events' && canResume && spec.at !== undefined && spec.epoch !== undefined
 					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)
@@ -766,7 +768,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		) {
 			return false;
 		}
-		this.#consumeSnapshotGrant(conn.tenantId, sub.scopeKey, epoch, at);
+		this.#consumeSnapshotGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
 		sub.epoch = epoch;
 		sub.sentSeq = at;
 		sub.state = 'catching_up';
@@ -1027,6 +1029,11 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			}
 			return matched;
 		}
+		const grantCut = () => {
+			if (options?.grant !== false && feed !== undefined && 'replay' in feed && feed.replay === false) {
+				this.#grantSnapshot(tenantId, options?.principalId ?? '', scopeKey, replay.epoch, replay.head);
+			}
+		};
 		if (!replay.entries.length) {
 			for (const row of snapshot.items) {
 				checkRevision(row.rev);
@@ -1036,9 +1043,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 					checkRevision(row.rev);
 				}
 			}
-			if (feed !== undefined && 'replay' in feed && feed.replay === false) {
-				this.#grantSnapshot(tenantId, scopeKey, replay.epoch, replay.head);
-			}
+			grantCut();
 			return { ...snapshot, at: replay.head, epoch: replay.epoch, includedMutations: [...included] };
 		}
 		const range = snapshot.range ?? (snapshot.bound === undefined ? undefined : { to: snapshot.bound });
@@ -1120,9 +1125,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				}
 			}
 		}
-		if (feed !== undefined && 'replay' in feed && feed.replay === false) {
-			this.#grantSnapshot(tenantId, scopeKey, replay.epoch, replay.head);
-		}
+		grantCut();
 		return {
 			...snapshot,
 			at: replay.head,

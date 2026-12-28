@@ -11,7 +11,9 @@ import {
 	isJsonValue,
 	isSyncError,
 	PROTOCOL_VERSION,
-	syncError
+	syncError,
+	UPGRADE_HELLO_MARKER,
+	UPGRADE_HELLO_PREFIX
 } from '../shared/index.ts';
 import type {
 	AckFrame,
@@ -208,8 +210,11 @@ export function parseClientFrame(raw: string, maxBytes: number): ClientWireFrame
 	return decoded.value;
 }
 
-function parseHello(url: URL, headers: Headers, allowAbsent: boolean): HelloFrame | undefined {
-	const get = (key: string, header: string) => url.searchParams.get(key) ?? headers.get(header) ?? undefined;
+function parseHelloFields(
+	get: (key: string, header: string) => string | undefined,
+	versionRaw: string | undefined,
+	allowAbsent: boolean
+): HelloFrame | undefined {
 	const clientId = get('clientId', 'x-sync-client-id');
 	const contractVersion = get('contractVersion', 'x-sync-contract-version');
 	const termRaw = get('term', 'x-sync-term');
@@ -229,7 +234,7 @@ function parseHello(url: URL, headers: Headers, allowAbsent: boolean): HelloFram
 	const sessionGen = session === undefined ? undefined : Number(session);
 	const maxFrameBytes = frameBytes === undefined ? undefined : Number(frameBytes);
 	if (
-		Number(url.searchParams.get('v') ?? PROTOCOL_VERSION) !== PROTOCOL_VERSION ||
+		Number(versionRaw ?? PROTOCOL_VERSION) !== PROTOCOL_VERSION ||
 		clientId === undefined ||
 		contractVersion === undefined ||
 		!isFiniteNumber(term) ||
@@ -242,7 +247,11 @@ function parseHello(url: URL, headers: Headers, allowAbsent: boolean): HelloFram
 }
 
 export function readHello(url: URL, headers: Headers): HelloFrame {
-	return parseHello(url, headers, false)!;
+	return parseHelloFields(
+		(key, header) => url.searchParams.get(key) ?? headers.get(header) ?? undefined,
+		url.searchParams.get('v') ?? undefined,
+		false
+	)!;
 }
 
 type NodeHeaders = Headers | Readonly<Record<string, string | readonly string[] | undefined>>;
@@ -260,7 +269,26 @@ function toHeaders(headers: NodeHeaders = {}): Headers {
 
 export function readUpgradeHello(reqUrl: string | URL, headers?: NodeHeaders): HelloFrame | undefined {
 	const url = reqUrl instanceof URL ? reqUrl : new URL(reqUrl, 'http://localhost');
-	return parseHello(url, toHeaders(headers), true);
+	const normalized = toHeaders(headers);
+	let hasUpgradeParam = false;
+	for (const key of url.searchParams.keys()) {
+		if (key.startsWith(UPGRADE_HELLO_PREFIX)) {
+			hasUpgradeParam = true;
+			break;
+		}
+	}
+	if (hasUpgradeParam) {
+		if (url.searchParams.get(UPGRADE_HELLO_MARKER) !== '1') {
+			throw protocol('Expected hello');
+		}
+		return parseHelloFields(
+			(key, header) =>
+				url.searchParams.get(`${UPGRADE_HELLO_PREFIX}${key}`) ?? normalized.get(header) ?? undefined,
+			url.searchParams.get(`${UPGRADE_HELLO_PREFIX}v`) ?? undefined,
+			false
+		);
+	}
+	return parseHelloFields((_key, header) => normalized.get(header) ?? undefined, undefined, true);
 }
 
 function sameHello(left: HelloFrame, right: HelloFrame): boolean {
@@ -450,24 +478,20 @@ export function httpRequest(
 	const client = body.clientNamespace ?? incoming.headers.get('x-sync-client-id');
 	const namespace = isString(client) && client.length > 0 ? client : undefined;
 	switch (route.route) {
-		case 'snapshot':
+		case 'snapshot': {
+			const { op: rawOp, limit, after, query, subId: id, gen } = body;
+			const op = rawOp === undefined ? (after !== undefined ? 'extend' : 'snapshot') : rawOp;
 			if (
-				optional(body.op, (op) => op === 'snapshot' || op === 'extend') &&
+				(op === 'snapshot' || op === 'extend') &&
 				windowFields(body) &&
-				optional(body.subId, subId) &&
-				optional(body.gen, (gen) => integer(gen, 1))
+				optional(id, subId) &&
+				optional(gen, (value) => integer(value, 1))
 			) {
-				const { limit, after, query, subId: id, gen } = body;
 				return {
 					namespace,
 					frame: {
 						...base,
-						op:
-							body.op === 'snapshot' || body.op === 'extend'
-								? body.op
-								: after !== undefined
-									? 'extend'
-									: 'snapshot',
+						op,
 						query,
 						limit: isFiniteNumber(limit) ? limit : undefined,
 						after: isString(after) ? after : undefined,
@@ -477,6 +501,7 @@ export function httpRequest(
 				};
 			}
 			break;
+		}
 		case 'action':
 			if (
 				route.action &&
@@ -578,17 +603,55 @@ function sendFrame(kernel: SyncHttpDriver['kernel'], connId: string, frame: Serv
 	}
 }
 
+function boundSubResultEntry(entry: SubResultEntry, maxEntryBytes: number): SubResultEntry {
+	if (entry.status !== 'denied' || !entry.error || byteLengthUtf8(JSON.stringify(entry)) <= maxEntryBytes) {
+		return entry;
+	}
+	const { details: _details, ...baseError } = entry.error;
+	const withoutDetails: SubResultEntry = { ...entry, error: baseError };
+	if (byteLengthUtf8(JSON.stringify(withoutDetails)) <= maxEntryBytes) {
+		return withoutDetails;
+	}
+	const { message } = baseError;
+	const candidate = (length: number): SubResultEntry => ({
+		...entry,
+		error: { ...baseError, message: message.slice(0, length) }
+	});
+	let low = 0;
+	let high = message.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (byteLengthUtf8(JSON.stringify(candidate(mid))) <= maxEntryBytes) {
+			low = mid;
+		} else {
+			high = mid - 1;
+		}
+	}
+	if (low > 0) {
+		const code = message.charCodeAt(low - 1);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			low--;
+		}
+	}
+	return candidate(low);
+}
+
 function sendSubResult(kernel: SyncHttpDriver['kernel'], connId: string, frame: SubResultFrame): void {
 	const { results } = frame;
-	if (results.length <= 1) {
-		sendFrame(kernel, connId, frame);
-		return;
-	}
 	const conn = kernel.validateTerm(connId);
 	const maxBytes = conn.maxFrameBytes ?? kernel.limits.maxFrameBytes;
+	const maxEntryBytes = maxBytes - SUB_RESULT_ENVELOPE_BYTES;
+	if (results.length <= 1) {
+		sendFrame(kernel, connId, {
+			t: 'subResult',
+			results: results.length === 1 ? [boundSubResultEntry(results[0]!, maxEntryBytes)] : results
+		});
+		return;
+	}
 	let batch: SubResultEntry[] = [];
 	let bytes = SUB_RESULT_ENVELOPE_BYTES;
-	for (const entry of results) {
+	for (const rawEntry of results) {
+		const entry = boundSubResultEntry(rawEntry, maxEntryBytes);
 		const entryBytes = byteLengthUtf8(JSON.stringify(entry));
 		const nextBytes = bytes + entryBytes + Number(batch.length > 0);
 		if (batch.length > 0 && nextBytes > maxBytes) {
@@ -600,9 +663,7 @@ function sendSubResult(kernel: SyncHttpDriver['kernel'], connId: string, frame: 
 			bytes = nextBytes;
 		}
 	}
-	if (batch.length > 0) {
-		sendFrame(kernel, connId, { t: 'subResult', results: batch });
-	}
+	sendFrame(kernel, connId, { t: 'subResult', results: batch });
 }
 
 function openNativeSse<T>(
@@ -794,8 +855,16 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 		}
 		kernel.handleCredit(connId, { t: 'credit', items: accepted });
 	}
+	function ackEligible(slot: SubSlot | undefined, gen: number, seq: number): slot is SubSlot {
+		return (
+			slot !== undefined &&
+			slot.gen === gen &&
+			integer(seq, 0) &&
+			(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0))
+		);
+	}
 	return {
-		offer(conn: ConnectionSlot, request: RequestFrame, result: ResFrame) {
+		offer(conn: ConnectionSlot, request: RequestFrame, result: ResFrame): boolean {
 			if (
 				request.op !== 'snapshot' ||
 				!result.ok ||
@@ -804,7 +873,7 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 				request.subId === undefined ||
 				request.gen === undefined
 			) {
-				return;
+				return false;
 			}
 			const sub = conn.subs.get(request.subId);
 			if (
@@ -813,21 +882,24 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 				sub.scopeKey === scopeKey(request.feed, request.params)
 			) {
 				cuts.set(sub, { at: result.at, epoch: result.epoch });
+				return true;
+			}
+			return false;
+		},
+		clearOffer(conn: ConnectionSlot, request: RequestFrame) {
+			if (request.op !== 'snapshot' || request.subId === undefined || request.gen === undefined) {
+				return;
+			}
+			const sub = conn.subs.get(request.subId);
+			if (sub?.gen === request.gen) {
+				cuts.delete(sub);
 			}
 		},
 		ack(connId: string, frame: AckFrame): AckFrame {
 			const { subs } = kernel.validateTerm(connId);
 			return {
 				t: 'ack',
-				items: frame.items.filter(({ subId, gen, seq }) => {
-					const slot = subs.get(subId);
-					if (!slot || slot.gen !== gen || !integer(seq, 0)) {
-						return false;
-					}
-					return (
-						slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0)
-					);
-				})
+				items: frame.items.filter(({ subId, gen, seq }) => ackEligible(subs.get(subId), gen, seq))
 			};
 		},
 		confirm(connId: string, frame: AckFrame) {
@@ -836,7 +908,7 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 			for (const item of frame.items) {
 				const { subId, gen, seq } = item;
 				const sub = subs.get(subId);
-				if (!sub || sub.gen !== gen || !integer(seq, 0)) {
+				if (!ackEligible(sub, gen, seq)) {
 					continue;
 				}
 				if (sub.state === 'awaiting_snapshot') {
@@ -848,10 +920,8 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 						}
 						continue;
 					}
-					accepted.push(item);
-				} else if (seq <= Math.max(sub.lastSeq, sub.coveredThrough ?? 0)) {
-					accepted.push(item);
 				}
+				accepted.push(item);
 			}
 			if (accepted.length) {
 				kernel.handleAck(connId, { t: 'ack', items: accepted });
@@ -888,7 +958,8 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 }
 
 type WsServerState =
-	| { readonly kind: 'awaiting_hello'; readonly helloTask?: Promise<void> }
+	| { readonly kind: 'awaiting_hello' }
+	| { readonly kind: 'initializing'; readonly helloTask: Promise<void> }
 	| { readonly kind: 'upgraded'; readonly echo: HelloFrame }
 	| { readonly kind: 'established' }
 	| { readonly kind: 'closed' };
@@ -931,13 +1002,13 @@ export function websocketDriver(
 		const close = () => sink.close();
 		lifecycle.sockets.add(close);
 		const send = (frame: ServerWireFrame) => sendFrame(kernel, connId, frame);
-		function initSession(hello: HelloFrame, mode: 'send_welcome' | 'restore', upgraded = false): void {
-			if (wsState.kind !== 'awaiting_hello') {
+		function initSession(hello: HelloFrame, mode: 'send_welcome' | 'upgrade_welcome' | 'restore'): void {
+			if (wsState.kind !== 'awaiting_hello' && wsState.kind !== 'initializing') {
 				throw protocol('Duplicate hello');
 			}
 			const welcome = kernel.handleHello(connId, principal, hello, sink);
-			wsState = upgraded ? { kind: 'upgraded', echo: hello } : { kind: 'established' };
-			if (mode === 'send_welcome') {
+			wsState = mode === 'upgrade_welcome' ? { kind: 'upgraded', echo: hello } : { kind: 'established' };
+			if (mode !== 'restore') {
 				send(welcome);
 			}
 		}
@@ -952,7 +1023,7 @@ export function websocketDriver(
 		}
 		if (session?.hello) {
 			try {
-				initSession(session.hello, 'send_welcome', true);
+				initSession(session.hello, 'upgrade_welcome');
 			} catch (cause) {
 				sink.close();
 				throw cause;
@@ -987,20 +1058,32 @@ export function websocketDriver(
 				if (result.ok && (frame.op === 'snapshot' || frame.op === 'extend')) {
 					const eligible = () =>
 						active() && conn.policyGen === policy && (!slot || conn.subs.get(slot.subId) === slot);
-					const sent = await sendChunkedSnapshot(
-						{
-							...sink,
-							writeFrame: (raw) => writeQueuedFrame(conn, raw, eligible)
-						},
-						result,
-						{ maxFrameBytes: conn.maxFrameBytes, active: eligible }
-					);
-					if (sent && eligible()) {
-						subscriptions.offer(conn, frame, result);
-					} else if (eligible()) {
-						sink.close('slow_reader');
-					} else if (active()) {
-						send(requestError(frame.reqId, syncError('Revoked', 'Snapshot is no longer current')));
+					const offered = eligible() && subscriptions.offer(conn, frame, result);
+					let sent = false;
+					try {
+						sent = await sendChunkedSnapshot(
+							{
+								...sink,
+								writeFrame: (raw) => writeQueuedFrame(conn, raw, eligible)
+							},
+							offered ? { ...result, cutOffered: true } : result,
+							{ maxFrameBytes: conn.maxFrameBytes, active: eligible }
+						);
+					} catch (cause) {
+						if (offered) {
+							subscriptions.clearOffer(conn, frame);
+						}
+						throw cause;
+					}
+					if (!sent || !eligible()) {
+						if (offered) {
+							subscriptions.clearOffer(conn, frame);
+						}
+						if (eligible()) {
+							sink.close('slow_reader');
+						} else if (active()) {
+							send(requestError(frame.reqId, syncError('Revoked', 'Snapshot is no longer current')));
+						}
 					}
 				} else {
 					send(result);
@@ -1104,9 +1187,9 @@ export function websocketDriver(
 						}
 					}
 					if (frame.t === 'req') {
-						const pendingHello = wsState.kind === 'awaiting_hello' ? wsState.helloTask : undefined;
-						if (pendingHello) {
-							await admit(() => pendingHello);
+						if (wsState.kind === 'initializing') {
+							const { helloTask } = wsState;
+							await admit(() => helloTask);
 						}
 						if (lifetime.signal.aborted) {
 							return;
@@ -1122,11 +1205,11 @@ export function websocketDriver(
 						controls = task.catch(() => undefined);
 						if (frame.t === 'hello' && wsState.kind === 'awaiting_hello') {
 							const tracked = controls.finally(() => {
-								if (wsState.kind === 'awaiting_hello' && wsState.helloTask === tracked) {
+								if (wsState.kind === 'initializing' && wsState.helloTask === tracked) {
 									wsState = { kind: 'awaiting_hello' };
 								}
 							});
-							wsState = { kind: 'awaiting_hello', helloTask: tracked };
+							wsState = { kind: 'initializing', helloTask: tracked };
 						}
 						await task;
 					}
@@ -1159,20 +1242,23 @@ export function offerHttpCut(
 	frame: RequestFrame,
 	result: ResFrame,
 	namespace?: string
-): void {
+): ResFrame {
 	const ns = checkNamespace(principal, namespace);
 	if (!ns || frame.op !== 'snapshot' || !result.ok || frame.subId === undefined) {
-		return;
+		return result;
 	}
+	let offered = false;
 	for (const conn of kernel.router.principalConns.get(principal.principalId) ?? []) {
 		if (
 			conn.tenantId === principal.tenantId &&
 			conn.actorId === principal.actorId &&
 			conn.authSession === principal.authSession &&
 			conn.clientNamespace === ns &&
-			(principal.browserGroup === undefined || principal.browserGroup === conn.browserGroup)
+			(principal.browserGroup === undefined || principal.browserGroup === conn.browserGroup) &&
+			subscriptions.offer(conn, frame, result)
 		) {
-			subscriptions.offer(conn, frame, result);
+			offered = true;
 		}
 	}
+	return offered ? { ...result, cutOffered: true } : result;
 }

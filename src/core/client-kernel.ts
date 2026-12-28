@@ -113,15 +113,7 @@ export interface OpenWindowSpec {
 
 export type SnapshotContinuation =
 	| { readonly kind: 'register' }
-	| { readonly kind: 'confirm'; readonly session: string; readonly gen: number; readonly repairGen: number };
-
-interface SnapshotRepair {
-	readonly session?: string;
-	readonly gen: number;
-	readonly repairGen: number;
-	readonly continuation: SnapshotContinuation;
-	readonly expectedEpoch?: string;
-}
+	| { readonly kind: 'confirm'; readonly session: string };
 
 interface CacheCheckpoint {
 	readonly subId: string;
@@ -164,7 +156,9 @@ interface Subscription {
 	readonly tabs: 'one' | 'all';
 	readonly events: boolean;
 	remainingCredit: number;
-	repair?: SnapshotRepair;
+	repair?: SnapshotContinuation;
+	unconfirmedRepairs: number;
+	unconfirmedEpoch?: string;
 }
 
 interface WindowView {
@@ -220,8 +214,7 @@ export class ClientKernel {
 	readonly #accessGens = new Map<string, number>();
 	readonly #presenter: Presenter;
 	readonly #commands: ClientCommand[] = [];
-	readonly #onObserverError?: (cause: unknown) => void;
-	#batch: (run: () => void) => void = (run) => run();
+	#batch: (run: () => void) => void;
 	#transactionDepth = 0;
 	#pendingListeners?: Set<Listener>;
 	#seq = 0;
@@ -236,10 +229,7 @@ export class ClientKernel {
 	constructor(contract: Contract<Record<string, AnyFeed>>, options: ClientKernelOptions) {
 		this.contract = contract;
 		this.options = options;
-		if (options.batch) {
-			this.#batch = options.batch;
-		}
-		this.#onObserverError = options.onObserverError;
+		this.#batch = options.batch ?? ((run) => run());
 		this.ledger = new PendingLedger(options.maxPendingWrites);
 		this.#presenter = options.presenter ?? new EventPresenter(options.tabId);
 	}
@@ -249,7 +239,7 @@ export class ClientKernel {
 	}
 
 	scopeAccessGen(scopeKey: string): number {
-		return this.#accessGen(scopeKey);
+		return this.#accessGens.get(scopeKey) ?? 0;
 	}
 
 	setBatch(batch?: (run: () => void) => void): void {
@@ -302,7 +292,7 @@ export class ClientKernel {
 					? window.debt && window.repairGen === command.repairGen
 					: window.authorized &&
 							window.epoch === command.epoch &&
-							this.#accessGen(window.scopeKey) === command.accessGen;
+							this.scopeAccessGen(window.scopeKey) === command.accessGen;
 			}
 			return (
 				command.type !== 'send' ||
@@ -340,7 +330,8 @@ export class ClientKernel {
 			params,
 			tabs: spec.tabs ?? 'all',
 			remainingCredit: this.#defaultCredit,
-			events
+			events,
+			unconfirmedRepairs: 0
 		});
 		return window;
 	}
@@ -387,6 +378,8 @@ export class ClientKernel {
 		this.#requests.clear();
 		for (const sub of this.#subscriptions.values()) {
 			sub.repair = undefined;
+			sub.unconfirmedRepairs = 0;
+			sub.unconfirmedEpoch = undefined;
 		}
 		for (let i = this.#commands.length - 1; i >= 0; i--) {
 			const command = this.#commands[i];
@@ -435,6 +428,22 @@ export class ClientKernel {
 			window.error = error;
 			this.#notifyWindow(window);
 		}
+	}
+
+	failRegistration(subId: string, error: SyncError): void {
+		const sub = this.#subscriptions.get(subId);
+		if (!sub || sub.window.status === 'revoked') {
+			return;
+		}
+		const { window } = sub;
+		sub.repair = undefined;
+		if (sub.events) {
+			window.status = 'loading';
+		} else {
+			this.replica.applyReset(window.subId, window.gen);
+		}
+		window.error = error;
+		this.#notifyWindow(window);
 	}
 
 	subscribeWindowIds(subId: string, listener: Listener): () => void {
@@ -503,7 +512,7 @@ export class ClientKernel {
 				this.#delta(target.subId, target.gen, body.value, notifications);
 			}
 		}
-		this.#notifyListeners(notifications);
+		this.enqueueListeners(notifications);
 	}
 
 	handleFrame(frame: ServerWireFrame): void {
@@ -579,6 +588,8 @@ export class ClientKernel {
 						this.#needSnapshot(sub, entry);
 					} else {
 						sub.repair = undefined;
+						sub.unconfirmedRepairs = 0;
+						sub.unconfirmedEpoch = undefined;
 						if (!window.authorized) {
 							markLive(window);
 							this.#transition(window);
@@ -592,7 +603,7 @@ export class ClientKernel {
 			case 'delta': {
 				const listeners = new Set<Listener>();
 				this.#delta(frame.subId, frame.gen, frame, listeners);
-				this.#notifyListeners(listeners);
+				this.enqueueListeners(listeners);
 				break;
 			}
 			case 'reset': {
@@ -643,10 +654,13 @@ export class ClientKernel {
 		gen: number,
 		snapshot: Snapshot,
 		expectedRepairGen?: number,
-		continuation?: SnapshotContinuation
+		continuation?: SnapshotContinuation,
+		cutOffered = false
 	): boolean {
 		const sub = this.#active(subId, gen);
-		return sub && !sub.events ? this.#applyPage(sub, snapshot, false, expectedRepairGen, continuation) : false;
+		return sub && !sub.events
+			? this.#applyPage(sub, snapshot, false, expectedRepairGen, continuation, cutOffered)
+			: false;
 	}
 
 	applyExtend(subId: string, gen: number, page: Snapshot): boolean {
@@ -676,7 +690,7 @@ export class ClientKernel {
 		if (mismatch) {
 			return { accepted: false, reason: mismatch };
 		}
-		if ((cached.accessGen ?? 0) < this.#accessGen(scopeKey)) {
+		if ((cached.accessGen ?? 0) < this.scopeAccessGen(scopeKey)) {
 			return { accepted: false, reason: 'obsolete' };
 		}
 		const items: RowRecord[] = [];
@@ -704,17 +718,11 @@ export class ClientKernel {
 
 	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
 		const window = this.replica.windowsBySubId.get(subId);
-		if (
-			!this.options.hasCache ||
-			!window?.authorized ||
-			window.status !== 'live' ||
-			window.debt ||
-			window.epoch === undefined
-		) {
+		if (!this.options.hasCache || !window?.authorized || window.debt || window.epoch === undefined) {
 			return undefined;
 		}
 		const replica = this.replica.replicas.get(window.scopeKey)!;
-		const accessGen = this.#accessGen(window.scopeKey);
+		const accessGen = this.scopeAccessGen(window.scopeKey);
 		if (
 			replica.epoch !== window.epoch ||
 			replica.at > window.at ||
@@ -827,33 +835,43 @@ export class ClientKernel {
 			return;
 		}
 		const snapshotRequired = registration?.status === 'snapshot_required';
+		if (
+			snapshotRequired &&
+			registration.epoch !== undefined &&
+			sub.unconfirmedRepairs >= 2 &&
+			sub.unconfirmedEpoch === registration.epoch
+		) {
+			const error = syncError('Unavailable', 'Snapshot could not be confirmed by the stream server.');
+			sub.repair = undefined;
+			this.replica.applyReset(window.subId, window.gen);
+			window.error = error;
+			this.#commands.push({ type: 'error', error });
+			this.#notifyWindow(window);
+			return;
+		}
 		const adoptInitial = snapshotRequired && window.status === 'loading' && window.repairGen === 0;
 		const changed = this.replica.applyReset(window.subId, window.gen);
 		const continuation: SnapshotContinuation =
 			snapshotRequired && this.#session !== undefined
-				? { kind: 'confirm', session: this.#session, gen: window.gen, repairGen: window.repairGen }
+				? { kind: 'confirm', session: this.#session }
 				: { kind: 'register' };
-		sub.repair = {
-			session: this.#session,
-			gen: window.gen,
-			repairGen: window.repairGen,
-			continuation,
-			expectedEpoch: registration?.epoch
-		};
-		this.#requestSnapshot(window, continuation, adoptInitial, registration?.epoch);
+		this.#startRepair(sub, continuation, { adoptInitial, expectedEpoch: registration?.epoch });
 		if (changed) {
 			this.#notifyWindow(window);
 		}
 	}
 
-	#requestSnapshot(
-		{ subId, gen, repairGen }: WindowState,
+	#startRepair(
+		sub: Subscription,
 		continuation: SnapshotContinuation,
-		adoptInitial = false,
-		expectedEpoch?: string
+		options?: { readonly adoptInitial?: boolean; readonly expectedEpoch?: string }
 	): void {
+		const { subId, gen, repairGen } = sub.window;
+		sub.repair = continuation;
 		const command = { type: 'needSnapshot', subId, gen, repairGen, continuation } as const;
-		this.#commands.push(adoptInitial ? { ...command, adoptInitial, expectedEpoch } : command);
+		this.#commands.push(
+			options?.adoptInitial ? { ...command, adoptInitial: true, expectedEpoch: options.expectedEpoch } : command
+		);
 	}
 
 	#queueSave(window: WindowState, immediate: boolean): void {
@@ -864,18 +882,14 @@ export class ClientKernel {
 				gen: window.gen,
 				scopeKey: window.scopeKey,
 				epoch: window.epoch,
-				accessGen: this.#accessGen(window.scopeKey),
+				accessGen: this.scopeAccessGen(window.scopeKey),
 				immediate
 			});
 		}
 	}
 
-	#accessGen(scopeKey: string): number {
-		return this.#accessGens.get(scopeKey) ?? 0;
-	}
-
 	#evictCache(scopeKey: string, retiredEpoch?: string): void {
-		const accessGen = this.#accessGen(scopeKey) + 1;
+		const accessGen = this.scopeAccessGen(scopeKey) + 1;
 		this.#accessGens.set(scopeKey, accessGen);
 		if (this.options.hasCache) {
 			this.#commands.push({
@@ -925,7 +939,7 @@ export class ClientKernel {
 			this.#collect(scopeKey, undefined, this.ledger.purgeScope(scopeKey, replica), listeners);
 		}
 		this.#dispatch();
-		this.#notifyListeners(listeners);
+		this.enqueueListeners(listeners);
 	}
 
 	#delta(subId: string, gen: number, delta: DeltaBody, listeners: Set<Listener>): void {
@@ -937,9 +951,10 @@ export class ClientKernel {
 		const update = this.replica.applyDelta(subId, gen, delta);
 		sub.remainingCredit--;
 		if (update?.needsRepair) {
-			const continuation: SnapshotContinuation = { kind: 'register' };
-			sub.repair = { session: this.#session, gen: window.gen, repairGen: window.repairGen, continuation };
-			this.#requestSnapshot(window, continuation);
+			this.#startRepair(sub, { kind: 'register' });
+		} else if (update) {
+			sub.unconfirmedRepairs = 0;
+			sub.unconfirmedEpoch = undefined;
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
 			if (!sub.window.debt) {
@@ -958,7 +973,8 @@ export class ClientKernel {
 		page: Snapshot,
 		extend: boolean,
 		expectedRepairGen?: number,
-		continuation?: SnapshotContinuation
+		continuation?: SnapshotContinuation,
+		cutOffered = false
 	): boolean {
 		const { window } = sub;
 		const { subId, gen, scopeKey } = window;
@@ -975,20 +991,19 @@ export class ClientKernel {
 		if (!extend && this.#session !== undefined) {
 			const activeRepair = sub.repair;
 			sub.repair = undefined;
-			const resolved = continuation ?? activeRepair?.continuation ?? { kind: 'register' };
+			const resolved = continuation ?? activeRepair ?? { kind: 'register' };
 			const confirm =
+				cutOffered &&
 				resolved.kind === 'confirm' &&
-				activeRepair?.continuation.kind === 'confirm' &&
+				activeRepair?.kind === 'confirm' &&
 				resolved.session === this.#session &&
-				activeRepair.continuation.session === this.#session &&
-				resolved.gen === gen &&
-				activeRepair.continuation.gen === gen &&
-				resolved.repairGen === window.repairGen &&
-				activeRepair.continuation.repairGen === window.repairGen;
+				activeRepair.session === this.#session;
 			if (confirm) {
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
 			} else {
-				// EDGE_CASE: Reset unlinks the server slot; restart replay at the installed cut.
+				// EDGE_CASE: Reset or unoffered cut unlinks the server slot; restart replay at the installed cut.
+				sub.unconfirmedRepairs = sub.unconfirmedEpoch === page.epoch ? sub.unconfirmedRepairs + 1 : 1;
+				sub.unconfirmedEpoch = page.epoch;
 				window.gen++;
 				sub.remainingCredit = this.#defaultCredit;
 				this.registerWindow(subId);
@@ -997,14 +1012,7 @@ export class ClientKernel {
 		for (const id of update.changedWindows) {
 			const sibling = this.#subscriptions.get(id);
 			if (sibling && sibling !== sub && sibling.window.debt) {
-				const register: SnapshotContinuation = { kind: 'register' };
-				sibling.repair = {
-					session: this.#session,
-					gen: sibling.window.gen,
-					repairGen: sibling.window.repairGen,
-					continuation: register
-				};
-				this.#requestSnapshot(sibling.window, register);
+				this.#startRepair(sibling, { kind: 'register' });
 			}
 		}
 		this.#transition(window, update, undefined, page.at);
@@ -1033,7 +1041,7 @@ export class ClientKernel {
 			this.#collectWindow(window, listeners);
 		}
 		if (!batch) {
-			this.#notifyListeners(listeners);
+			this.enqueueListeners(listeners);
 		}
 	}
 
@@ -1074,10 +1082,6 @@ export class ClientKernel {
 	#notifyWindow(window: WindowState): void {
 		const listeners = new Set<Listener>();
 		this.#collectWindow(window, listeners);
-		this.#notifyListeners(listeners);
-	}
-
-	#notifyListeners(listeners: Set<Listener>): void {
 		this.enqueueListeners(listeners);
 	}
 
@@ -1098,8 +1102,8 @@ export class ClientKernel {
 	}
 
 	#reportObserverError(cause: unknown): void {
-		if (this.#onObserverError) {
-			this.#onObserverError(cause);
+		if (this.options.onObserverError) {
+			this.options.onObserverError(cause);
 		} else {
 			this.#commands.push({ type: 'error', error: normalizeSyncError(cause) });
 		}
@@ -1147,6 +1151,6 @@ export class ClientKernel {
 	#notify(scopeKey: string, update?: ReplicaChanges, ledger?: LedgerChanges): void {
 		const listeners = new Set<Listener>();
 		this.#collect(scopeKey, update, ledger, listeners);
-		this.#notifyListeners(listeners);
+		this.enqueueListeners(listeners);
 	}
 }

@@ -23,11 +23,9 @@ function observe<T>(read: () => T, subscribe: Subscribe): Accessor<T> {
 	return get;
 }
 
-function openHandle<H extends EventsHandle>(open: () => H, configureBatch = true): H {
+function openHandle<H extends EventsHandle>(open: () => H): H {
 	const handle = open();
-	if (configureBatch) {
-		setHandleBatch(handle, batch);
-	}
+	setHandleBatch(handle, batch);
 	onCleanup(() => handle.dispose());
 	return handle;
 }
@@ -124,5 +122,5 @@ export function useValue<Item>(open: () => ValueHandle<Item>) {
 }
 
 export function useEvents(open: () => EventsHandle): EventsHandle {
-	return openHandle(open, false);
+	return openHandle(open);
 }

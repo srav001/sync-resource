@@ -663,8 +663,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			},
 			async request(principal, frame, namespace, signal) {
 				const result = await request(principal, frame, namespace, signal);
-				offerHttpCut(kernel, subscriptions, principal, frame, result, namespace);
-				return result;
+				return offerHttpCut(kernel, subscriptions, principal, frame, result, namespace);
 			}
 		},
 		{

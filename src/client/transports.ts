@@ -9,7 +9,9 @@ import {
 	isString,
 	normalizeSyncError,
 	SseParser,
-	syncError
+	syncError,
+	UPGRADE_HELLO_MARKER,
+	UPGRADE_HELLO_PREFIX
 } from '../shared/index.ts';
 import type {
 	ActionReqFrame,
@@ -138,46 +140,38 @@ function httpStatusError(status: number, raw: string) {
 	}
 }
 
-function helloParams(hello: HelloFrame): URLSearchParams {
+function helloParams(hello: HelloFrame, prefix = ''): URLSearchParams {
 	const params = new URLSearchParams();
+	if (prefix) {
+		params.set(UPGRADE_HELLO_MARKER, '1');
+	}
 	for (const [key, value] of Object.entries(hello)) {
 		if (key !== 't' && value !== undefined) {
-			params.set(key, String(value));
+			params.set(`${prefix}${key}`, String(value));
 		}
 	}
 	return params;
 }
 
-function appendUpgradeHello(baseUrl: string, hello: HelloFrame): { readonly url: string; readonly upgraded: boolean } {
+function appendUpgradeHello(
+	baseUrl: string,
+	hello: HelloFrame
+): { readonly url: string; readonly sendHelloOnOpen: boolean } {
 	const hashIndex = baseUrl.indexOf('#');
 	const beforeHash = hashIndex === -1 ? baseUrl : baseUrl.slice(0, hashIndex);
 	const hash = hashIndex === -1 ? '' : baseUrl.slice(hashIndex);
 	const queryIndex = beforeHash.indexOf('?');
 	const existingQuery = queryIndex === -1 ? '' : beforeHash.slice(queryIndex + 1);
-	const existingKeys = new Set<string>();
 	if (existingQuery) {
-		for (const part of existingQuery.split('&')) {
-			if (!part) {
-				continue;
-			}
-			const eq = part.indexOf('=');
-			const rawKey = eq === -1 ? part : part.slice(0, eq);
-			try {
-				existingKeys.add(decodeURIComponent(rawKey.replace(/\+/gu, ' ')));
-			} catch {
-				existingKeys.add(rawKey);
+		for (const key of new URLSearchParams(existingQuery).keys()) {
+			if (key.startsWith(UPGRADE_HELLO_PREFIX)) {
+				return { url: baseUrl, sendHelloOnOpen: true };
 			}
 		}
 	}
-	const params = helloParams(hello);
-	for (const key of params.keys()) {
-		if (existingKeys.has(key)) {
-			return { url: baseUrl, upgraded: false };
-		}
-	}
-	const encoded = params.toString();
+	const encoded = helloParams(hello, UPGRADE_HELLO_PREFIX).toString();
 	const separator = queryIndex === -1 ? '?' : existingQuery.length === 0 || existingQuery.endsWith('&') ? '' : '&';
-	return { url: `${beforeHash}${separator}${encoded}${hash}`, upgraded: true };
+	return { url: `${beforeHash}${separator}${encoded}${hash}`, sendHelloOnOpen: false };
 }
 
 export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
@@ -560,12 +554,12 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 		jobStatus: sendRequest,
 		connectStream(hello, handlers) {
 			current?.close();
-			const target = options?.upgradeHello ? appendUpgradeHello(url, hello) : { url, upgraded: false };
+			const target = options?.upgradeHello ? appendUpgradeHello(url, hello) : { url, sendHelloOnOpen: true };
 			const socket = create(target.url);
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
-			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: !target.upgraded };
+			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: target.sendHelloOnOpen };
 			let ready!: () => void;
 			const handshake = new Promise<void>((resolve) => {
 				ready = resolve;

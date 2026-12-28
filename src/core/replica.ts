@@ -265,11 +265,63 @@ function extendRange(left: SortRange, right: SortRange): SortRange {
 	return { ...edge('from', 1), ...edge('to', -1) };
 }
 
+interface PruneIndex {
+	readonly heap: number[];
+	readonly byAt: Map<number, Set<string>>;
+	readonly blocked: Set<string>;
+}
+
+interface PruneOptions {
+	readonly retained?: ReadonlySet<string>;
+	readonly unretained?: ReadonlySet<string>;
+	readonly checkBlocked?: boolean;
+}
+
+function pushHeap(heap: number[], value: number): void {
+	let index = heap.length;
+	heap.push(value);
+	while (index > 0) {
+		const parent = (index - 1) >> 1;
+		if (heap[parent]! <= value) {
+			break;
+		}
+		heap[index] = heap[parent]!;
+		index = parent;
+	}
+	heap[index] = value;
+}
+
+function popHeap(heap: number[]): number | undefined {
+	if (!heap.length) {
+		return undefined;
+	}
+	const min = heap[0]!;
+	const last = heap.pop()!;
+	if (heap.length) {
+		let index = 0;
+		const half = heap.length >> 1;
+		while (index < half) {
+			let child = (index << 1) + 1;
+			const right = child + 1;
+			if (right < heap.length && heap[right]! < heap[child]!) {
+				child = right;
+			}
+			if (last <= heap[child]!) {
+				break;
+			}
+			heap[index] = heap[child]!;
+			index = child;
+		}
+		heap[index] = last;
+	}
+	return min;
+}
+
 export class ReplicaStore {
 	readonly replicas = new Map<string, ScopeReplica>();
 	readonly windowsBySubId = new Map<string, WindowState>();
 	readonly #sortKeys = new WeakMap<NonNullable<ReplicaFeedConfig['sort']>, WeakMap<RowRecord, SortKey>>();
-	readonly #pruneState = new WeakMap<ScopeReplica, { lastOldest: number; minAt: number }>();
+	readonly #pruneIndex = new WeakMap<ScopeReplica, PruneIndex>();
 
 	getOrCreateReplica(feedName: string, scopeKey: string, isValue: boolean): ScopeReplica {
 		let replica = this.replicas.get(scopeKey);
@@ -400,7 +452,7 @@ export class ReplicaStore {
 			replica.rowRevisions.clear();
 			replica.valueRow = undefined;
 			replica.tombstones.clear();
-			this.#pruneState.delete(replica);
+			this.#pruneIndex.delete(replica);
 			for (const sibling of replica.windows.values()) {
 				this.#replaceAttached(replica, sibling, undefined, false, c);
 				if (sibling !== window && sibling.status !== 'revoked') {
@@ -450,7 +502,7 @@ export class ReplicaStore {
 		} else {
 			markLive(window);
 		}
-		this.#pruneTombstones(replica, undefined, undefined, !extend);
+		this.#pruneTombstones(replica, extend ? undefined : { checkBlocked: true });
 		c.changedWindows.add(subId);
 		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
 	}
@@ -485,7 +537,7 @@ export class ReplicaStore {
 		const tombstones = replica.tombstones;
 		const staged = new Map<string, RowRecord | null>();
 		const removals = new Map<string, number>();
-		const candidates = new Set<string>();
+		let unretained: Set<string> | undefined;
 		const attachments: Extract<DeltaOp, { op: 'attachUpsert' | 'attachRemove' }>[] = [];
 		let ids: Set<string> | undefined;
 		let checkOrder = false;
@@ -511,12 +563,12 @@ export class ReplicaStore {
 					(ids ?? windowMembers(window.ids)).has(key)
 				) {
 					(ids ??= new Set(window.ids)).delete(key);
-					candidates.add(key);
+					(unretained ??= new Set()).add(key);
 				}
 				if (op.rev > tombstone && op.rev >= (current?.rev ?? -Infinity)) {
 					staged.set(key, null);
 					removals.set(key, op.rev);
-					candidates.add(key);
+					(unretained ??= new Set()).add(key);
 				}
 			} else if (op.rev <= tombstone) {
 				continue;
@@ -534,7 +586,7 @@ export class ReplicaStore {
 							ids.add(key);
 						} else {
 							ids.delete(key);
-							candidates.add(key);
+							(unretained ??= new Set()).add(key);
 						}
 					}
 				}
@@ -555,12 +607,8 @@ export class ReplicaStore {
 				staged.set(key, row);
 			}
 		}
-		const pruneState = this.#pruneState.get(replica);
 		for (const [key, rev] of removals) {
-			tombstones.set(key, { rev, at: delta.throughInclusive });
-			if (pruneState && delta.throughInclusive < pruneState.minAt) {
-				pruneState.minAt = delta.throughInclusive;
-			}
+			this.#recordTombstone(replica, key, rev, delta.throughInclusive);
 		}
 		const removed = new Set<string>();
 		for (const [key, row] of staged) {
@@ -597,7 +645,7 @@ export class ReplicaStore {
 		}
 		window.at = delta.throughInclusive;
 		replica.at = Math.max(replica.at, window.at);
-		this.#pruneTombstones(replica, undefined, candidates);
+		this.#pruneTombstones(replica, unretained ? { unretained } : undefined);
 		return this.#finish(replica, c, delta.includedMutations);
 	}
 
@@ -664,17 +712,51 @@ export class ReplicaStore {
 				}
 			}
 		}
-		this.#pruneTombstones(replica, retained);
+		this.#pruneTombstones(replica, { retained, checkBlocked: true });
 	}
 
-	#pruneTombstones(
-		replica: ScopeReplica,
-		retained?: ReadonlySet<string>,
-		candidates?: ReadonlySet<string>,
-		membershipShrank = false
-	): void {
+	#getPruneIndex(replica: ScopeReplica): PruneIndex {
+		let index = this.#pruneIndex.get(replica);
+		if (!index) {
+			index = { heap: [], byAt: new Map(), blocked: new Set() };
+			for (const [key, tombstone] of replica.tombstones) {
+				this.#indexTombstone(index, key, tombstone.at);
+			}
+			this.#pruneIndex.set(replica, index);
+		}
+		return index;
+	}
+
+	#indexTombstone(index: PruneIndex, key: string, at: number): void {
+		let keys = index.byAt.get(at);
+		if (!keys) {
+			keys = new Set();
+			index.byAt.set(at, keys);
+			pushHeap(index.heap, at);
+		}
+		keys.add(key);
+	}
+
+	#recordTombstone(replica: ScopeReplica, key: string, rev: number, at: number): void {
+		const previous = replica.tombstones.get(key);
+		replica.tombstones.set(key, { rev, at });
+		const index = this.#pruneIndex.get(replica);
+		if (!index) {
+			return;
+		}
+		if (previous) {
+			const priorBucket = index.byAt.get(previous.at);
+			if (priorBucket?.delete(key) && !priorBucket.size) {
+				index.byAt.delete(previous.at);
+			}
+			index.blocked.delete(key);
+		}
+		this.#indexTombstone(index, key, at);
+	}
+
+	#pruneTombstones(replica: ScopeReplica, options?: PruneOptions): void {
 		if (!replica.tombstones.size) {
-			this.#pruneState.delete(replica);
+			this.#pruneIndex.delete(replica);
 			return;
 		}
 		let oldest = Infinity;
@@ -683,65 +765,50 @@ export class ReplicaStore {
 				oldest = Math.min(oldest, window.at);
 			}
 		}
-		let state = this.#pruneState.get(replica);
-		if (!state) {
-			let minAt = Infinity;
-			for (const tombstone of replica.tombstones.values()) {
-				if (tombstone.at < minAt) {
-					minAt = tombstone.at;
-				}
+		const index = this.#getPruneIndex(replica);
+		const isRetained = (key: string) =>
+			options?.retained ? options.retained.has(key) : this.#isRetained(replica, key);
+		while (index.heap.length && index.heap[0]! <= oldest) {
+			const at = popHeap(index.heap)!;
+			const keys = index.byAt.get(at);
+			if (!keys) {
+				continue;
 			}
-			state = { lastOldest: -1, minAt };
-			this.#pruneState.set(replica, state);
-		}
-		if (oldest < state.minAt) {
-			state.lastOldest = oldest;
-			return;
-		}
-		const isRetained = (key: string) => (retained ? retained.has(key) : this.#isRetained(replica, key));
-		const fullScan = retained !== undefined || membershipShrank || oldest > state.lastOldest;
-		state.lastOldest = oldest;
-		if (fullScan) {
-			let nextMin = Infinity;
-			for (const [key, tombstone] of replica.tombstones) {
-				if (oldest >= tombstone.at && !isRetained(key)) {
+			index.byAt.delete(at);
+			for (const key of keys) {
+				const tombstone = replica.tombstones.get(key);
+				if (!tombstone || tombstone.at !== at) {
+					continue;
+				}
+				if (isRetained(key)) {
+					index.blocked.add(key);
+				} else {
 					replica.tombstones.delete(key);
 					replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
-				} else if (tombstone.at < nextMin) {
-					nextMin = tombstone.at;
 				}
 			}
-			if (!replica.tombstones.size) {
-				this.#pruneState.delete(replica);
-			} else {
-				state.minAt = nextMin;
-			}
-			return;
 		}
-		if (!candidates?.size) {
-			return;
-		}
-		let deletedMin = false;
-		for (const key of candidates) {
-			const tombstone = replica.tombstones.get(key);
-			if (tombstone && oldest >= tombstone.at && !isRetained(key)) {
-				replica.tombstones.delete(key);
-				replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
-				if (tombstone.at === state.minAt) {
-					deletedMin = true;
+		if (index.blocked.size && (options?.checkBlocked || options?.unretained?.size)) {
+			const targets = options.checkBlocked ? [...index.blocked] : options.unretained!;
+			for (const key of targets) {
+				if (!index.blocked.has(key)) {
+					continue;
+				}
+				const tombstone = replica.tombstones.get(key);
+				if (!tombstone) {
+					index.blocked.delete(key);
+				} else if (oldest < tombstone.at) {
+					index.blocked.delete(key);
+					this.#indexTombstone(index, key, tombstone.at);
+				} else if (!isRetained(key)) {
+					index.blocked.delete(key);
+					replica.tombstones.delete(key);
+					replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
 				}
 			}
 		}
 		if (!replica.tombstones.size) {
-			this.#pruneState.delete(replica);
-		} else if (deletedMin) {
-			let nextMin = Infinity;
-			for (const tombstone of replica.tombstones.values()) {
-				if (tombstone.at < nextMin) {
-					nextMin = tombstone.at;
-				}
-			}
-			state.minAt = nextMin;
+			this.#pruneIndex.delete(replica);
 		}
 	}
 

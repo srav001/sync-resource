@@ -765,8 +765,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 				reqId = requestId(body);
 				const { frame, namespace } = httpRequest(route, incoming, body, reqId);
 				const result = yield* request(principal, frame, namespace);
-				offerHttpCut(kernel, subscriptions, principal, frame, result, namespace);
-				return responseJson(result);
+				return responseJson(offerHttpCut(kernel, subscriptions, principal, frame, result, namespace));
 			}),
 			(cause) => Effect.succeed(responseJson(requestError(reqId, Cause.squash(cause))))
 		);

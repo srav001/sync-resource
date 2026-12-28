@@ -28,17 +28,11 @@ import {
 	isJsonObject,
 	PROTOCOL_VERSION,
 	SseParser,
-	syncError
+	syncError,
+	UPGRADE_HELLO_MARKER,
+	UPGRADE_HELLO_PREFIX
 } from '../../src/shared/index.ts';
-import type {
-	ClientWireFrame,
-	JsonObject,
-	JsonValue,
-	ServerWireFrame,
-	SubFrame,
-	SubResultFrame,
-	WelcomeFrame
-} from '../../src/shared/index.ts';
+import type { ClientWireFrame, JsonObject, JsonValue, ServerWireFrame, SubFrame } from '../../src/shared/index.ts';
 
 // EDGE_CASE: Node resolves Solid's nonreactive SSR entry by default. Both imports must use the same real reactive entry.
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
@@ -65,14 +59,12 @@ const rowCodec = defineCodec<Row>({ decode: (input) => input, encode: (value) =>
 const paramsCodec = defineCodec<BoardParams>({ decode: (input) => input, encode: (value) => value });
 const valueCodec = defineCodec<{ readonly count: number }>({ decode: (input) => input, encode: (value) => value });
 
-function deferred<T = void>() {
+function gate<T = void>() {
 	let resolve!: (value: T | PromiseLike<T>) => void;
-	let reject!: (reason?: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
+	const promise = new Promise<T>((res) => {
 		resolve = res;
-		reject = rej;
 	});
-	return { promise, resolve, reject };
+	return { promise, resolve };
 }
 
 function decodeRaw(raw: string | Uint8Array): string {
@@ -131,22 +123,21 @@ function stubGlobal(key: PropertyKey, value: unknown): Disposable {
 	};
 }
 
+interface TestSocketOptions {
+	readonly onClientFrame?: (frame: ClientWireFrame) => void;
+	readonly onServerFrame?: (frame: ServerWireFrame, bytes: number) => void;
+	readonly onMessageError?: (cause: unknown) => void;
+	readonly useUpgradeHello?: boolean;
+	readonly onUrl?: (url: string) => void;
+}
+
 class TestWebSocket extends EventTarget implements ClientWebSocketLike {
 	#closed = false;
 	#session: WebSocketSession | undefined;
 	readonly #onClientFrame?: (frame: ClientWireFrame) => void;
 	readonly #onMessageError?: (cause: unknown) => void;
 
-	constructor(
-		address: string,
-		server: Pick<SyncServer<never>, 'attachWebSocket'>,
-		options?: {
-			readonly onClientFrame?: (frame: ClientWireFrame) => void;
-			readonly onServerFrame?: (frame: ServerWireFrame, bytes: number) => void;
-			readonly onMessageError?: (cause: unknown) => void;
-			readonly useUpgradeHello?: boolean;
-		}
-	) {
+	constructor(address: string, server: Pick<SyncServer<never>, 'attachWebSocket'>, options?: TestSocketOptions) {
 		super();
 		this.#onClientFrame = options?.onClientFrame;
 		this.#onMessageError = options?.onMessageError;
@@ -214,16 +205,7 @@ class TestWebSocket extends EventTarget implements ClientWebSocketLike {
 	}
 }
 
-function createTestSocket(
-	server: Pick<SyncServer<never>, 'attachWebSocket'>,
-	options?: {
-		readonly onClientFrame?: (frame: ClientWireFrame) => void;
-		readonly onServerFrame?: (frame: ServerWireFrame, bytes: number) => void;
-		readonly onMessageError?: (cause: unknown) => void;
-		readonly useUpgradeHello?: boolean;
-		readonly onUrl?: (url: string) => void;
-	}
-) {
+function createTestSocket(server: Pick<SyncServer<never>, 'attachWebSocket'>, options?: TestSocketOptions) {
 	return (address: string): ClientWebSocketLike => {
 		options?.onUrl?.(address);
 		return new TestWebSocket(address, server, options);
@@ -265,50 +247,12 @@ function recordingHttpTransport(
 	});
 }
 
-function capturingTransport(maxFrameBytes: number, sentChunks: ClientWireFrame[][]): SyncTransport {
-	return {
-		kind: 'httpSse',
-		connectStream(hello, handlers) {
-			queueMicrotask(() => {
-				handlers.onOpen();
-				handlers.onLine(
-					encodeWireFrame({
-						t: 'welcome',
-						v: PROTOCOL_VERSION,
-						contractVersion: hello.contractVersion,
-						sessionId: 's1',
-						term: hello.term,
-						sessionGen: hello.sessionGen ?? 1,
-						maxFrameBytes,
-						heartbeatMs: 30000,
-						defaultCredit: 64
-					})
-				);
-			});
-			return {
-				async sendControl(frames) {
-					sentChunks.push([...frames]);
-					return [];
-				},
-				close() {}
-			};
-		},
-		async snapshot() {
-			return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
-		},
-		async action() {
-			return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
-		},
-		async jobStatus() {
-			return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
-		}
-	};
-}
-
 function countingCache(
 	inner: CacheAdapter = memoryCacheAdapter(),
 	hooks?: {
 		readonly beforeSave?: (key: string, record: CachedWindowRecord, callIndex: number) => Promise<void> | void;
+		readonly afterSave?: (key: string, record: CachedWindowRecord, callIndex: number, accepted: boolean) => void;
+		readonly onRevokeScope?: () => void;
 	}
 ) {
 	let attempted = 0;
@@ -320,9 +264,14 @@ function countingCache(
 		load: (key) => inner.load(key),
 		delete: (key) => inner.delete(key),
 		clearAll: () => inner.clearAll(),
-		...(inner.readForOpen ? { readForOpen: (key, identity) => inner.readForOpen!(key, identity) } : {}),
-		...(inner.fence ? { fence: (key, fence) => inner.fence!(key, fence) } : {}),
-		...(inner.revokeScope ? { revokeScope: (fence) => inner.revokeScope!(fence) } : {}),
+		readForOpen: inner.readForOpen?.bind(inner),
+		fence: inner.fence?.bind(inner),
+		revokeScope: inner.revokeScope
+			? async (fence) => {
+					await inner.revokeScope?.(fence);
+					hooks?.onRevokeScope?.();
+				}
+			: undefined,
 		async saveAtomic(key, record, expectedVersion, permit) {
 			const callIndex = ++attempted;
 			attemptedEntries.push({ key, checkpoint: record.checkpoint });
@@ -333,6 +282,7 @@ function countingCache(
 				keys.push(key);
 				lastTitle = readRowTitle(record.rows['r1']?.row);
 			}
+			hooks?.afterSave?.(key, record, callIndex, accepted);
 			return accepted;
 		}
 	};
@@ -383,14 +333,23 @@ function makeSimpleServer(options?: {
 	readonly maxFrameBytes?: number;
 	readonly log?: ReturnType<typeof txLog>;
 	readonly denyBoard?: string;
+	readonly denyError?: () => Error;
+	readonly attachedCount?: number;
 }) {
 	const log = options?.log ?? txLog();
 	const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'init' }]]);
+	const attachedCodec = defineCodec<{ readonly id: string }>({ decode: (input) => input, encode: (value) => value });
+	const refsFeed = collection('refs', {
+		params: paramsCodec,
+		item: attachedCodec,
+		key: (row) => row.id
+	});
 	const feed = collection('items', {
 		params: paramsCodec,
 		item: rowCodec,
 		key: (row) => row.id,
 		sort: (row) => [row.score, row.id],
+		attached: { refs: refsFeed },
 		replay: options?.replay
 	});
 	const c = contract({ items: feed });
@@ -400,15 +359,26 @@ function makeSimpleServer(options?: {
 			items: {
 				check({ params }) {
 					if (options?.denyBoard && params.board === options.denyBoard) {
-						throw syncError('Forbidden', `denied ${params.board}`);
+						throw options.denyError
+							? options.denyError()
+							: syncError('Forbidden', `denied ${params.board}`);
 					}
 				},
-				snapshot() {
+				snapshot({ after }) {
+					const attached =
+						options?.attachedCount && !after
+							? {
+									refs: Array.from({ length: options.attachedCount }, (_, i) => ({
+										id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+									}))
+								}
+							: undefined;
 					return {
 						at: log.head(principal.tenantId),
 						items: [...rows.values()],
+						attached,
 						range: {},
-						next: 'end'
+						next: after === 'page-2' ? 'end' : 'page-2'
 					};
 				}
 			}
@@ -416,7 +386,7 @@ function makeSimpleServer(options?: {
 		{
 			log,
 			authenticate: () => principal,
-			...(options?.maxFrameBytes !== undefined ? { limits: { maxFrameBytes: options.maxFrameBytes } } : {})
+			limits: options?.maxFrameBytes !== undefined ? { maxFrameBytes: options.maxFrameBytes } : undefined
 		}
 	);
 	const publish = (row: Row, board = 'b1') => {
@@ -496,9 +466,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 		it('adopts a still-pending initial refresh and falls back to gen++ re-register when it raced subResult', async () => {
 			const { c, server, publish } = makeSimpleServer();
-			const snapEntered = deferred();
-			const releaseSnap = deferred();
-			const releaseSub = deferred();
+			const snapEntered = gate();
+			const releaseSnap = gate();
+			const releaseSub = gate();
 			let holdFirstSub = true;
 			let snapshotCalls = 0;
 			const frames: ClientWireFrame[] = [];
@@ -521,16 +491,13 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				await expect.poll(() => app.$client.isConnected()).toBe(true);
 				const win = app.items({ board: 'b1' }).window();
 				try {
-					// Start refresh while initial sub is held, then hold the snapshot read open until subResult arrives.
 					const pendingRefresh = win.refresh();
 					await snapEntered.promise;
 					releaseSub.resolve();
-					// Let subResult('snapshot_required') arrive while the initial refresh is still in flight.
-					await new Promise((resolve) => setTimeout(resolve, 25));
+					await expect.poll(() => win.status()).toBe('repairing');
 					releaseSnap.resolve();
 					await pendingRefresh;
 
-					// Adopted read was reused (only 1 snapshot call) and fell back cleanly to gen++ re-register.
 					expect(snapshotCalls).toBe(1);
 					await expect.poll(() => win.status()).toBe('live');
 					const subAdds = frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : []));
@@ -616,6 +583,131 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				snap.server.dispose();
 			}
 		});
+
+		it('P1.1: falls back to gen++ register against a 3.3 server omitting cutOffered and bounds split-instance replay: false loops', async () => {
+			// Case 1: simulated 3.3 server omits cutOffered on cursor snapshot response -> falls back cleanly without ack.
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const frames: ClientWireFrame[] = [];
+				const transport = recordingHttpTransport(server, {
+					frames,
+					async onRequest(req) {
+						if (new URL(req.url).pathname.endsWith('/items') && req.method === 'POST') {
+							const upstream = await server.fetch(req);
+							const body: unknown = await upstream.json();
+							if (isJsonObject(body)) {
+								const { cutOffered: _cut, ...legacy } = body;
+								return Response.json(legacy, { status: upstream.status });
+							}
+							return upstream;
+						}
+						return undefined;
+					}
+				});
+				const app = connect(c, { transport, multiTab: false });
+				const win = app.items({ board: 'b1' }).window({ after: 'cursor-0' });
+				try {
+					await expect.poll(() => win.status()).toBe('live');
+					await expect
+						.poll(() =>
+							frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : [])).some((s) => s.gen === 2)
+						)
+						.toBe(true);
+					expect(frames.flatMap((f) => (f.t === 'ack' ? f.items : []))).toHaveLength(0);
+					await publish({ id: 'r2', score: 2, title: 'legacy-33-live' });
+					await expect.poll(() => win.row('r2')?.title).toBe('legacy-33-live');
+				} finally {
+					win.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Case 2: split HTTP snapshot & SSE servers with replay: false stop after bounded retries with Unavailable.
+			{
+				const sharedLog = txLog();
+				const sse = makeSimpleServer({ log: sharedLog, replay: false });
+				const snap = makeSimpleServer({ log: sharedLog, replay: false });
+				let snapshotCalls = 0;
+				const transport = httpSseTransport(base, {
+					fetch(input, init) {
+						const req = new Request(input, init);
+						const path = new URL(req.url).pathname;
+						if (path.endsWith('/stream') || path.endsWith('/control')) {
+							return sse.server.fetch(req);
+						}
+						snapshotCalls++;
+						return snap.server.fetch(req);
+					}
+				});
+				const app = connect(sse.c, { transport, multiTab: false });
+				const win = app.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => win.error()?._tag).toBe('Unavailable');
+					expect(win.status()).toBe('repairing');
+					expect(snapshotCalls).toBeLessThanOrEqual(2);
+				} finally {
+					win.dispose();
+					app.$client.dispose();
+					sse.server.dispose();
+					snap.server.dispose();
+				}
+			}
+		});
+
+		it.each(['httpSse', 'ws'] as const)(
+			'P2.1: extend() does not create a snapshot grant on replay: false feeds (%s)',
+			async (kind) => {
+				const { c, server, publish } = makeSimpleServer({ replay: false });
+				let snapshots = 0;
+				let extendsCount = 0;
+				const transport: SyncTransport =
+					kind === 'httpSse'
+						? recordingHttpTransport(server, {
+								async onRequest(req) {
+									if (new URL(req.url).pathname.endsWith('/items') && req.method === 'POST') {
+										const body: unknown = JSON.parse(await req.clone().text());
+										if (isJsonObject(body)) {
+											if (body.op === 'extend') {
+												extendsCount++;
+											} else {
+												snapshots++;
+											}
+										}
+									}
+								}
+							})
+						: wsTransport('ws://sync.test/ws', {
+								createWebSocket: createTestSocket(server, {
+									onClientFrame(frame) {
+										if (frame.t === 'req' && frame.op === 'snapshot') {
+											snapshots++;
+										} else if (frame.t === 'req' && frame.op === 'extend') {
+											extendsCount++;
+										}
+									}
+								})
+							});
+				const app = connect(c, { transport, multiTab: false });
+				const win = app.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => win.status()).toBe('live');
+					expect(snapshots).toBe(1);
+					await win.extend();
+					expect(extendsCount).toBe(1);
+
+					// Disconnect, advance the log while offline, then reconnect -> must fetch a fresh snapshot, not resume.
+					app.$client.reconnect();
+					await publish({ id: 'r2', score: 2, title: 'missed-while-offline' });
+					await expect.poll(() => snapshots).toBe(2);
+					await expect.poll(() => win.row('r2')?.title).toBe('missed-while-offline');
+				} finally {
+					win.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+		);
 	});
 
 	describe('Fix 2, B2 & B3: control batching, compound item splitting, and split subResult responses', () => {
@@ -653,15 +745,19 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					multiTab: false
 				});
 				const wsBoot = wsApp.items({ board: 'ws-boot' }).window();
+				let wsDisposed = false;
 				try {
 					await expect.poll(() => wsBoot.status()).toBe('live');
 					wsSent.length = 0;
 					wsBoot.dispose();
 					wsApp.$client.dispose();
+					wsDisposed = true;
 					expect(wsSent.some((f) => f.t === 'sub' && (f.remove?.length ?? 0) === 1)).toBe(true);
 				} finally {
-					wsBoot.dispose();
-					wsApp.$client.dispose();
+					if (!wsDisposed) {
+						wsBoot.dispose();
+						wsApp.$client.dispose();
+					}
 				}
 			} finally {
 				boot.dispose();
@@ -772,54 +868,17 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			const { c, server, publish } = makeSimpleServer({ maxFrameBytes: limit });
 			const controlBodies: string[] = [];
 			const controlStatuses: number[] = [];
-			let dropNextStream = false;
-			let activeStreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+			let streamOpens = 0;
 			const transport = recordingHttpTransport(server, {
 				controlBodies,
 				controlStatuses,
-				async onRequest(req) {
+				onRequest(req) {
 					if (new URL(req.url).pathname.endsWith('/stream')) {
-						const upstream = await server.fetch(req);
-						if (!upstream.body) {
-							return upstream;
-						}
-						const reader = upstream.body.getReader();
-						const body = new ReadableStream<Uint8Array>({
-							start(controller) {
-								activeStreamController = controller;
-								const pump = async () => {
-									try {
-										for (;;) {
-											const chunk = await reader.read();
-											if (chunk.done || dropNextStream) {
-												dropNextStream = false;
-												await reader.cancel();
-												controller.close();
-												return;
-											}
-											controller.enqueue(chunk.value);
-										}
-									} catch {
-										try {
-											controller.close();
-										} catch {
-											// Already closed.
-										}
-									}
-								};
-								void pump();
-							},
-							cancel() {
-								return reader.cancel();
-							}
-						});
-						return new Response(body, { status: upstream.status, headers: upstream.headers });
+						streamOpens++;
 					}
-					return undefined;
 				}
 			});
 			const app = connect(c, { transport, multiTab: false });
-			// Open 20 windows BEFORE welcome arrives -> produces one compound welcome manifest.
 			const coldWins = Array.from({ length: 20 }, (_, i) =>
 				app.items({ board: `cold-window-board-${i}` }).window()
 			);
@@ -830,27 +889,24 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					expect(byteLengthUtf8(body)).toBeLessThanOrEqual(limit);
 				}
 
-				// Keep 8 live windows and force a disconnect + reconnect.
 				for (const w of coldWins.slice(8)) {
 					w.dispose();
 				}
 				const liveWins = coldWins.slice(0, 8);
 				await expect.poll(() => server.stats().router.subscriptions).toBe(8);
 
+				const opensBefore = streamOpens;
 				controlBodies.length = 0;
 				controlStatuses.length = 0;
-				dropNextStream = true;
-				activeStreamController?.close();
+				app.$client.reconnect();
+				await publish({ id: 'r2', score: 2, title: 'post-reconnect-live' }, 'cold-window-board-7');
 
-				await expect.poll(() => app.$client.isConnected(), { timeout: 3000 }).toBe(true);
-				await expect.poll(() => server.stats().router.subscriptions, { timeout: 3000 }).toBe(8);
+				await expect.poll(() => streamOpens).toBeGreaterThan(opensBefore);
+				await expect.poll(() => liveWins[7]!.row('r2')?.title, { timeout: 3000 }).toBe('post-reconnect-live');
 				expect(controlStatuses.every((status) => status === 200)).toBe(true);
 				for (const body of controlBodies) {
 					expect(byteLengthUtf8(body)).toBeLessThanOrEqual(limit);
 				}
-
-				await publish({ id: 'r2', score: 2, title: 'post-reconnect-live' }, 'cold-window-board-7');
-				await expect.poll(() => liveWins[7]!.row('r2')?.title).toBe('post-reconnect-live');
 			} finally {
 				for (const w of coldWins) {
 					w.dispose();
@@ -860,34 +916,227 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 		});
 
-		it('B3: rejects an unsplittable oversized item with Protocol error without reconnect loops or harming siblings', async () => {
-			const sentChunks: ClientWireFrame[][] = [];
-			const { c } = makeSimpleServer();
-			const app = connect(c, { transport: capturingTransport(256, sentChunks), multiTab: false });
-			try {
-				await expect.poll(() => app.$client.isConnected()).toBe(true);
-				const okWin = app.items({ board: 'small' }).window();
-				const hugeWin = app.items({ board: 'x'.repeat(400) }).window();
+		it('P1.2: strips oversized attachedRefs on reconnect to recover via snapshot and marks unsplittable bare specs non-live', async () => {
+			// Case 1: live window with 25 UUID attachedRefs exceeds 1024-byte frame on reconnect -> falls back to bare sub + snapshot.
+			{
+				const limit = 1024;
+				const { c, server, publish } = makeSimpleServer({ maxFrameBytes: limit, attachedCount: 25 });
+				const controlBodies: string[] = [];
+				const controlStatuses: number[] = [];
+				const app = connect(c, {
+					transport: recordingHttpTransport(server, { controlBodies, controlStatuses }),
+					multiTab: false
+				});
+				const win = app.items({ board: 'attached-heavy' }).window();
 				try {
-					await expect.poll(() => hugeWin.error()?._tag).toBe('Protocol');
-					expect(app.$client.stats().lastError?._tag).toBe('Protocol');
-					expect(app.$client.stats().reconnects).toBe(0);
-					await expect
-						.poll(() => sentChunks.flat().flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : [])).length)
-						.toBe(1);
-					expect(
-						readBoardParam(
-							sentChunks.flat().flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : []))[0]!.params
-						)
-					).toBe('small');
+					await expect.poll(() => win.status()).toBe('live');
+					controlBodies.length = 0;
+					controlStatuses.length = 0;
+
+					app.$client.reconnect();
+					await publish({ id: 'r2', score: 2, title: 'recovered-attached' }, 'attached-heavy');
+					await expect.poll(() => win.row('r2')?.title, { timeout: 3000 }).toBe('recovered-attached');
+					expect(win.status()).toBe('live');
+					expect(controlStatuses.every((status) => status === 200)).toBe(true);
+					for (const body of controlBodies) {
+						expect(byteLengthUtf8(body)).toBeLessThanOrEqual(limit);
+					}
 				} finally {
-					okWin.dispose();
-					hugeWin.dispose();
+					win.dispose();
+					app.$client.dispose();
+					server.dispose();
 				}
-			} finally {
-				app.$client.dispose();
+			}
+
+			// Case 2: unsplittable bare SubAddSpec against real server transitions window out of live without harming siblings.
+			{
+				const limit = 256;
+				const { c, server, publish } = makeSimpleServer({ maxFrameBytes: limit });
+				const controlStatuses: number[] = [];
+				const app = connect(c, {
+					transport: recordingHttpTransport(server, { controlStatuses }),
+					multiTab: false
+				});
+				try {
+					await expect.poll(() => app.$client.isConnected()).toBe(true);
+					const okWin = app.items({ board: 'small' }).window();
+					const hugeWin = app.items({ board: 'x'.repeat(400) }).window();
+					try {
+						await expect.poll(() => hugeWin.error()?._tag).toBe('Protocol');
+						expect(hugeWin.status()).toBe('repairing');
+						expect(app.$client.stats().lastError?._tag).toBe('Protocol');
+						expect(app.$client.stats().reconnects).toBe(0);
+						await expect.poll(() => okWin.status()).toBe('live');
+						expect(controlStatuses.every((status) => status === 200)).toBe(true);
+						await publish({ id: 'r2', score: 2, title: 'sibling-healthy' }, 'small');
+						await expect.poll(() => okWin.row('r2')?.title).toBe('sibling-healthy');
+					} finally {
+						okWin.dispose();
+						hugeWin.dispose();
+					}
+				} finally {
+					app.$client.dispose();
+					server.dispose();
+				}
 			}
 		});
+
+		it('P1.3: allows exact maxFrameBytes WS follower actions and fails oversized follower actions immediately with rollback', async () => {
+			const limit = 1024;
+			const log = txLog();
+			const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'init' }]]);
+			const inputCodec = defineCodec<{ readonly id: string; readonly title: string }>({
+				decode: (input) => input,
+				encode: (value) => value
+			});
+			const outCodec = defineCodec<boolean>({ decode: (input) => input, encode: (value) => value });
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (row) => row.id,
+				sort: (row) => [row.score, row.id],
+				actions: (action) => ({
+					rename: action({
+						input: inputCodec,
+						output: outCodec,
+						keys: (_, input) => [input.id],
+						apply(tx, input) {
+							tx.patch(input.id, { title: input.title });
+						}
+					})
+				})
+			});
+			const c = contract({ items });
+			const server = serve(
+				c,
+				{
+					items: {
+						check() {},
+						snapshot() {
+							return {
+								at: log.head(principal.tenantId),
+								items: [...rows.values()],
+								range: {},
+								next: 'end'
+							};
+						},
+						actions: {
+							rename: {
+								check() {},
+								commit({ input, emit }) {
+									const next: Row = { id: input.id, score: 1, title: input.title };
+									rows.set(next.id, next);
+									emit.upsert(next);
+									return true;
+								}
+							}
+						}
+					}
+				},
+				{ log, authenticate: () => principal, limits: { maxFrameBytes: limit } }
+			);
+			const bus = createMemoryMultiTabBus();
+			const sentBytes: number[] = [];
+			const makeWs = (tabId: string) =>
+				connect(c, {
+					tabId,
+					transport: wsTransport('ws://sync.test/ws', {
+						createWebSocket: createTestSocket(server, {
+							onClientFrame(frame) {
+								if (frame.t === 'req' && frame.op === 'action') {
+									sentBytes.push(byteLengthUtf8(encodeWireFrame(frame)));
+								}
+							}
+						})
+					}),
+					multiTab: { port: bus.createTabPort(tabId), locks: bus.locks }
+				});
+			const leader = makeWs('lead');
+			const follower = makeWs('foll');
+			const fw = follower.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => fw.status()).toBe('live');
+				expect(leader.$client.role()).toBe('leader');
+				expect(follower.$client.role()).toBe('follower');
+
+				// First measure exact overhead with a short title so the second action hits exactly maxFrameBytes (1024).
+				await follower.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'probe' });
+				const probeBytes = sentBytes.at(-1)!;
+				// Note: reqId/mutationId lengths match ('foll.m2' vs 'foll.m1', both 1-digit indices).
+				const exactTitle = 'a'.repeat(5 + (limit - probeBytes));
+				await follower.items({ board: 'b1' }).act.rename({ id: 'r1', title: exactTitle });
+				expect(sentBytes.at(-1)).toBe(limit);
+				expect(fw.row('r1')?.title).toBe(exactTitle);
+
+				// Oversized action (> maxFrameBytes) must reject promptly with Protocol, roll back optimistic state, and clear pendingActions.
+				const oversized = follower.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'z'.repeat(1200) });
+				await expect(oversized).rejects.toMatchObject({ _tag: 'Protocol' });
+				expect(fw.row('r1')?.title).toBe(exactTitle);
+				expect(follower.$client.stats().pendingActions).toBe(0);
+			} finally {
+				fw.dispose();
+				follower.$client.dispose();
+				leader.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it.each(['httpSse', 'ws'] as const)(
+			'P1.4: bounds oversized single subResult denial errors within maxFrameBytes on %s without 502 or disconnect',
+			async (kind) => {
+				const limit = 512;
+				const { c, server, publish } = makeSimpleServer({
+					maxFrameBytes: limit,
+					denyBoard: 'denied-big',
+					denyError: () =>
+						syncError('Forbidden', `Denied: ${'z'.repeat(800)}`, {
+							details: { blob: 'd'.repeat(1000) }
+						})
+				});
+				const controlStatuses: number[] = [];
+				const subResultBytes: number[] = [];
+				const transport: SyncTransport =
+					kind === 'httpSse'
+						? recordingHttpTransport(server, { controlStatuses })
+						: wsTransport('ws://sync.test/ws', {
+								createWebSocket: createTestSocket(server, {
+									onServerFrame(frame, bytes) {
+										if (frame.t === 'subResult') {
+											subResultBytes.push(bytes);
+										}
+									}
+								})
+							});
+				const app = connect(c, { transport, multiTab: false });
+				try {
+					await expect.poll(() => app.$client.isConnected()).toBe(true);
+					const okWin = app.items({ board: 'b-ok' }).window();
+					const deniedWin = app.items({ board: 'denied-big' }).window();
+					try {
+						await expect.poll(() => deniedWin.status()).toBe('revoked');
+						expect(deniedWin.error()?._tag).toBe('Forbidden');
+						await expect.poll(() => okWin.status()).toBe('live');
+						expect(app.$client.stats().reconnects).toBe(0);
+						if (kind === 'httpSse') {
+							expect(controlStatuses.every((status) => status === 200)).toBe(true);
+						} else {
+							expect(subResultBytes.length).toBeGreaterThanOrEqual(1);
+							for (const bytes of subResultBytes) {
+								expect(bytes).toBeLessThanOrEqual(limit);
+							}
+						}
+						await publish({ id: 'r2', score: 2, title: 'sibling-after-bounded-denial' }, 'b-ok');
+						await expect.poll(() => okWin.row('r2')?.title).toBe('sibling-after-bounded-denial');
+					} finally {
+						okWin.dispose();
+						deniedWin.dispose();
+					}
+				} finally {
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+		);
 	});
 
 	describe('Fix 3, B5 & B9: Solid outer batching, observer isolation, and atomic source + lens transitions', () => {
@@ -1040,6 +1289,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				});
 			});
 
+			let rawDisposed = false;
 			try {
 				await expect.poll(() => winView.status()).toBe('live');
 				// ACK must still be drained despite the Solid effect throwing during batch flush.
@@ -1052,18 +1302,55 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				// Throwing while the Solid effect is still mounted during window disposal must still remove client & server subs.
 				throwOnDispose = true;
 				rawWin.dispose();
+				rawDisposed = true;
 				await expect.poll(() => server.stats().router.subscriptions).toBe(0);
 				expect(app.$client.stats().windows).toBe(0);
 				expect(app.$client.stats().lastError?.message).toContain('dispose render failure');
 			} finally {
 				disposeRoot();
-				rawWin.dispose();
+				if (!rawDisposed) {
+					rawWin.dispose();
+				}
 				app.$client.dispose();
 				server.dispose();
 			}
 		});
 
-		it('B9: batches source collection and optimistic pick-lens notifications atomically on apply and rollback', async () => {
+		it('P2.2: isolates throwing public subscribeRow listeners so sibling listeners still fire on delta and revocation', async () => {
+			const { c, server, publish } = makeSimpleServer();
+			const app = connect(c, {
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				multiTab: false
+			});
+			const win = app.items({ board: 'b1' }).window();
+			const seen: (string | undefined)[] = [];
+			const unsubBad = win.subscribeRow('r1', () => {
+				throw new Error('listener #1 boom');
+			});
+			const unsubGood = win.subscribeRow('r1', () => {
+				seen.push(win.row('r1')?.title);
+			});
+			try {
+				await expect.poll(() => win.status()).toBe('live');
+				seen.length = 0;
+
+				await publish({ id: 'r1', score: 2, title: 'after-bad-listener' });
+				await expect.poll(() => seen).toEqual(['after-bad-listener']);
+				expect(app.$client.stats().lastError?.message).toContain('listener #1 boom');
+
+				server.revokeScope(principal.principalId, makeScopeKey('items', { board: 'b1' }));
+				await expect.poll(() => win.status()).toBe('revoked');
+				expect(seen).toEqual(['after-bad-listener', undefined]);
+			} finally {
+				unsubBad();
+				unsubGood();
+				win.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('B9 & P2.4: batches source + pick-lens transitions atomically on rollback and successful commit (even when source delta precedes lens delta)', async () => {
 			const log = txLog();
 			const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'old' }]]);
 			const inputCodec = defineCodec<{ readonly id: string; readonly title: string }>({
@@ -1094,7 +1381,8 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				globallyUniqueKeys: true
 			});
 			const c = contract({ items, summary });
-			const gate = deferred();
+			let rejectNext = true;
+			const actionGate = gate();
 			const server = serve(
 				c,
 				{
@@ -1111,10 +1399,15 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						actions: {
 							rename: {
 								async check() {
-									await gate.promise;
-									throw syncError('Forbidden', 'rejected rename');
+									if (rejectNext) {
+										await actionGate.promise;
+										throw syncError('Forbidden', 'rejected rename');
+									}
 								},
-								commit() {
+								commit({ input, emit }) {
+									const next: Row = { id: input.id, score: 1, title: input.title };
+									rows.set(next.id, next);
+									emit.upsert(next);
 									return true;
 								}
 							}
@@ -1141,8 +1434,73 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				},
 				{ log, authenticate: () => principal }
 			);
+
+			// Part A: HTTP rollback + delayed lens delta on successful commit (source delta + receipt arrive before lens delta).
+			let delayLensDelta = false;
+			const lensDeltaHeld = gate();
+			const releaseLensDelta = gate();
 			const app = connect(c, {
-				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				transport: httpSseTransport(base, {
+					async fetch(input, init) {
+						const req = new Request(input, init);
+						const res = await server.fetch(req);
+						if (!new URL(req.url).pathname.endsWith('/stream') || !res.body) {
+							return res;
+						}
+						const reader = res.body.getReader();
+						const decoder = new TextDecoder();
+						const encoder = new TextEncoder();
+						const body = new ReadableStream<Uint8Array>({
+							start(controller) {
+								const pump = async () => {
+									try {
+										for (;;) {
+											const chunk = await reader.read();
+											if (chunk.done) {
+												controller.close();
+												return;
+											}
+											const text = decoder.decode(chunk.value, { stream: true });
+											if (delayLensDelta && text.includes('.2@')) {
+												delayLensDelta = false;
+												const events = text.split('\n\n');
+												const lensEvents: string[] = [];
+												const immediate: string[] = [];
+												for (const ev of events) {
+													if (ev.includes('.2@')) {
+														lensEvents.push(ev);
+													} else if (ev) {
+														immediate.push(ev);
+													}
+												}
+												if (immediate.length) {
+													controller.enqueue(encoder.encode(`${immediate.join('\n\n')}\n\n`));
+												}
+												lensDeltaHeld.resolve();
+												void releaseLensDelta.promise.then(() => {
+													controller.enqueue(
+														encoder.encode(`${lensEvents.join('\n\n')}\n\n`)
+													);
+												});
+												continue;
+											}
+											controller.enqueue(chunk.value);
+										}
+									} catch {
+										try {
+											controller.close();
+										} catch {
+											// Already closed.
+										}
+									}
+								};
+								void pump();
+							},
+							cancel: () => reader.cancel()
+						});
+						return new Response(body, { status: res.status, headers: res.headers });
+					}
+				}),
 				multiTab: false
 			});
 
@@ -1169,15 +1527,64 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				await expect.poll(() => sourceView.status() === 'live' && lensView.status() === 'live').toBe(true);
 				pairs.length = 0;
 
+				// 1) Rollback case
 				const pending = app.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'new' });
 				await expect.poll(() => sourceView.row('r1')()?.title).toBe('new');
-				gate.resolve();
+				actionGate.resolve();
 				await expect(pending).rejects.toMatchObject({ _tag: 'Forbidden' });
 				await expect.poll(() => sourceView.row('r1')()?.title).toBe('old');
-
 				expect(pairs).toEqual(['new/new', 'old/old']);
+
+				// 2) Successful commit where source delta + receipt settle BEFORE the lens delta arrives -> ZERO 'new/old' flicker!
+				pairs.length = 0;
+				rejectNext = false;
+				delayLensDelta = true;
+				await app.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'committed' });
+				await lensDeltaHeld.promise;
+				expect(sourceView.row('r1')()?.title).toBe('committed');
+				expect(lensView.row('r1')()?.title).toBe('committed');
+				releaseLensDelta.resolve();
+				await expect.poll(() => app.$client.stats().pendingActions).toBe(0);
+				expect(pairs.length).toBeGreaterThanOrEqual(1);
+				expect(pairs.every((pair) => pair === 'committed/committed')).toBe(true);
+
+				// 3) Successful commit over WebSocket -> also observes only atomic pair.
+				const wsApp = connect(c, {
+					transport: wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) }),
+					multiTab: false
+				});
+				const wsPairs: string[] = [];
+				let disposeWsRoot!: () => void;
+				let wsSource!: ReturnType<typeof useWindow<Row, undefined, Readonly<Record<never, never>>>>;
+				let wsLens!: SolidLensWindow<Pick<Row, 'id' | 'title'>>;
+				createRoot((dispose) => {
+					disposeWsRoot = dispose;
+					wsSource = useWindow(() => wsApp.items({ board: 'b1' }).window());
+					wsLens = useWindow(() => wsApp.summary({ board: 'b1' }).window());
+					const sSig = wsSource.row('r1');
+					const lSig = wsLens.row('r1');
+					createEffect(() => {
+						const s = sSig()?.title;
+						const l = lSig()?.title;
+						if (s !== undefined && l !== undefined) {
+							wsPairs.push(`${s}/${l}`);
+						}
+					});
+				});
+				try {
+					await expect.poll(() => wsSource.status() === 'live' && wsLens.status() === 'live').toBe(true);
+					wsPairs.length = 0;
+					await wsApp.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'ws-committed' });
+					await expect.poll(() => wsLens.row('r1')()?.title).toBe('ws-committed');
+					expect(wsPairs.length).toBeGreaterThanOrEqual(1);
+					expect(wsPairs.every((pair) => pair === 'ws-committed/ws-committed')).toBe(true);
+				} finally {
+					disposeWsRoot();
+					wsApp.$client.dispose();
+				}
 			} finally {
-				gate.resolve();
+				actionGate.resolve();
+				releaseLensDelta.resolve();
 				disposeRoot();
 				app.$client.dispose();
 				server.dispose();
@@ -1258,9 +1665,10 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				expect(sseRes.status).toBe(200);
 				const sse = createSseReader(sseRes.body!);
 				const first = await sse.next();
-				expect(first.t).toBe('welcome');
-				const welcome = first as WelcomeFrame;
-				const controlUrl = `${base}/control?sessionId=${encodeURIComponent(welcome.sessionId)}&term=${welcome.term}`;
+				if (first.t !== 'welcome') {
+					throw new Error(`Expected welcome frame, got ${first.t}`);
+				}
+				const controlUrl = `${base}/control?sessionId=${encodeURIComponent(first.sessionId)}&term=${first.term}`;
 
 				const singleRes = await runReq(
 					new Request(controlUrl, {
@@ -1296,8 +1704,10 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				);
 				expect(batchRes.status).toBe(200);
 				const next = await sse.next();
-				expect(next.t).toBe('subResult');
-				const { results } = next as SubResultFrame;
+				if (next.t !== 'subResult') {
+					throw new Error(`Expected subResult frame, got ${next.t}`);
+				}
+				const { results } = next;
 				expect(maxActive).toBe(16);
 				expect(results.map((r) => r.subId)).toEqual(add.map((s) => s.subId));
 				expect(results[7]?.status).toBe('denied');
@@ -1474,7 +1884,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			).toBeUndefined();
 		});
 
-		it('B10: avoids quadratic tombstone scans while a repairing sibling holds the watermark constant', () => {
+		it('B10 & P2.5: avoids quadratic tombstone scans when watermark is stationary and when catching up incrementally', () => {
 			const replica = new ReplicaStore();
 			replica.openWindow({
 				subId: 'live',
@@ -1497,27 +1907,47 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 			const count = 4000;
 			let seq = 0;
-			const createOps = Array.from({ length: count }, (_, i) => ({
-				op: 'upsert' as const,
-				key: `t-${i}`,
-				rev: ++seq,
-				row: { id: `t-${i}` }
-			}));
-			const removeOps = Array.from({ length: count }, (_, i) => ({
-				op: 'remove' as const,
-				key: `t-${i}`,
-				rev: ++seq
-			}));
-			replica.applyDelta('live', 1, {
-				epoch: 'e1',
-				fromExclusive: 0,
-				throughInclusive: seq,
-				ops: [...createOps, ...removeOps]
-			});
+			for (let i = 0; i < count; i++) {
+				const upsertSeq = ++seq;
+				const removeSeq = ++seq;
+				replica.applyDelta('live', 1, {
+					epoch: 'e1',
+					fromExclusive: upsertSeq - 1,
+					throughInclusive: removeSeq,
+					ops: [
+						{ op: 'upsert', key: `t-${i}`, rev: upsertSeq, row: { id: `t-${i}` } },
+						{ op: 'remove', key: `t-${i}`, rev: removeSeq }
+					]
+				});
+			}
 			const scope = replica.replicas.get('scope-1')!;
 			expect(scope.tombstones.size).toBe(count);
 
-			const t0 = performance.now();
+			let tombstoneVisits = 0;
+			const origGet = scope.tombstones.get.bind(scope.tombstones);
+			const origValues = scope.tombstones.values.bind(scope.tombstones);
+			const origEntries = scope.tombstones.entries.bind(scope.tombstones);
+			const origIter = scope.tombstones[Symbol.iterator].bind(scope.tombstones);
+			scope.tombstones.get = (key) => {
+				if (key.startsWith('t-')) {
+					tombstoneVisits++;
+				}
+				return origGet(key);
+			};
+			scope.tombstones.values = () => {
+				tombstoneVisits += scope.tombstones.size;
+				return origValues();
+			};
+			scope.tombstones.entries = () => {
+				tombstoneVisits += scope.tombstones.size;
+				return origEntries();
+			};
+			scope.tombstones[Symbol.iterator] = () => {
+				tombstoneVisits += scope.tombstones.size;
+				return origIter();
+			};
+
+			// 1) Stationary watermark: 4,000 deltas on 'live' must do 0 tombstone visits.
 			for (let i = 0; i < count; i++) {
 				replica.applyDelta('live', 1, {
 					epoch: 'e1',
@@ -1526,14 +1956,24 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					ops: [{ op: 'upsert', key: 'hot', rev: seq, row: { id: 'hot', n: i } }]
 				});
 			}
-			const elapsed = performance.now() - t0;
 			expect(scope.tombstones.size).toBe(count);
-			expect(elapsed).toBeLessThan(200);
+			expect(tombstoneVisits).toBe(0);
 
-			// Once the lagging sibling advances, all tombstones prune cleanly.
-			replica.applySnapshot('lagging', 1, { epoch: 'e1', at: seq, items: [], range: {}, next: 'end' });
+			// 2) Incremental 1-by-1 catch-up on 'lagging': O(N) total visits (<= count), NOT O(N^2) (8,002,000).
+			let lagSeq = 0;
+			for (let i = 0; i < count; i++) {
+				const nextLag = lagSeq + 2;
+				replica.applyDelta('lagging', 1, {
+					epoch: 'e1',
+					fromExclusive: lagSeq,
+					throughInclusive: nextLag,
+					ops: []
+				});
+				lagSeq = nextLag;
+			}
 			expect(scope.tombstones.size).toBe(0);
 			expect(scope.prunedThrough).toBe(count * 2);
+			expect(tombstoneVisits).toBeLessThanOrEqual(count);
 		});
 	});
 
@@ -1662,7 +2102,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 		it('coalesces a natural live delta onto a captured queued save behind a blocked write (no forced refresh)', async () => {
 			const winTarget = new EventTarget();
 			const { c, server, publish } = makeSimpleServer();
-			const firstWrite = deferred();
+			const firstWrite = gate();
 			const counted = countingCache(memoryCacheAdapter(), {
 				async beforeSave(_key, _record, callIndex) {
 					if (callIndex === 1) {
@@ -1688,10 +2128,8 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 				await publish({ id: 'r1', score: 2, title: 'v2' });
 				await expect.poll(() => win.row('r1')?.title).toBe('v2');
-				// Capture queued save v2 behind blocked Write #1.
 				winTarget.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 
-				// Natural live delta v3 arrives while Write #1 is still blocked -> must supersede captured v2!
 				await publish({ id: 'r1', score: 3, title: 'v3' });
 				await expect.poll(() => win.row('r1')?.title).toBe('v3');
 
@@ -1707,7 +2145,6 @@ describe('v3.4.0 performance and protocol fixes', () => {
 		});
 
 		it('B6: persists debounced and queued checkpoints on window disposal alone, window+client disposal, and behind blocked writes', async () => {
-			// Case 1: win.dispose() alone and win.dispose() + client.dispose()
 			for (const disposeClient of [false, true]) {
 				const { c, server, publish } = makeSimpleServer();
 				const counted = countingCache();
@@ -1718,26 +2155,34 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					multiTab: false
 				});
 				const win = app.items({ board: 'b1' }).window();
+				let disposedWin = false;
+				let disposedApp = false;
 				try {
 					await expect.poll(() => win.status()).toBe('live');
 					await expect.poll(() => counted.checkpoints()).toEqual([0]);
 					await publish({ id: 'r1', score: 2, title: 'delta-1' });
 					await expect.poll(() => win.row('r1')?.title).toBe('delta-1');
 					win.dispose();
+					disposedWin = true;
 					if (disposeClient) {
 						app.$client.dispose();
+						disposedApp = true;
 					}
 					await expect.poll(() => counted.checkpoints()).toEqual([0, 1]);
 				} finally {
-					win.dispose();
-					app.$client.dispose();
+					if (!disposedWin) {
+						win.dispose();
+					}
+					if (!disposedApp) {
+						app.$client.dispose();
+					}
 					server.dispose();
 				}
 			}
 
-			// Case 2: blocked Write #1 with already-queued lazy save + win.dispose()
+			// Case 2: blocked Write #1 with already-queued save (via visibilitychange flush) + win.dispose().
 			const { c, server, publish } = makeSimpleServer();
-			const firstWrite = deferred();
+			const firstWrite = gate();
 			const counted = countingCache(memoryCacheAdapter(), {
 				async beforeSave(_key, _record, callIndex) {
 					if (callIndex === 1) {
@@ -1745,26 +2190,41 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					}
 				}
 			});
-			const app = connect(c, {
+			const visTarget = new EventTarget();
+			let visState: DocumentVisibilityState = 'visible';
+			let app!: ReturnType<typeof connect<typeof c.feeds>>;
+			using _doc = stubGlobal('document', {
+				get visibilityState() {
+					return visState;
+				},
+				hasFocus: () => true,
+				addEventListener: visTarget.addEventListener.bind(visTarget),
+				removeEventListener: visTarget.removeEventListener.bind(visTarget)
+			});
+			app = connect(c, {
 				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
 				cache: counted.cache,
-				cacheSaveDebounceMs: 15,
+				cacheSaveDebounceMs: 5000,
 				multiTab: false
 			});
 			const win = app.items({ board: 'b1' }).window();
+			let disposedWin = false;
 			try {
 				await expect.poll(() => win.status()).toBe('live');
 				await expect.poll(() => counted.attemptedCheckpoints()).toEqual([0]);
 				await publish({ id: 'r1', score: 2, title: 'queued-before-dispose' });
 				await expect.poll(() => win.row('r1')?.title).toBe('queued-before-dispose');
-				// Wait for the 15ms debounce timer to convert scheduled -> queued (lazy) behind Write #1.
-				await new Promise((resolve) => setTimeout(resolve, 40));
+				visState = 'hidden';
+				visTarget.dispatchEvent(new Event('visibilitychange'));
 				win.dispose();
+				disposedWin = true;
 				firstWrite.resolve();
 				await expect.poll(() => counted.checkpoints()).toEqual([0, 1]);
 			} finally {
 				firstWrite.resolve();
-				win.dispose();
+				if (!disposedWin) {
+					win.dispose();
+				}
 				app.$client.dispose();
 				server.dispose();
 			}
@@ -1772,13 +2232,15 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 		it('B7: invalidates captured queued saves on scope revocation so revoked checkpoints never reach saveAtomic', async () => {
 			const { c, server, publish } = makeSimpleServer();
-			const firstWrite = deferred();
+			const firstWrite = gate();
+			const revokedDone = gate();
 			const counted = countingCache(memoryCacheAdapter(), {
 				async beforeSave(_key, _record, callIndex) {
 					if (callIndex === 1) {
 						await firstWrite.promise;
 					}
-				}
+				},
+				onRevokeScope: () => revokedDone.resolve()
 			});
 			const app = connect(c, {
 				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -1787,6 +2249,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				multiTab: false
 			});
 			const win = app.items({ board: 'b1' }).window();
+			let disposedWin = false;
 			try {
 				await expect.poll(() => win.status()).toBe('live');
 				await expect.poll(() => counted.attemptedCheckpoints()).toEqual([0]);
@@ -1794,126 +2257,323 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				await publish({ id: 'r1', score: 2, title: 'secret-delta' });
 				await expect.poll(() => win.row('r1')?.title).toBe('secret-delta');
 
-				// Capture checkpoint 1 while Write #1 holds winKey's queue, then revoke the scope before Write #1 finishes.
 				const sibling = app.items({ board: 'b1' }).window({ limit: 5 });
 				try {
 					await expect.poll(() => sibling.status()).toBe('live');
 					win.dispose();
+					disposedWin = true;
 					server.revokeScope(principal.principalId, makeScopeKey('items', { board: 'b1' }));
 					await expect.poll(() => sibling.status()).toBe('revoked');
 
 					firstWrite.resolve();
-					// Wait for eviction fence to finish after Write #1 completes.
-					await new Promise((resolve) => setTimeout(resolve, 40));
+					await revokedDone.promise;
 					expect(counted.attemptedCheckpoints(winKey)).toEqual([0]);
 				} finally {
 					sibling.dispose();
 				}
 			} finally {
 				firstWrite.resolve();
-				win.dispose();
+				if (!disposedWin) {
+					win.dispose();
+				}
 				app.$client.dispose();
 				server.dispose();
 			}
 		});
 
-		it('B8: persists follower-only windows in a shared multi-tab cache without duplicating leader or peer-follower keys', async () => {
-			const { c, server, publish } = makeSimpleServer();
-			const sharedStore = memoryCacheAdapter();
-			const leaderCount = countingCache(sharedStore);
-			const f1Count = countingCache(sharedStore);
-			const f2Count = countingCache(sharedStore);
-			const bus = createMemoryMultiTabBus();
+		it('B8 & P2.3: handles follower-only persistence, bfcache pageshow recovery, ownership transfer cancellation, and cache-incapable followers', async () => {
+			const hasBoard = (key: string, board: string) => {
+				const parsed: unknown = JSON.parse(key);
+				return (
+					Array.isArray(parsed) && typeof parsed[1] === 'string' && parsed[1].includes(`"board":"${board}"`)
+				);
+			};
+			const countB = (counter: ReturnType<typeof countingCache>) =>
+				counter.keys().filter((key) => hasBoard(key, 'B')).length;
 
-			const makeTab = (id: string, cache: CacheAdapter) =>
-				connect(c, {
-					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
-					cache,
-					cacheSaveDebounceMs: 25,
-					multiTab: { port: bus.createTabPort(id), locks: bus.locks }
-				});
+			// Part A: shared multi-tab cache with leader + 2 cache-capable followers + handoff
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const sharedStore = memoryCacheAdapter();
+				const leaderCount = countingCache(sharedStore);
+				const f1Count = countingCache(sharedStore);
+				const f2Count = countingCache(sharedStore);
+				const bus = createMemoryMultiTabBus();
 
-			const leader = makeTab('leader', leaderCount.cache);
-			const f1 = makeTab('f1', f1Count.cache);
-			const f2 = makeTab('f2', f2Count.cache);
-			const lwA = leader.items({ board: 'A' }).window();
-			const f1A = f1.items({ board: 'A' }).window();
-			const f1B = f1.items({ board: 'B' }).window();
-			const f2B = f2.items({ board: 'B' }).window();
-			try {
-				await expect
-					.poll(
-						() =>
-							lwA.status() === 'live' &&
-							f1A.status() === 'live' &&
-							f1B.status() === 'live' &&
-							f2B.status() === 'live'
-					)
-					.toBe(true);
-				expect(leader.$client.role()).toBe('leader');
-				expect(f1.$client.role()).toBe('follower');
-				expect(f2.$client.role()).toBe('follower');
+				const makeTab = (id: string, cache: CacheAdapter) =>
+					connect(c, {
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache,
+						cacheSaveDebounceMs: 25,
+						multiTab: { port: bus.createTabPort(id), locks: bus.locks }
+					});
 
-				await publish({ id: 'r1', score: 2, title: 'board-a-live' }, 'A');
-				await publish({ id: 'r1', score: 3, title: 'board-b-live' }, 'B');
-				await expect.poll(() => f1A.row('r1')?.title).toBe('board-a-live');
-				await expect.poll(() => f1B.row('r1')?.title).toBe('board-b-live');
-				await expect.poll(() => f2B.row('r1')?.title).toBe('board-b-live');
+				const leader = makeTab('leader', leaderCount.cache);
+				const f1 = makeTab('f1', f1Count.cache);
+				const f2 = makeTab('f2', f2Count.cache);
+				const lwA = leader.items({ board: 'A' }).window();
+				const f1A = f1.items({ board: 'A' }).window();
+				const f1B = f1.items({ board: 'B' }).window();
+				const f2B = f2.items({ board: 'B' }).window();
+				let f1Disposed = false;
+				let f2Disposed = false;
+				let leaderDisposed = false;
+				try {
+					await expect
+						.poll(
+							() =>
+								lwA.status() === 'live' &&
+								f1A.status() === 'live' &&
+								f1B.status() === 'live' &&
+								f2B.status() === 'live'
+						)
+						.toBe(true);
+					expect(leader.$client.role()).toBe('leader');
+					expect(f1.$client.role()).toBe('follower');
+					expect(f2.$client.role()).toBe('follower');
 
-				const hasBoard = (key: string, board: string) => {
-					const parsed: unknown = JSON.parse(key);
-					return (
-						Array.isArray(parsed) &&
-						typeof parsed[1] === 'string' &&
-						parsed[1].includes(`"board":"${board}"`)
-					);
-				};
-				const countB = (counter: ReturnType<typeof countingCache>) =>
-					counter.keys().filter((key) => hasBoard(key, 'B')).length;
-				// While both f1 and f2 are open on board B, wait for debounced writes and confirm strictly ONE follower writes.
-				await expect.poll(() => leaderCount.writes()).toBeGreaterThanOrEqual(2);
-				await expect.poll(() => countB(f1Count) + countB(f2Count)).toBeGreaterThanOrEqual(2);
-				expect(f1Count.keys().some((key) => hasBoard(key, 'A'))).toBe(false);
-				expect(countB(f1Count) > 0 !== countB(f2Count) > 0).toBe(true);
+					await publish({ id: 'r1', score: 2, title: 'board-a-live' }, 'A');
+					await publish({ id: 'r1', score: 3, title: 'board-b-live' }, 'B');
+					await expect.poll(() => f1A.row('r1')?.title).toBe('board-a-live');
+					await expect.poll(() => f1B.row('r1')?.title).toBe('board-b-live');
+					await expect.poll(() => f2B.row('r1')?.title).toBe('board-b-live');
 
-				// Close the current owner of board B -> the remaining follower takes over ownership for subsequent deltas.
-				const f1OwnedB = countB(f1Count) > 0;
-				if (f1OwnedB) {
-					f1A.dispose();
-					f1B.dispose();
-					f1.$client.dispose();
-				} else {
-					f2B.dispose();
-					f2.$client.dispose();
+					await expect.poll(() => leaderCount.writes()).toBeGreaterThanOrEqual(2);
+					await expect.poll(() => countB(f1Count) + countB(f2Count)).toBeGreaterThanOrEqual(2);
+					expect(f1Count.keys().some((key) => hasBoard(key, 'A'))).toBe(false);
+					expect(countB(f1Count) > 0 !== countB(f2Count) > 0).toBe(true);
+
+					const f1OwnedB = countB(f1Count) > 0;
+					if (f1OwnedB) {
+						f1A.dispose();
+						f1B.dispose();
+						f1.$client.dispose();
+						f1Disposed = true;
+					} else {
+						f2B.dispose();
+						f2.$client.dispose();
+						f2Disposed = true;
+					}
+					await publish({ id: 'r1', score: 4, title: 'board-b-handoff' }, 'B');
+					await expect.poll(() => (f1OwnedB ? f2B : f1B).row('r1')?.title).toBe('board-b-handoff');
+
+					if (!f1Disposed) {
+						f1A.dispose();
+						f1B.dispose();
+						f1.$client.dispose();
+						f1Disposed = true;
+					}
+					if (!f2Disposed) {
+						f2B.dispose();
+						f2.$client.dispose();
+						f2Disposed = true;
+					}
+					lwA.dispose();
+					leader.$client.dispose();
+					leaderDisposed = true;
+
+					const keyA = leaderCount.keys().find((key) => hasBoard(key, 'A'))!;
+					const keyB = [...f1Count.keys(), ...f2Count.keys()].find((key) => hasBoard(key, 'B'))!;
+					await expect
+						.poll(async () => readRowTitle((await sharedStore.load(keyA))?.rows['r1']?.row))
+						.toBe('board-a-live');
+					await expect
+						.poll(async () => readRowTitle((await sharedStore.load(keyB))?.rows['r1']?.row))
+						.toBe('board-b-handoff');
+				} finally {
+					if (!f1Disposed) {
+						f1A.dispose();
+						f1B.dispose();
+						f1.$client.dispose();
+					}
+					if (!f2Disposed) {
+						f2B.dispose();
+						f2.$client.dispose();
+					}
+					if (!leaderDisposed) {
+						lwA.dispose();
+						leader.$client.dispose();
+					}
+					server.dispose();
 				}
-				await publish({ id: 'r1', score: 4, title: 'board-b-handoff' }, 'B');
-				await expect.poll(() => (f1OwnedB ? f2B : f1B).row('r1')?.title).toBe('board-b-handoff');
+			}
 
-				f1A.dispose();
-				f1B.dispose();
-				f2B.dispose();
-				f1.$client.dispose();
-				f2.$client.dispose();
-				lwA.dispose();
-				leader.$client.dispose();
+			// Part B (P2.3): follower bfcache pagehide -> pageshow without leader term change keeps persisting board B.
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const bus = createMemoryMultiTabBus();
+				const leaderCount = countingCache();
+				const followerCount = countingCache();
+				const followerPage = new EventTarget();
+				const leader = connect(c, {
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: leaderCount.cache,
+					cacheSaveDebounceMs: 15,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				let follower!: ReturnType<typeof connect<typeof c.feeds>>;
+				{
+					using _add = stubGlobal('addEventListener', followerPage.addEventListener.bind(followerPage));
+					using _rem = stubGlobal('removeEventListener', followerPage.removeEventListener.bind(followerPage));
+					follower = connect(c, {
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: followerCount.cache,
+						cacheSaveDebounceMs: 15,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+				}
+				const lwA = leader.items({ board: 'A' }).window();
+				const fwB = follower.items({ board: 'B' }).window();
+				try {
+					await expect.poll(() => lwA.status() === 'live' && fwB.status() === 'live').toBe(true);
+					await expect.poll(() => followerCount.checkpoints()).toEqual([0]);
+					const termBefore = leader.$client.term();
 
-				const keyA = leaderCount.keys().find((key) => hasBoard(key, 'A'))!;
-				const keyB = [...f1Count.keys(), ...f2Count.keys()].find((key) => hasBoard(key, 'B'))!;
-				await expect
-					.poll(async () => readRowTitle((await sharedStore.load(keyA))?.rows['r1']?.row))
-					.toBe('board-a-live');
-				await expect
-					.poll(async () => readRowTitle((await sharedStore.load(keyB))?.rows['r1']?.row))
-					.toBe('board-b-handoff');
-			} finally {
-				lwA.dispose();
-				f1A.dispose();
-				f1B.dispose();
-				f2B.dispose();
-				leader.$client.dispose();
-				f1.$client.dispose();
-				f2.$client.dispose();
-				server.dispose();
+					followerPage.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+					followerPage.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+					expect(leader.$client.term()).toBe(termBefore);
+
+					await publish({ id: 'r1', score: 2, title: 'after-bfcache' }, 'B');
+					await expect.poll(() => fwB.row('r1')?.title).toBe('after-bfcache');
+					await expect.poll(() => followerCount.checkpoints()).toEqual([0, 1]);
+				} finally {
+					lwA.dispose();
+					fwB.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part C (P2.3): ownership transfer cancels queued save behind a blocked write on the old owner (no duplicate checkpoint).
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const sharedStore = memoryCacheAdapter();
+				const leaderCount = countingCache(sharedStore);
+				const firstWrite = gate();
+				const firstWriteFinished = gate();
+				const followerCount = countingCache(sharedStore, {
+					async beforeSave(_key, _record, callIndex) {
+						if (callIndex === 1) {
+							await firstWrite.promise;
+						}
+					},
+					afterSave(_key, _record, callIndex) {
+						if (callIndex === 1) {
+							firstWriteFinished.resolve();
+						}
+					}
+				});
+				const bus = createMemoryMultiTabBus();
+				const visTarget = new EventTarget();
+				let visState: DocumentVisibilityState = 'visible';
+				const leader = connect(c, {
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: leaderCount.cache,
+					cacheSaveDebounceMs: 5000,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				let follower!: ReturnType<typeof connect<typeof c.feeds>>;
+				{
+					using _doc = stubGlobal('document', {
+						get visibilityState() {
+							return visState;
+						},
+						hasFocus: () => true,
+						addEventListener: visTarget.addEventListener.bind(visTarget),
+						removeEventListener: visTarget.removeEventListener.bind(visTarget)
+					});
+					follower = connect(c, {
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: followerCount.cache,
+						cacheSaveDebounceMs: 5000,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+				}
+				const lwA = leader.items({ board: 'A' }).window();
+				const fwB = follower.items({ board: 'B' }).window();
+				let lwB: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+				try {
+					await expect.poll(() => lwA.status() === 'live' && fwB.status() === 'live').toBe(true);
+					await expect.poll(() => followerCount.attemptedCheckpoints()).toEqual([0]);
+					const keyB = followerCount.attemptedKeys()[0]!;
+
+					// Queue checkpoint 1 behind blocked Write #1 on follower.
+					await publish({ id: 'r1', score: 2, title: 'v1' }, 'B');
+					await expect.poll(() => fwB.row('r1')?.title).toBe('v1');
+					visState = 'hidden';
+					visTarget.dispatchEvent(new Event('visibilitychange'));
+
+					// Leader opens board B -> takes ownership, cancels follower's queued save, writes checkpoint 1 once.
+					lwB = leader.items({ board: 'B' }).window();
+					await expect.poll(() => lwB!.status()).toBe('live');
+					await expect.poll(() => leaderCount.attemptedCheckpoints(keyB)).toEqual([1]);
+
+					firstWrite.resolve();
+					await firstWriteFinished.promise;
+					// Allow the follower's post-write continuation microtask to settle and prove it does not attempt checkpoint 1.
+					await Promise.resolve();
+					await Promise.resolve();
+					expect(followerCount.attemptedCheckpoints(keyB)).toEqual([0]);
+					expect(readRowTitle((await sharedStore.load(keyB))?.rows['r1']?.row)).toBe('v1');
+				} finally {
+					firstWrite.resolve();
+					lwB?.dispose();
+					lwA.dispose();
+					fwB.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part D (P2.3): cache-incapable follower (even with lexicographically smaller tabId) never wins ownership over a cache-capable peer.
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const bus = createMemoryMultiTabBus();
+				const leaderCount = countingCache();
+				const cachedFollowerCount = countingCache();
+				const leader = connect(c, {
+					tabId: 'lead',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: leaderCount.cache,
+					cacheSaveDebounceMs: 15,
+					multiTab: { port: bus.createTabPort('lead'), locks: bus.locks }
+				});
+				const noCacheFollower = connect(c, {
+					tabId: 'a-nocache',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					multiTab: { port: bus.createTabPort('a-nocache'), locks: bus.locks }
+				});
+				const cachedFollower = connect(c, {
+					tabId: 'z-cached',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: cachedFollowerCount.cache,
+					cacheSaveDebounceMs: 15,
+					multiTab: { port: bus.createTabPort('z-cached'), locks: bus.locks }
+				});
+				const lwA = leader.items({ board: 'A' }).window();
+				const fNoCacheB = noCacheFollower.items({ board: 'B' }).window();
+				const fCachedB = cachedFollower.items({ board: 'B' }).window();
+				try {
+					await expect
+						.poll(
+							() =>
+								lwA.status() === 'live' && fNoCacheB.status() === 'live' && fCachedB.status() === 'live'
+						)
+						.toBe(true);
+					await expect.poll(() => cachedFollowerCount.checkpoints()).toEqual([0]);
+					await publish({ id: 'r1', score: 2, title: 'cached-peer-wins' }, 'B');
+					await expect.poll(() => cachedFollowerCount.checkpoints()).toEqual([0, 1]);
+				} finally {
+					lwA.dispose();
+					fNoCacheB.dispose();
+					fCachedB.dispose();
+					leader.$client.dispose();
+					noCacheFollower.$client.dispose();
+					cachedFollower.$client.dispose();
+					server.dispose();
+				}
 			}
 		});
 	});
@@ -1928,9 +2588,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				sort: (row) => [row.score, row.id]
 			});
 			const c = contract({ items: feed });
-			const snapGate = deferred();
-			const slowSubEntered = deferred();
-			const slowSubGate = deferred();
+			const snapGate = gate();
+			const slowSubEntered = gate();
+			const slowSubGate = gate();
 			let entered = 0;
 			const server = serve(
 				c,
@@ -2040,7 +2700,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					principalKey: 'secret-principal-key',
 					multiTab: { port: bus.createTabPort('t1'), locks: bus.locks },
 					transport: wsTransport(inputUrl, {
-						...(upgradeHello !== undefined ? { upgradeHello } : {}),
+						upgradeHello,
 						createWebSocket: createTestSocket(server, {
 							useUpgradeHello: true,
 							onUrl: (url) => {
@@ -2066,9 +2726,15 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			server.dispose();
 		});
 
-		it('B4: upgradeHello: true preserves relative/protocol-relative URLs, raw query bytes, fragments, and conflicting params', async () => {
+		it('B4 & P1.5: namespaces upgradeHello under _sr_*, preserves app params/URLs/fragments, and ignores plain WS query params', async () => {
 			const { c, server } = makeSimpleServer();
 			try {
+				// Ordinary app query params must NEVER be misinterpreted by readUpgradeHello.
+				expect(readUpgradeHello('/ws?clientId=mobile&term=summer&maxFrameBytes=4096&v=99')).toBeUndefined();
+				expect(() =>
+					readUpgradeHello(`/ws?${UPGRADE_HELLO_MARKER}=1&${UPGRADE_HELLO_PREFIX}v=${PROTOCOL_VERSION}`)
+				).toThrowError(/Expected hello/i);
+
 				const cases = [
 					{ input: '//sync.example.test/api/ws', prefix: '//sync.example.test/api/ws?', upgraded: true },
 					{ input: './ws?auth=x', prefix: './ws?auth=x&', upgraded: true },
@@ -2079,8 +2745,13 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						upgraded: true
 					},
 					{
-						input: 'ws://sync.test/ws?v=99&token=1',
-						exact: 'ws://sync.test/ws?v=99&token=1',
+						input: 'ws://sync.test/ws?v=99&clientId=mobile&term=summer&maxFrameBytes=4096',
+						prefix: 'ws://sync.test/ws?v=99&clientId=mobile&term=summer&maxFrameBytes=4096&',
+						upgraded: true
+					},
+					{
+						input: `ws://sync.test/ws?${UPGRADE_HELLO_MARKER}=1&token=1`,
+						exact: `ws://sync.test/ws?${UPGRADE_HELLO_MARKER}=1&token=1`,
 						upgraded: false
 					}
 				] as const;
@@ -2093,7 +2764,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						transport: wsTransport(item.input, {
 							upgradeHello: true,
 							createWebSocket: createTestSocket(server, {
-								useUpgradeHello: true,
+								useUpgradeHello: item.upgraded,
 								onUrl: (url) => {
 									capturedUrl = url;
 								},
@@ -2108,6 +2779,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 							expect(capturedUrl).toBe(item.exact);
 						} else {
 							expect(capturedUrl.startsWith(item.prefix)).toBe(true);
+							expect(capturedUrl).toContain(`${UPGRADE_HELLO_MARKER}=1`);
 							if ('suffix' in item) {
 								expect(capturedUrl.endsWith(item.suffix)).toBe(true);
 							}
@@ -2124,7 +2796,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 				// Echo absorption, duplicate-hello rejection, and echo racing with sync cancel
 				const upgradeHello = readUpgradeHello(
-					`/ws?v=${PROTOCOL_VERSION}&clientId=dup&contractVersion=${encodeURIComponent(c.version)}&term=1`
+					`/ws?${UPGRADE_HELLO_MARKER}=1&${UPGRADE_HELLO_PREFIX}v=${PROTOCOL_VERSION}&${UPGRADE_HELLO_PREFIX}clientId=dup&${UPGRADE_HELLO_PREFIX}contractVersion=${encodeURIComponent(c.version)}&${UPGRADE_HELLO_PREFIX}term=1`
 				)!;
 				const dupSent: ServerWireFrame[] = [];
 				const dupSession = server.attachWebSocket(
@@ -2148,7 +2820,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 
 				const raceHello = readUpgradeHello(
-					`/ws?v=${PROTOCOL_VERSION}&clientId=race&contractVersion=${encodeURIComponent(c.version)}&term=1`
+					`/ws?${UPGRADE_HELLO_MARKER}=1&${UPGRADE_HELLO_PREFIX}v=${PROTOCOL_VERSION}&${UPGRADE_HELLO_PREFIX}clientId=race&${UPGRADE_HELLO_PREFIX}contractVersion=${encodeURIComponent(c.version)}&${UPGRADE_HELLO_PREFIX}term=1`
 				)!;
 				const raceSession = server.attachWebSocket({ send() {}, close() {} }, principal, { hello: raceHello });
 				try {

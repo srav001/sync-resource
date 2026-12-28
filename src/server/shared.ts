@@ -385,6 +385,8 @@ export function* snapshotReplyPlan<Query>(
 		namespace,
 		{
 			actorId: principal.actorId,
+			principalId: principal.principalId,
+			grant: frame.op === 'snapshot',
 			sourceScopes,
 			query: frame.query
 		},

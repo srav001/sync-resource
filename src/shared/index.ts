@@ -15,6 +15,8 @@ export {
 	PROTOCOL_VERSION,
 	SSE_HEARTBEAT_BYTES,
 	SseParser,
+	UPGRADE_HELLO_MARKER,
+	UPGRADE_HELLO_PREFIX,
 	decodeClientFrame,
 	decodeDeltaBody,
 	decodeServerFrame,

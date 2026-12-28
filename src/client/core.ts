@@ -26,7 +26,7 @@ import { cacheIdentityMismatch, ClientKernel } from '../core/client-kernel.ts';
 import type { CachedWindowRecord, ClientCommand, OpenWindowSpec, SnapshotContinuation } from '../core/client-kernel.ts';
 import { TransportLeader } from '../core/leader.ts';
 import type { LeaderRole, LockAdapter } from '../core/leader.ts';
-import type { PendingMutation, RecordedPatchOp } from '../core/ledger.ts';
+import type { PendingMutation } from '../core/ledger.ts';
 import { authoritativeRow, VALUE_KEY } from '../core/replica.ts';
 import type {
 	ReplicaFeedConfig,
@@ -265,8 +265,6 @@ interface LensMutation {
 	readonly missing: ReadonlyMap<string, JsonObject>;
 }
 
-type LensPatches = ReadonlyMap<string, readonly RecordedPatchOp[]>;
-
 type EvictCommand = Extract<ClientCommand, { type: 'evictCache' }>;
 type RepairCommand = Extract<ClientCommand, { type: 'needSnapshot' }>;
 type SaveCommand = Extract<ClientCommand, { type: 'saveCache' }>;
@@ -388,17 +386,24 @@ function successful(frame: ResFrame): ResOkFrame {
 	return frame;
 }
 
+function scopeKeyFor(feedName: string, params: JsonValue): string {
+	return `${feedName}\0${stableJson(params)}`;
+}
+
+function queryKeyFor(query: JsonValue | undefined, limit: number | undefined, after: string | undefined): string {
+	return stableJson([query ?? null, limit ?? null, after ?? null]);
+}
+
+function cacheKeyFor(principal: string, scopeKey: string, queryKey: string): string {
+	return stableJson([principal, scopeKey, queryKey]);
+}
+
 function tabOf(subId: string): string {
 	return subId.split('.', 1)[0]!;
 }
 
 function relayable(frame: ClientWireFrame): frame is Extract<ClientWireFrame, { t: 'req' | 'sub' | 'ack' | 'credit' }> {
 	return frame.t === 'req' || frame.t === 'sub' || frame.t === 'ack' || frame.t === 'credit';
-}
-
-interface CoalescedControl {
-	readonly frame: ClientWireFrame;
-	readonly bytes: number;
 }
 
 type CompoundKind = 'ack' | 'credit' | 'subAdd' | 'subRemove';
@@ -410,122 +415,186 @@ const ENVELOPE_BYTES: Readonly<Record<CompoundKind, number>> = {
 	subRemove: byteLengthUtf8(encodeWireFrame({ t: 'sub', remove: [] }))
 };
 
-type ControlAccumulator =
-	| { readonly kind: 'ack'; readonly items: AckItem[]; bytes: number }
-	| { readonly kind: 'credit'; readonly items: CreditItem[]; bytes: number }
-	| { readonly kind: 'subAdd'; readonly items: SubAddSpec[]; bytes: number; readonly subIds: Set<string> }
-	| { readonly kind: 'subRemove'; readonly items: SubRemoveSpec[]; bytes: number };
+interface ControlBudgetCallbacks {
+	readonly onOversizedSub: (spec: SubAddSpec) => void;
+	readonly onOversizedFrame: (frame: ClientWireFrame) => void;
+}
 
-function buildAccumulatedFrame(acc: ControlAccumulator): ClientWireFrame {
-	switch (acc.kind) {
-		case 'ack':
-			return { t: 'ack', items: acc.items };
-		case 'credit':
-			return { t: 'credit', items: acc.items };
-		case 'subAdd':
-			return { t: 'sub', add: acc.items };
-		case 'subRemove':
-			return { t: 'sub', remove: acc.items };
+function bareSubAdd(spec: SubAddSpec): SubAddSpec | undefined {
+	if (spec.at === undefined && spec.epoch === undefined && spec.attachedRefs === undefined) {
+		return undefined;
 	}
+	const { at: _at, epoch: _epoch, attachedRefs: _attachedRefs, ...bare } = spec;
+	return bare;
 }
 
 function chunkControlFrames(
 	frames: readonly ClientWireFrame[],
 	maxBytes: number,
-	onOversized?: (subId?: string) => void
+	arrayFramed: boolean,
+	callbacks: ControlBudgetCallbacks
 ): readonly (readonly ClientWireFrame[])[] {
-	const maxItemBytes = maxBytes - 2;
-	const coalesced: CoalescedControl[] = [];
-	let active: ControlAccumulator | undefined;
+	const wrapperBytes = arrayFramed ? 2 : 0;
+	const maxFrameBytes = maxBytes - wrapperBytes;
+	const chunks: ClientWireFrame[][] = [];
+	let currentChunk: ClientWireFrame[] = [];
+	let chunkBytes = wrapperBytes;
 
-	const seal = () => {
-		if (active) {
-			coalesced.push({ frame: buildAccumulatedFrame(active), bytes: active.bytes });
-			active = undefined;
+	const emitFrame = (frame: ClientWireFrame, bytes: number) => {
+		if (!arrayFramed) {
+			currentChunk.push(frame);
+			return;
+		}
+		const nextBytes = chunkBytes + bytes + Number(currentChunk.length > 0);
+		if (currentChunk.length > 0 && nextBytes > maxBytes) {
+			chunks.push(currentChunk);
+			currentChunk = [frame];
+			chunkBytes = wrapperBytes + bytes;
+		} else {
+			currentChunk.push(frame);
+			chunkBytes = nextBytes;
 		}
 	};
 
-	function pushItems<K extends CompoundKind>(
-		kind: K,
-		items: readonly (K extends 'ack'
-			? AckItem
-			: K extends 'credit'
-				? CreditItem
-				: K extends 'subAdd'
-					? SubAddSpec
-					: SubRemoveSpec)[]
+	let active:
+		| { readonly kind: 'ack'; readonly items: AckItem[]; bytes: number }
+		| { readonly kind: 'credit'; readonly items: CreditItem[]; bytes: number }
+		| { readonly kind: 'subRemove'; readonly items: SubRemoveSpec[]; bytes: number }
+		| { readonly kind: 'subAdd'; readonly items: SubAddSpec[]; bytes: number; readonly subIds: Set<string> }
+		| undefined;
+
+	const seal = () => {
+		if (!active) {
+			return;
+		}
+		const { bytes } = active;
+		switch (active.kind) {
+			case 'ack':
+				emitFrame({ t: 'ack', items: active.items }, bytes);
+				break;
+			case 'credit':
+				emitFrame({ t: 'credit', items: active.items }, bytes);
+				break;
+			case 'subRemove':
+				emitFrame({ t: 'sub', remove: active.items }, bytes);
+				break;
+			case 'subAdd':
+				emitFrame({ t: 'sub', add: active.items }, bytes);
+				break;
+		}
+		active = undefined;
+	};
+
+	function appendSimple<T>(
+		kind: 'ack' | 'credit' | 'subRemove',
+		items: readonly T[],
+		current: () => { readonly items: T[]; bytes: number } | undefined,
+		start: (item: T, bytes: number) => void,
+		wrapSingle: (item: T) => ClientWireFrame
 	): void {
 		const envelope = ENVELOPE_BYTES[kind];
 		for (const item of items) {
 			const itemBytes = byteLengthUtf8(JSON.stringify(item));
 			const singleBytes = envelope + itemBytes;
-			if (singleBytes > maxItemBytes) {
-				onOversized?.(kind === 'subAdd' ? item.subId : undefined);
+			if (singleBytes > maxFrameBytes) {
+				callbacks.onOversizedFrame(wrapSingle(item));
 				continue;
 			}
-			const duplicateSub =
-				kind === 'subAdd' && active?.kind === 'subAdd' && active.subIds.has((item as SubAddSpec).subId);
-			if (active?.kind === kind && !duplicateSub && active.bytes + 1 + itemBytes <= maxItemBytes) {
-				(active.items as unknown[]).push(item);
-				active.bytes += 1 + itemBytes;
-				if (active.kind === 'subAdd') {
-					active.subIds.add((item as SubAddSpec).subId);
-				}
+			const existing = current();
+			if (existing && existing.bytes + 1 + itemBytes <= maxFrameBytes) {
+				existing.items.push(item);
+				existing.bytes += 1 + itemBytes;
 			} else {
 				seal();
-				active =
-					kind === 'subAdd'
-						? {
-								kind: 'subAdd',
-								items: [item as SubAddSpec],
-								bytes: singleBytes,
-								subIds: new Set([(item as SubAddSpec).subId])
-							}
-						: ({ kind, items: [item], bytes: singleBytes } as ControlAccumulator);
+				start(item, singleBytes);
+			}
+		}
+	}
+
+	function appendSubAdd(items: readonly SubAddSpec[]): void {
+		const envelope = ENVELOPE_BYTES.subAdd;
+		for (const rawItem of items) {
+			let item = rawItem;
+			let itemBytes = byteLengthUtf8(JSON.stringify(item));
+			if (envelope + itemBytes > maxFrameBytes) {
+				const bare = bareSubAdd(item);
+				if (!bare) {
+					callbacks.onOversizedSub(rawItem);
+					continue;
+				}
+				const bareBytes = byteLengthUtf8(JSON.stringify(bare));
+				if (envelope + bareBytes > maxFrameBytes) {
+					callbacks.onOversizedSub(rawItem);
+					continue;
+				}
+				item = bare;
+				itemBytes = bareBytes;
+			}
+			const singleBytes = envelope + itemBytes;
+			if (
+				active?.kind === 'subAdd' &&
+				!active.subIds.has(item.subId) &&
+				active.bytes + 1 + itemBytes <= maxFrameBytes
+			) {
+				active.items.push(item);
+				active.bytes += 1 + itemBytes;
+				active.subIds.add(item.subId);
+			} else {
+				seal();
+				active = { kind: 'subAdd', items: [item], bytes: singleBytes, subIds: new Set([item.subId]) };
 			}
 		}
 	}
 
 	for (const frame of frames) {
 		if (frame.t === 'ack') {
-			pushItems('ack', frame.items);
+			appendSimple(
+				'ack',
+				frame.items,
+				() => (active?.kind === 'ack' ? active : undefined),
+				(item, bytes) => {
+					active = { kind: 'ack', items: [item], bytes };
+				},
+				(item) => ({ t: 'ack', items: [item] })
+			);
 		} else if (frame.t === 'credit') {
-			pushItems('credit', frame.items);
+			appendSimple(
+				'credit',
+				frame.items,
+				() => (active?.kind === 'credit' ? active : undefined),
+				(item, bytes) => {
+					active = { kind: 'credit', items: [item], bytes };
+				},
+				(item) => ({ t: 'credit', items: [item] })
+			);
 		} else if (frame.t === 'sub') {
 			if (frame.remove?.length) {
-				pushItems('subRemove', frame.remove);
+				appendSimple(
+					'subRemove',
+					frame.remove,
+					() => (active?.kind === 'subRemove' ? active : undefined),
+					(item, bytes) => {
+						active = { kind: 'subRemove', items: [item], bytes };
+					},
+					(item) => ({ t: 'sub', remove: [item] })
+				);
 			}
 			if (frame.add?.length) {
-				pushItems('subAdd', frame.add);
+				appendSubAdd(frame.add);
 			}
 		} else {
 			seal();
 			const bytes = byteLengthUtf8(encodeWireFrame(frame));
-			if (bytes > maxItemBytes) {
-				onOversized?.();
+			if (bytes > maxFrameBytes) {
+				callbacks.onOversizedFrame(frame);
 				continue;
 			}
-			coalesced.push({ frame, bytes });
+			emitFrame(frame, bytes);
 		}
 	}
 	seal();
-
-	const chunks: ClientWireFrame[][] = [];
-	let current: ClientWireFrame[] = [];
-	let bytes = 2;
-	for (const entry of coalesced) {
-		const nextBytes = bytes + entry.bytes + Number(current.length > 0);
-		if (current.length > 0 && nextBytes > maxBytes) {
-			chunks.push(current);
-			current = [entry.frame];
-			bytes = 2 + entry.bytes;
-		} else {
-			current.push(entry.frame);
-			bytes = nextBytes;
-		}
-	}
-	if (current.length > 0) {
-		chunks.push(current);
+	if (currentChunk.length > 0) {
+		chunks.push(currentChunk);
 	}
 	return chunks;
 }
@@ -538,10 +607,16 @@ interface CapturedSave {
 type CacheSaveEntry =
 	| { readonly state: 'dirty'; command: SaveCommand }
 	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
-	| { readonly state: 'queued'; readonly barrier: Promise<void>; command: SaveCommand; capture?: CapturedSave };
+	| {
+			readonly state: 'queued';
+			readonly barrier: Promise<void>;
+			command: SaveCommand;
+			capture?: CapturedSave;
+			teardown: boolean;
+	  };
 
 interface CacheSchedulerDeps {
-	readonly cache?: CacheAdapter;
+	readonly cache: CacheAdapter;
 	readonly work: CacheWorkQueue;
 	readonly version: string;
 	readonly debounceMs: number;
@@ -560,22 +635,16 @@ class CacheSaveScheduler {
 	}
 
 	schedule(key: string, command: SaveCommand): void {
-		if (!this.#deps.cache) {
-			return;
-		}
 		const existing = this.#entries.get(key);
 		if (!this.#deps.isOwner(key)) {
-			if (existing?.state === 'scheduled') {
-				clearTimeout(existing.timer);
-				this.#entries.set(key, { state: 'dirty', command });
-			} else if (!existing || existing.state === 'dirty' || (existing.state === 'queued' && !existing.capture)) {
-				this.#entries.set(key, { state: 'dirty', command });
+			if (!existing || existing.state !== 'queued' || !existing.teardown) {
+				this.#demote(key, existing, command);
 			}
 			return;
 		}
 		if (command.immediate || this.#deps.debounceMs <= 0) {
-			if (existing?.state === 'scheduled') {
-				clearTimeout(existing.timer);
+			if (existing) {
+				this.#clearTimer(existing);
 			}
 			this.#enqueue(key, command);
 			return;
@@ -584,6 +653,7 @@ class CacheSaveScheduler {
 			if (existing.barrier === this.#deps.work.barrier) {
 				existing.command = command;
 				existing.capture = undefined;
+				existing.teardown = false;
 				return;
 			}
 			this.#entries.delete(key);
@@ -609,24 +679,24 @@ class CacheSaveScheduler {
 		if (!existing) {
 			return;
 		}
-		if (owned && existing.state === 'dirty') {
-			this.schedule(key, { ...existing.command, immediate: true });
-		} else if (!owned && existing.state === 'scheduled') {
-			clearTimeout(existing.timer);
-			this.#entries.set(key, { state: 'dirty', command: existing.command });
+		if (owned) {
+			if (existing.state === 'dirty') {
+				this.schedule(key, { ...existing.command, immediate: true });
+			}
+		} else if (existing.state === 'scheduled' || (existing.state === 'queued' && !existing.teardown)) {
+			this.#demote(key, existing, existing.command);
 		}
 	}
 
-	captureSub(subId: string): void {
-		for (const [key, entry] of this.#entries) {
-			if (entry.command.subId !== subId) {
-				continue;
-			}
-			if (entry.state === 'dirty') {
-				this.#entries.delete(key);
-			} else {
-				this.#flushEntry(key, entry, true);
-			}
+	captureKey(key: string, subId: string): void {
+		const entry = this.#entries.get(key);
+		if (!entry || entry.command.subId !== subId) {
+			return;
+		}
+		if (entry.state === 'dirty') {
+			this.#entries.delete(key);
+		} else {
+			this.#flushEntry(key, entry, true);
 		}
 	}
 
@@ -645,18 +715,25 @@ class CacheSaveScheduler {
 				(entry.command.accessGen < accessGen ||
 					(retiredEpoch !== undefined && entry.command.epoch === retiredEpoch))
 			) {
-				this.#cancel(key, entry);
+				this.#clearTimer(entry);
+				this.#entries.delete(key);
 			} else if (entry.state === 'scheduled') {
 				this.#flushEntry(key, entry, false);
 			}
 		}
 	}
 
-	#cancel(key: string, entry: CacheSaveEntry): void {
+	#clearTimer(entry: CacheSaveEntry): void {
 		if (entry.state === 'scheduled') {
 			clearTimeout(entry.timer);
 		}
-		this.#entries.delete(key);
+	}
+
+	#demote(key: string, entry: CacheSaveEntry | undefined, command: SaveCommand): void {
+		if (entry) {
+			this.#clearTimer(entry);
+		}
+		this.#entries.set(key, { state: 'dirty', command });
 	}
 
 	#flushEntry(key: string, entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>, captureNow: boolean): void {
@@ -668,7 +745,7 @@ class CacheSaveScheduler {
 			}
 			const capture = this.#deps.capture(entry.command);
 			if (capture) {
-				this.#enqueue(key, entry.command, capture);
+				this.#enqueue(key, entry.command, capture, true);
 			} else {
 				this.#entries.delete(key);
 			}
@@ -678,29 +755,28 @@ class CacheSaveScheduler {
 			const capture = this.#deps.capture(entry.command);
 			if (capture) {
 				entry.capture = capture;
+				entry.teardown = true;
 			} else {
 				this.#entries.delete(key);
 			}
 		}
 	}
 
-	#enqueue(key: string, command: SaveCommand, capture?: CapturedSave): void {
-		const cache = this.#deps.cache;
-		if (!cache) {
-			return;
-		}
+	#enqueue(key: string, command: SaveCommand, capture?: CapturedSave, teardown = false): void {
 		const barrier = this.#deps.work.barrier;
 		const existing = this.#entries.get(key);
 		if (existing?.state === 'queued' && existing.barrier === barrier) {
 			existing.command = command;
 			existing.capture = capture;
+			existing.teardown = teardown;
 			return;
 		}
 		const queued: Extract<CacheSaveEntry, { readonly state: 'queued' }> = {
 			state: 'queued',
 			barrier,
 			command,
-			capture
+			capture,
+			teardown
 		};
 		this.#entries.set(key, queued);
 		this.#deps.work
@@ -708,24 +784,32 @@ class CacheSaveScheduler {
 				if (this.#entries.get(key) !== queued) {
 					return;
 				}
-				this.#entries.delete(key);
 				const latest = queued.command;
+				if (!queued.teardown && !this.#deps.isOwner(key)) {
+					this.#entries.set(key, { state: 'dirty', command: latest });
+					return;
+				}
+				this.#entries.delete(key);
 				if (!this.#deps.isCurrent(latest)) {
 					return;
 				}
 				const resolved = queued.capture ?? this.#deps.capture(latest);
 				if (resolved) {
-					await cache.saveAtomic(key, resolved.record, this.#deps.version, resolved.permit);
+					await this.#deps.cache.saveAtomic(key, resolved.record, this.#deps.version, resolved.permit);
 				}
 			})
 			.catch((cause) => this.#deps.onError(cause));
 	}
 }
 
-const handleClients = new WeakMap<Listener, Client>();
+const HANDLE_BATCH = Symbol('sync-resource.handleBatch');
+
+interface BatchableHandle {
+	readonly [HANDLE_BATCH]?: (batch: (run: () => void) => void) => void;
+}
 
 export function setHandleBatch(handle: EventsHandle, batch: (run: () => void) => void): void {
-	handleClients.get(handle.dispose)?.setBatch(batch);
+	(handle as BatchableHandle)[HANDLE_BATCH]?.(batch);
 }
 
 class Task<T> {
@@ -782,7 +866,6 @@ class Client {
 	readonly #remote: ResponseWaiters;
 	readonly #lensMutations = new Map<string, LensMutation>();
 	readonly #lensListeners = new Set<Listener>();
-	readonly #lensPatches = new Map<string, LensPatches>();
 	#lensRevision = 0;
 	readonly #pickSources: ReadonlySet<string>;
 	readonly #wrapDomainErrors: boolean;
@@ -792,6 +875,7 @@ class Client {
 		string,
 		{ readonly spec: SubAddSpec; readonly cacheKey?: string; live: boolean }
 	>();
+	readonly #keyMembers = new Map<string, Set<string>>();
 	readonly #publishedOwners = new Map<string, string>();
 	readonly #ownedCacheKeys = new Set<string>();
 	readonly #windows = new Map<string, ClientWindow>();
@@ -803,9 +887,8 @@ class Client {
 	readonly #readyListeners = new Set<Listener>();
 	#actorStarted = false;
 	readonly #cacheWork = new CacheWorkQueue();
-	readonly #cacheSaves: CacheSaveScheduler;
-	#outbox: ClientWireFrame[] = [];
-	#outboxConnection?: TransportConnection;
+	readonly #cacheSaves?: CacheSaveScheduler;
+	#outbox?: { readonly connection: TransportConnection; readonly frames: ClientWireFrame[] };
 	#connection?: TransportConnection;
 	#connected = false;
 	#session = '';
@@ -847,7 +930,14 @@ class Client {
 			multi?.port ??
 			(multi && locks && globalThis.BroadcastChannel ? createBroadcastChannelPort(channelName) : undefined);
 		if (multi && port) {
-			this.#leader = new TransportLeader({ ...multi, tabId: this.#tabId, channelName, port, locks });
+			this.#leader = new TransportLeader({
+				...multi,
+				tabId: this.#tabId,
+				channelName,
+				port,
+				locks,
+				cache: options.cache !== undefined
+			});
 		}
 		this.#kernel = new ClientKernel(contract, {
 			tabId: this.#tabId,
@@ -857,19 +947,21 @@ class Client {
 			batch: options.batch,
 			onObserverError: (cause) => this.report(cause)
 		});
-		this.#cacheSaves = new CacheSaveScheduler({
-			cache: options.cache,
-			work: this.#cacheWork,
-			version: this.#version,
-			debounceMs: options.cacheSaveDebounceMs ?? 250,
-			isOwner: (key) => this.#isCacheOwner(key),
-			isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
-			capture: (command) => {
-				const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
-				return record && { record, permit: this.#windows.get(command.subId)?.cachePermit };
-			},
-			onError: (cause) => this.report(cause)
-		});
+		if (options.cache) {
+			this.#cacheSaves = new CacheSaveScheduler({
+				cache: options.cache,
+				work: this.#cacheWork,
+				version: this.#version,
+				debounceMs: options.cacheSaveDebounceMs ?? 250,
+				isOwner: (key) => this.#isCacheOwner(key),
+				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
+				capture: (command) => {
+					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
+					return record && { record, permit: this.#windows.get(command.subId)?.cachePermit };
+				},
+				onError: (cause) => this.report(cause)
+			});
+		}
 		if (this.#leader || options.cache !== undefined) {
 			globalThis.addEventListener?.('pagehide', this.#pageHide);
 		}
@@ -886,7 +978,26 @@ class Client {
 				} else {
 					this.#ownedCacheKeys.delete(key);
 				}
-				this.#cacheSaves.setOwned(key, owned);
+				this.#cacheSaves?.setOwned(key, owned);
+			});
+			this.#leader.onTabJoin((tab) => {
+				const affected: string[] = [];
+				for (const [key, members] of this.#keyMembers) {
+					for (const subId of members) {
+						if (tabOf(subId) === tab) {
+							affected.push(key);
+							break;
+						}
+					}
+				}
+				if (affected.length) {
+					this.#syncCacheOwners(affected);
+					for (const key of affected) {
+						if (this.#publishedOwners.get(key) === tab) {
+							this.#leader?.publishCacheOwner(key, tab);
+						}
+					}
+				}
 			});
 			this.#leader.onTabClose((tab) => {
 				const remove = [...this.#subscriptions.values()].flatMap(({ spec: { subId, gen } }) =>
@@ -906,20 +1017,20 @@ class Client {
 			this.#leader.onRoleChange((role, term) => {
 				const wasLeader = previousRole === 'leader' || previousRole === 'standalone';
 				const isLeader = role === 'leader' || role === 'standalone';
+				const termChanged = term !== this.#term;
 				previousRole = role;
-				if (term !== this.#term || (wasLeader && !isLeader)) {
-					this.#cacheSaves.flushAll(true);
+				this.#term = term;
+				if (termChanged || (wasLeader && !isLeader)) {
+					this.#cacheSaves?.flushAll(true);
 					this.#flushOutbox();
 				}
-				if (term !== this.#term || !isLeader) {
+				if (termChanged || wasLeader || isLeader) {
 					this.#ownedCacheKeys.clear();
 				}
-				if (term !== this.#term || (!isLeader && this.#connection)) {
+				if (termChanged || (!isLeader && this.#connection)) {
 					this.#disconnect();
 				}
-				this.#term = term;
 				if (isLeader) {
-					this.#ownedCacheKeys.clear();
 					this.#publishedOwners.clear();
 					this.#open();
 					if (!wasLeader) {
@@ -942,13 +1053,13 @@ class Client {
 		if (this.#leader && !event.persisted) {
 			return this.dispose();
 		}
-		this.#cacheSaves.flushAll(true);
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 	};
 
 	readonly #visibilityChange = () => {
 		if (globalThis.document?.visibilityState === 'hidden') {
-			this.#cacheSaves.flushAll(false);
+			this.#cacheSaves?.flushAll(false);
 		}
 	};
 
@@ -960,7 +1071,7 @@ class Client {
 		globalThis.removeEventListener?.('focus', this.notifyFocus);
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		globalThis.document?.removeEventListener('visibilitychange', this.#visibilityChange);
-		this.#cacheSaves.flushAll(true);
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 		this.#disconnect();
 		this.#readLifetime.abort();
@@ -994,7 +1105,7 @@ class Client {
 		lastError: this.#lastError
 	});
 	readonly abdicate = () => {
-		this.#cacheSaves.flushAll(true);
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 		this.#paused = true;
 		this.#disconnect();
@@ -1073,8 +1184,7 @@ class Client {
 		this.#sessionGen++;
 		this.#connected = false;
 		this.#session = '';
-		this.#outbox = [];
-		this.#outboxConnection = undefined;
+		this.#outbox = undefined;
 		this.#sessionLifetime.abort();
 		clearTimeout(this.#timer);
 		const connection = this.#connection;
@@ -1083,6 +1193,7 @@ class Client {
 		this.#kernel.disconnected();
 		this.#remote.close('Sync connection changed.');
 		this.#subscriptions.clear();
+		this.#keyMembers.clear();
 		this.#publishedOwners.clear();
 		this.#relayedReads.clear();
 	}
@@ -1119,12 +1230,9 @@ class Client {
 					leader.routeServerLine(line, { tabs: ['*'] });
 					return;
 				} else if (frame.t === 'revoked') {
-					const removed = this.#subscriptions.get(frame.subId);
-					if (removed?.spec.gen === frame.gen) {
-						this.#subscriptions.delete(frame.subId);
-						if (removed.cacheKey) {
-							this.#syncCacheOwners([removed.cacheKey]);
-						}
+					const affected = this.#untrackSub(frame.subId, frame.gen);
+					if (affected) {
+						this.#syncCacheOwners([affected]);
 					}
 					leader.routeServerLine(line, { tabs: [tabOf(frame.subId)] });
 					return;
@@ -1221,22 +1329,59 @@ class Client {
 		if (!feed || feed._kind === 'events') {
 			return undefined;
 		}
-		const scopeKey = `${spec.feed}\0${stableJson(spec.params)}`;
-		const queryKey = stableJson([spec.query ?? null, spec.window?.limit ?? null, spec.window?.after ?? null]);
-		return stableJson([this.#principal, scopeKey, queryKey]);
+		return cacheKeyFor(
+			this.#principal,
+			scopeKeyFor(spec.feed, spec.params),
+			queryKeyFor(spec.query, spec.window?.limit, spec.window?.after)
+		);
+	}
+
+	#trackSub(spec: SubAddSpec, affected: string[]): void {
+		const prior = this.#untrackSub(spec.subId);
+		if (prior) {
+			affected.push(prior);
+		}
+		const cacheKey = this.#specCacheKey(spec);
+		this.#subscriptions.set(spec.subId, { spec, cacheKey, live: false });
+		if (cacheKey) {
+			let members = this.#keyMembers.get(cacheKey);
+			if (!members) {
+				members = new Set();
+				this.#keyMembers.set(cacheKey, members);
+			}
+			members.add(spec.subId);
+			affected.push(cacheKey);
+		}
+	}
+
+	#untrackSub(subId: string, gen?: number): string | undefined {
+		const existing = this.#subscriptions.get(subId);
+		if (!existing || (gen !== undefined && existing.spec.gen !== gen)) {
+			return undefined;
+		}
+		this.#subscriptions.delete(subId);
+		const key = existing.cacheKey;
+		if (key) {
+			const members = this.#keyMembers.get(key);
+			if (members?.delete(subId) && !members.size) {
+				this.#keyMembers.delete(key);
+			}
+		}
+		return key;
 	}
 
 	#syncCacheOwners(keys: Iterable<string>): void {
-		if (!this.#leader) {
+		const leader = this.#leader;
+		if (!leader) {
 			return;
 		}
 		for (const key of new Set(keys)) {
 			let nextOwner: string | undefined;
-			for (const { spec, cacheKey } of this.#subscriptions.values()) {
-				if (cacheKey !== key) {
+			for (const subId of this.#keyMembers.get(key) ?? []) {
+				const tab = tabOf(subId);
+				if (!leader.isCacheTab(tab)) {
 					continue;
 				}
-				const tab = tabOf(spec.subId);
 				if (tab === this.#tabId) {
 					nextOwner = this.#tabId;
 					break;
@@ -1251,7 +1396,7 @@ class Client {
 				} else {
 					this.#publishedOwners.set(key, nextOwner);
 				}
-				this.#leader.publishCacheOwner(key, nextOwner);
+				leader.publishCacheOwner(key, nextOwner);
 			}
 		}
 	}
@@ -1276,53 +1421,53 @@ class Client {
 		if (this.#leader && frame.t === 'sub') {
 			const affected: string[] = [];
 			for (const { subId, gen } of frame.remove ?? []) {
-				const existing = this.#subscriptions.get(subId);
-				if (existing?.spec.gen === gen) {
-					this.#subscriptions.delete(subId);
-					if (existing.cacheKey) {
-						affected.push(existing.cacheKey);
-					}
+				const removed = this.#untrackSub(subId, gen);
+				if (removed) {
+					affected.push(removed);
 				}
 			}
 			for (const spec of frame.add ?? []) {
-				const existing = this.#subscriptions.get(spec.subId);
-				if (existing?.cacheKey) {
-					affected.push(existing.cacheKey);
-				}
-				const cacheKey = this.#specCacheKey(spec);
-				this.#subscriptions.set(spec.subId, { spec, cacheKey, live: false });
-				if (cacheKey) {
-					affected.push(cacheKey);
-				}
+				this.#trackSub(spec, affected);
 			}
 			if (affected.length) {
 				this.#syncCacheOwners(affected);
 			}
 		}
-		if (this.#outboxConnection !== connection) {
-			this.#outbox = [];
-			this.#outboxConnection = connection;
+		if (this.#outbox?.connection !== connection) {
+			this.#outbox = { connection, frames: [] };
 		}
-		if (this.#outbox.push(frame) === 1) {
+		if (this.#outbox.frames.push(frame) === 1) {
 			queueMicrotask(() => this.#flushOutbox());
 		}
 	}
 
 	#flushOutbox(): void {
-		const connection = this.#outboxConnection;
-		const frames = this.#outbox;
-		this.#outbox = [];
-		this.#outboxConnection = undefined;
-		if (!frames.length || !connection || connection !== this.#connection) {
+		const pending = this.#outbox;
+		this.#outbox = undefined;
+		if (!pending || !pending.frames.length || pending.connection !== this.#connection) {
 			return;
 		}
-		const chunks = chunkControlFrames(frames, this.#kernel.maxFrameBytes, (subId) => {
-			const error = syncError('Protocol', 'Control frame exceeds its byte limit.');
-			this.report(error);
-			if (subId) {
-				const window = this.#kernel.replica.windowsBySubId.get(subId);
-				if (window) {
-					this.#kernel.setWindowError(window, error);
+		const { connection, frames } = pending;
+		const chunks = chunkControlFrames(frames, this.#kernel.maxFrameBytes, this.#transport.kind === 'httpSse', {
+			onOversizedSub: (spec) => {
+				const error = syncError('Protocol', 'Control frame exceeds its byte limit.');
+				this.report(error);
+				if (tabOf(spec.subId) === this.#tabId) {
+					this.#kernel.failRegistration(spec.subId, error);
+				} else {
+					this.#route(
+						encodeWireFrame({
+							t: 'subResult',
+							results: [{ subId: spec.subId, gen: spec.gen, status: 'denied', error: error.toWire() }]
+						})
+					);
+				}
+			},
+			onOversizedFrame: (frame) => {
+				const error = syncError('Protocol', 'Control frame exceeds its byte limit.');
+				this.report(error);
+				if (frame.t === 'req' && frame.op !== 'cancel') {
+					this.#route(encodeWireFrame({ t: 'res', reqId: frame.reqId, ok: false, error: error.toWire() }));
 				}
 			}
 		});
@@ -1440,7 +1585,7 @@ class Client {
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
 							if (key) {
-								this.#cacheSaves.schedule(key, command);
+								this.#cacheSaves?.schedule(key, command);
 							}
 							break;
 						}
@@ -1462,11 +1607,8 @@ class Client {
 		} finally {
 			this.#draining = false;
 			if (this.#lensMutations.size) {
-				for (const [id, { mutation, missing }] of this.#lensMutations) {
-					if (
-						mutation.state === 'failed' ||
-						(mutation.state === 'settled' && !this.#awaitsLens(mutation, missing))
-					) {
+				for (const [id, { mutation }] of this.#lensMutations) {
+					if (mutation.state === 'failed' || (mutation.state === 'settled' && !this.#awaitsLens(mutation))) {
 						this.#lensMutations.delete(id);
 					}
 				}
@@ -1481,7 +1623,7 @@ class Client {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
-		this.#cacheSaves.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
+		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
 		const keys = [...(this.#cacheKeys.get(scopeKey) ?? [])];
 		const fence = { ...command, principalKey: this.#principal };
 		this.#cacheWork
@@ -1523,12 +1665,12 @@ class Client {
 	}
 
 	async openWindow(owner: ClientWindow, spec: OpenWindowSpec, events: boolean): Promise<WindowState | undefined> {
-		const scopeKey = spec.scopeKey ?? `${spec.feedName}\0${stableJson(spec.params)}`;
-		const queryKey = spec.queryKey ?? stableJson([spec.query ?? null, spec.limit ?? null, spec.after ?? null]);
+		const scopeKey = spec.scopeKey ?? scopeKeyFor(spec.feedName, spec.params);
+		const queryKey = spec.queryKey ?? queryKeyFor(spec.query, spec.limit, spec.after);
 		let record: CachedWindowRecord | undefined;
 		const cache = this.#options.cache;
 		if (!events && cache) {
-			const key = stableJson([this.#principal, scopeKey, queryKey]);
+			const key = cacheKeyFor(this.#principal, scopeKey, queryKey);
 			owner.cacheKey = key;
 			const keys = this.#cacheKeys.get(scopeKey) ?? new Set<string>();
 			keys.add(key);
@@ -1596,8 +1738,10 @@ class Client {
 		owner.onDispose(() => this.#opening.delete(owner));
 	}
 
-	closeWindow(state: WindowState): void {
-		this.#cacheSaves.captureSub(state.subId);
+	closeWindow(owner: ClientWindow, state: WindowState): void {
+		if (owner.cacheKey) {
+			this.#cacheSaves?.captureKey(owner.cacheKey, state.subId);
+		}
 		this.#windows.delete(state.subId);
 		this.#kernel.transaction(() => {
 			this.#kernel.closeWindow(state.subId);
@@ -1642,14 +1786,22 @@ class Client {
 		if (signal.aborted || state.gen !== gen || state.repairGen !== repairGen) {
 			throw syncError('Cancelled', 'Snapshot cancelled.');
 		}
-		const page = parseSnapshot(successful(response), validated);
+		const okFrame = successful(response);
+		const page = parseSnapshot(okFrame, validated);
 		if (attempt.expectedEpoch !== undefined && page.epoch !== attempt.expectedEpoch) {
 			throw syncError('Cancelled', 'Initial snapshot belongs to a different epoch.');
 		}
 		const applied = this.#kernel.transaction(() => {
 			const ok = extend
 				? this.#kernel.applyExtend(subId, gen, page)
-				: this.#kernel.applySnapshot(subId, gen, page, repairGen, attempt.continuation);
+				: this.#kernel.applySnapshot(
+						subId,
+						gen,
+						page,
+						repairGen,
+						attempt.continuation,
+						okFrame.cutOffered === true
+					);
 			this.drain();
 			return ok;
 		});
@@ -1674,7 +1826,7 @@ class Client {
 				const encoded = this.codec(feed.params).encode(params);
 				const bound = (value: JsonValue) => ({
 					wire: wireValue(value),
-					key: `${feed.name}\0${stableJson(value)}`
+					key: scopeKeyFor(feed.name, value)
 				});
 				scope = encoded instanceof Promise ? encoded.then(bound) : bound(encoded);
 			}
@@ -1824,21 +1976,16 @@ class Client {
 		} finally {
 			this.#actions.delete(mutationId);
 			const pending = this.#lensMutations.get(mutationId);
-			if (
-				pending &&
-				pending.mutation.state !== 'acked_waiting_coverage' &&
-				!this.#awaitsLens(pending.mutation, pending.missing)
-			) {
+			if (pending && pending.mutation.state !== 'acked_waiting_coverage' && !this.#awaitsLens(pending.mutation)) {
 				this.#lensMutations.delete(mutationId);
 				this.#notifyLenses();
 			}
 		}
 	}
 
-	#awaitsLens(mutation: PendingMutation, missing: ReadonlyMap<string, JsonObject>): boolean {
+	#awaitsLens(mutation: PendingMutation): boolean {
 		return (
-			missing.size > 0 &&
-			mutation.ackAt !== undefined &&
+			(this.#actions.has(mutation.mutationId) || mutation.ackAt !== undefined) &&
 			[...this.#windows.values()].some((window) => window.awaitsLens(mutation))
 		);
 	}
@@ -1848,7 +1995,6 @@ class Client {
 	}
 
 	#notifyLenses(): void {
-		this.#lensPatches.clear();
 		this.#lensRevision++;
 		this.#kernel.enqueueListeners(this.#lensListeners);
 	}
@@ -1870,40 +2016,39 @@ class Client {
 			return row;
 		}
 		const scope = sourceScope.slice(prefix + 1);
-		const identity = stableJson([lens.name, scope]);
-		let patches = this.#lensPatches.get(identity);
-		if (!patches) {
-			const groups = new Map<string, RecordedPatchOp[]>();
-			for (const op of this.#kernel.ledger.projectPickLens(scope, lens.pick)) {
-				const group = groups.get(op.key) ?? [];
-				group.push(op);
-				groups.set(op.key, group);
-			}
-			patches = groups;
-			this.#lensPatches.set(identity, patches);
-		}
-		for (const op of patches.get(key) ?? []) {
-			if (op.kind === 'put') {
-				row = op.row;
-			} else if (op.kind === 'remove') {
-				row = undefined;
-			} else if (isJsonObject(row)) {
-				row = { ...row, ...op.fields };
-			}
-		}
-		for (const { mutation, missing } of this.#lensMutations.values()) {
-			if (mutation.scopeKey === scope && mutation.state !== 'failed' && !coversMutation(window, mutation)) {
-				const fields = missing.get(key);
-				if (fields && isJsonObject(row)) {
-					const selected = Object.fromEntries(
-						lens.pick.flatMap((field) => {
+		const pick = (source: JsonValue) =>
+			Object.fromEntries(
+				isJsonObject(source)
+					? lens.pick!.flatMap((field) => {
 							const name = String(field);
-							return Object.hasOwn(fields, name) ? [[name, fields[name]!]] : [];
+							return Object.hasOwn(source, name) ? [[name, source[name]!]] : [];
 						})
-					);
+					: []
+			);
+		for (const { mutation, missing } of this.#lensMutations.values()) {
+			if (mutation.scopeKey !== scope || mutation.state === 'failed' || coversMutation(window, mutation)) {
+				continue;
+			}
+			for (const op of mutation.patchOps) {
+				if (op.key !== key) {
+					continue;
+				}
+				if (op.kind === 'put') {
+					row = pick(op.row);
+				} else if (op.kind === 'remove') {
+					row = undefined;
+				} else if (isJsonObject(row)) {
+					const selected = pick(op.fields);
 					if (Object.keys(selected).length) {
 						row = { ...row, ...selected };
 					}
+				}
+			}
+			const fields = missing.get(key);
+			if (fields && isJsonObject(row)) {
+				const selected = pick(fields);
+				if (Object.keys(selected).length) {
+					row = { ...row, ...selected };
 				}
 			}
 		}
@@ -2078,7 +2223,6 @@ class ClientWindow implements EventsHandle {
 	constructor(client: Client, spec: Awaitable<OpenWindowSpec>, events = false, lens?: AnyLensContract) {
 		this.#client = client;
 		this.#lens = lens;
-		handleClients.set(this.dispose, client);
 		this.#ready = Promise.resolve(spec)
 			.then((resolved) => {
 				this.#params = resolved.params;
@@ -2174,7 +2318,7 @@ class ClientWindow implements EventsHandle {
 		this.#subscriptions.clear();
 		this.#viewListeners.clear();
 		if (this.#state) {
-			this.#client.closeWindow(this.#state);
+			this.#client.closeWindow(this, this.#state);
 		}
 		this.#state = undefined;
 	};
@@ -2403,6 +2547,15 @@ function reader<Schema extends object>(
 	let decoded: unknown;
 	let unsubscribe: (() => void) | undefined;
 	let lastRevision: number | string | undefined;
+	const notifyAll = () => {
+		for (const listener of Array.from(listeners)) {
+			try {
+				listener();
+			} catch (cause) {
+				client.report(cause);
+			}
+		}
+	};
 	const get = () => {
 		const currentRevision = revision?.();
 		if (currentRevision !== undefined && currentRevision === lastRevision) {
@@ -2423,9 +2576,7 @@ function reader<Schema extends object>(
 							.then((result) => {
 								if (previous === next) {
 									decoded = result;
-									for (const listener of listeners) {
-										listener();
-									}
+									client.kernel.transaction(notifyAll);
 								}
 							})
 							.catch((cause) => client.report(cause));
@@ -2450,9 +2601,7 @@ function reader<Schema extends object>(
 			unsubscribe ??= subscribe(() => {
 				const before = decoded;
 				if (!Object.is(before, get()) || !changedOnly) {
-					for (const notify of listeners) {
-						notify();
-					}
+					notifyAll();
 				}
 			});
 			return () => {
@@ -2527,6 +2676,7 @@ function windowHandle(
 	});
 	const base = {
 		...disposable(window.dispose),
+		[HANDLE_BATCH]: (batch: (run: () => void) => void) => client.setBatch(batch),
 		ids: window.ids,
 		row: (id: string) => {
 			const entry = row(id);
@@ -2648,6 +2798,7 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 				);
 				return {
 					...disposable(window.dispose),
+					[HANDLE_BATCH]: (batch: (run: () => void) => void) => client.setBatch(batch),
 					value: value.get,
 					status: window.status,
 					dataState: window.dataState,

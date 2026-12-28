@@ -25,6 +25,7 @@ export interface LeaderOptions {
 	readonly channelName: string;
 	readonly port: Port;
 	readonly locks?: LockAdapter;
+	readonly cache?: boolean;
 	readonly heartbeatIntervalMs?: number;
 	readonly staleLeaderTimeoutMs?: number;
 	readonly toastLruSize?: number;
@@ -35,7 +36,7 @@ type Control =
 	| { readonly type: 'pong' | 'become_leader' | 'abdicate' | 'close' }
 	| { readonly type: 'present'; readonly eventId: string; readonly winner: string }
 	| { readonly type: 'focus'; readonly at: number }
-	| { readonly type: 'ping'; readonly wantWelcome?: boolean }
+	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
 	| { readonly type: RelayFrame['t']; readonly raw: string };
 
@@ -139,8 +140,10 @@ export class TransportLeader {
 	readonly #rawRelays = new Set<(line: string) => void>();
 	readonly #roles = new Set<(role: LeaderRole, term: number) => void>();
 	readonly #closedTabs = new Set<(tabId: string) => void>();
+	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
 	readonly #tabs = new Map<string, number>();
+	readonly #cacheTabs = new Set<string>();
 	readonly #winners = new Map<string, string>();
 	readonly #removePortListener: () => void;
 	#state: LeaderRole | 'paused' | 'disposed' = 'paused';
@@ -185,7 +188,7 @@ export class TransportLeader {
 		globalThis.addEventListener?.('pageshow', this.#onResume);
 		globalThis.document?.addEventListener('resume', this.#onResume);
 		this.#state = 'follower';
-		this.#sendControl({ type: 'ping', wantWelcome: true });
+		this.#sendControl({ type: 'ping', wantWelcome: true, cache: this.options.cache });
 		this.#elect({ ifAvailable: true });
 		this.#heartbeat = setInterval(
 			() => this.#tick(),
@@ -216,6 +219,15 @@ export class TransportLeader {
 	onTabClose(listener: (tabId: string) => void): () => void {
 		this.#closedTabs.add(listener);
 		return () => this.#closedTabs.delete(listener);
+	}
+
+	onTabJoin(listener: (tabId: string) => void): () => void {
+		this.#joinedTabs.add(listener);
+		return () => this.#joinedTabs.delete(listener);
+	}
+
+	isCacheTab(tabId: string): boolean {
+		return tabId === this.options.tabId ? Boolean(this.options.cache) : this.#cacheTabs.has(tabId);
 	}
 
 	onCacheOwner(listener: (key: string, owner?: string) => void): () => void {
@@ -428,7 +440,9 @@ export class TransportLeader {
 		if (this.#state !== 'leader' && now >= this.#leaderDeadline) {
 			this.#elect({ steal: true });
 		} else {
-			this.#sendControl({ type: this.#state === 'leader' ? 'pong' : 'ping' });
+			this.#sendControl(
+				this.#state === 'leader' ? { type: 'pong' } : { type: 'ping', cache: this.options.cache }
+			);
 		}
 	}
 
@@ -436,6 +450,7 @@ export class TransportLeader {
 		if (!this.#tabs.delete(tab)) {
 			return;
 		}
+		this.#cacheTabs.delete(tab);
 		this.#presenter.remove(tab);
 		if (this.#state === 'leader') {
 			for (const listener of this.#closedTabs) {
@@ -507,10 +522,23 @@ export class TransportLeader {
 		const first = !this.#tabs.has(tab);
 		this.#tabs.set(tab, Date.now());
 		if (type === 'ping') {
+			const hadCache = this.#cacheTabs.has(tab);
+			if (value.cache === true) {
+				this.#cacheTabs.add(tab);
+			} else if (value.cache === false) {
+				this.#cacheTabs.delete(tab);
+			}
+			const cacheChanged = this.#cacheTabs.has(tab) !== hadCache;
 			if (this.#state === 'leader') {
 				this.#sendControl({ type: 'pong' });
-				if (this.#welcome && (first || term < this.#term || value.wantWelcome === true)) {
+				const rejoined = first || term < this.#term || value.wantWelcome === true;
+				if (rejoined && this.#welcome) {
 					this.#forward(tab, this.#welcome);
+				}
+				if (rejoined || cacheChanged) {
+					for (const listener of this.#joinedTabs) {
+						listener(tab);
+					}
 				}
 			}
 			if (first && this.#focusedAt !== undefined) {
@@ -524,6 +552,9 @@ export class TransportLeader {
 					this.#elect({});
 				} else {
 					this.#watchLeader();
+					if (type === 'become_leader') {
+						this.#sendControl({ type: 'ping', cache: this.options.cache });
+					}
 				}
 			}
 		} else if (term === this.#term) {
