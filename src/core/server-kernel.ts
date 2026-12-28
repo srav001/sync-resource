@@ -454,6 +454,8 @@ class SnapshotRows {
 	}
 }
 
+let lastSnapshotSeq = 0;
+
 export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string, AnyFeed>> {
 	readonly contract: Contract<Feeds>;
 	readonly log: SyncLog;
@@ -499,7 +501,9 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	}
 
 	nextSnapshotSeq(): number {
-		return ++this.#snapshotSeq;
+		this.#snapshotSeq = Math.max(this.#snapshotSeq + 1, lastSnapshotSeq + 1, Date.now() * 1024);
+		lastSnapshotSeq = this.#snapshotSeq;
+		return this.#snapshotSeq;
 	}
 
 	retireSnapshotGrant(conn: ConnectionSlot, subId: string, cutGrant?: string): void {

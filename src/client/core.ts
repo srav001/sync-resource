@@ -631,6 +631,15 @@ function recordFingerprint(record: CachedWindowRecord): string {
 	return `${record.epoch}\0${record.checkpoint}\0${record.accessGen ?? 0}\0${json.length}\0${hash.toString(36)}`;
 }
 
+function safeRecordFingerprint(record: CachedWindowRecord, onError: (cause: unknown) => void): string | undefined {
+	try {
+		return recordFingerprint(record);
+	} catch (cause) {
+		onError(cause);
+		return undefined;
+	}
+}
+
 interface CapturedSave {
 	readonly record: CachedWindowRecord;
 	readonly permit?: CachePermit;
@@ -640,18 +649,16 @@ type QueuedSavePayload =
 	| { readonly mode: 'lazy' }
 	| { readonly mode: 'captured'; readonly capture: CapturedSave; readonly fingerprint: string };
 
-type ScheduledSaveCommand = SaveCommand & { readonly fromSnapshot?: boolean };
-
 type QueuedCacheEntry = {
 	readonly state: 'queued';
 	readonly barrier: Promise<void>;
-	command: ScheduledSaveCommand;
+	command: SaveCommand;
 	payload: QueuedSavePayload;
 };
 
 type CacheSaveEntry =
-	| { readonly state: 'dirty'; command: ScheduledSaveCommand }
-	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: ScheduledSaveCommand }
+	| { readonly state: 'dirty'; command: SaveCommand }
+	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
 	| QueuedCacheEntry;
 
 function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit): CachedWindowRecord {
@@ -666,10 +673,10 @@ function isSupersededByExisting(
 	existingFp: string | undefined,
 	record: CachedWindowRecord,
 	fingerprint: string,
-	fromSnapshot: boolean
+	hasMeta: boolean
 ): boolean {
 	if (existingFp === fingerprint) {
-		return !fromSnapshot || (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
+		return !hasMeta || (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
 	}
 	const existingGen = existing.accessGen ?? 0;
 	const recordGen = record.accessGen ?? 0;
@@ -691,6 +698,9 @@ function isSupersededByExisting(
 	if (record.ids.length > existing.ids.length) {
 		return false;
 	}
+	if (existing.next !== 'end' && record.next === 'end') {
+		return false;
+	}
 	return (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
 }
 
@@ -701,6 +711,7 @@ interface CacheSchedulerDeps {
 	readonly version: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
+	readonly hasMeta: (feedName: string) => boolean;
 	readonly observeClock: (savedAt?: number) => void;
 	readonly isCurrent: (command: SaveCommand) => boolean;
 	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
@@ -710,7 +721,7 @@ interface CacheSchedulerDeps {
 class CacheSaveScheduler {
 	readonly #entries = new Map<string, CacheSaveEntry>();
 	readonly #tracked = new Map<string, number>();
-	readonly #persisted = new Map<string, string>();
+	readonly #persisted = new Map<string, { readonly fingerprint: string; readonly savedAt: number }>();
 	readonly #activeWrites = new Map<string, number>();
 	readonly #deps: CacheSchedulerDeps;
 
@@ -722,9 +733,9 @@ class CacheSaveScheduler {
 		this.#tracked.set(key, (this.#tracked.get(key) ?? 0) + 1);
 		if (loaded !== undefined) {
 			this.#deps.observeClock(loaded.savedAt);
-			const fingerprint = this.#safeFingerprint(loaded);
+			const fingerprint = safeRecordFingerprint(loaded, this.#deps.onError);
 			if (fingerprint !== undefined) {
-				this.#persisted.set(key, fingerprint);
+				this.#persisted.set(key, { fingerprint, savedAt: loaded.savedAt ?? 0 });
 			}
 		} else if (!this.#activeWrites.has(key)) {
 			this.#persisted.delete(key);
@@ -741,7 +752,7 @@ class CacheSaveScheduler {
 		this.#cleanupIfUntracked(key);
 	}
 
-	schedule(key: string, command: ScheduledSaveCommand): void {
+	schedule(key: string, command: SaveCommand): void {
 		const existing = this.#entries.get(key);
 		if (!this.#deps.isOwner(key)) {
 			if (!existing || existing.state !== 'queued' || existing.payload.mode !== 'captured') {
@@ -785,7 +796,7 @@ class CacheSaveScheduler {
 		}
 		if (owned) {
 			if (existing.state === 'dirty') {
-				this.schedule(key, { ...existing.command, immediate: true, fromSnapshot: false });
+				this.schedule(key, { ...existing.command, immediate: true });
 			}
 		} else if (
 			existing.state === 'scheduled' ||
@@ -839,13 +850,13 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#safeFingerprint(record: CachedWindowRecord): string | undefined {
-		try {
-			return recordFingerprint(record);
-		} catch (cause) {
-			this.#deps.onError(cause);
-			return undefined;
-		}
+	#isAlreadyPersisted(key: string, fingerprint: string, record: CachedWindowRecord): boolean {
+		const persisted = this.#persisted.get(key);
+		return (
+			persisted !== undefined &&
+			persisted.fingerprint === fingerprint &&
+			(!this.#deps.hasMeta(record.feedName) || persisted.savedAt >= (record.savedAt ?? 0))
+		);
 	}
 
 	#cleanupIfUntracked(key: string): void {
@@ -860,14 +871,14 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#demote(key: string, entry: CacheSaveEntry | undefined, command: ScheduledSaveCommand): void {
+	#demote(key: string, entry: CacheSaveEntry | undefined, command: SaveCommand): void {
 		if (entry) {
 			this.#clearTimer(entry);
 		}
 		this.#entries.set(key, { state: 'dirty', command });
 	}
 
-	#replaceQueued(entry: QueuedCacheEntry, command: ScheduledSaveCommand, payload: QueuedSavePayload): boolean {
+	#replaceQueued(entry: QueuedCacheEntry, command: SaveCommand, payload: QueuedSavePayload): boolean {
 		if (entry.barrier !== this.#deps.work.barrier) {
 			return false;
 		}
@@ -890,19 +901,14 @@ class CacheSaveScheduler {
 			return;
 		}
 		const capture = this.#deps.capture(entry.command);
-		const fingerprint = capture && this.#safeFingerprint(capture.record);
+		const fingerprint = capture && safeRecordFingerprint(capture.record, this.#deps.onError);
 		if (!capture || fingerprint === undefined) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
 		}
 		const otherWrites = (this.#activeWrites.get(key) ?? 0) - (entry.state === 'queued' ? 1 : 0);
-		if (
-			!this.#deps.locks &&
-			otherWrites === 0 &&
-			!entry.command.fromSnapshot &&
-			this.#persisted.get(key) === fingerprint
-		) {
+		if (!this.#deps.locks && otherWrites === 0 && this.#isAlreadyPersisted(key, fingerprint, capture.record)) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
@@ -915,7 +921,7 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#enqueue(key: string, command: ScheduledSaveCommand, payload: QueuedSavePayload): void {
+	#enqueue(key: string, command: SaveCommand, payload: QueuedSavePayload): void {
 		const existing = this.#entries.get(key);
 		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, payload)) {
 			return;
@@ -944,7 +950,7 @@ class CacheSaveScheduler {
 			const fingerprint =
 				queued.payload.mode === 'captured'
 					? queued.payload.fingerprint
-					: this.#safeFingerprint(resolved.record);
+					: safeRecordFingerprint(resolved.record, this.#deps.onError);
 			if (fingerprint === undefined) {
 				return;
 			}
@@ -952,23 +958,23 @@ class CacheSaveScheduler {
 				const stored = await this.#deps.cache.load(key);
 				if (stored) {
 					this.#deps.observeClock(stored.savedAt);
-					const storedFp = this.#safeFingerprint(stored);
+					const storedFp = safeRecordFingerprint(stored, this.#deps.onError);
 					if (
 						isSupersededByExisting(
 							stored,
 							storedFp,
 							resolved.record,
 							fingerprint,
-							latest.fromSnapshot === true
+							this.#deps.hasMeta(resolved.record.feedName)
 						)
 					) {
 						if (storedFp !== undefined) {
-							this.#persisted.set(key, storedFp);
+							this.#persisted.set(key, { fingerprint: storedFp, savedAt: stored.savedAt ?? 0 });
 						}
 						return;
 					}
 				}
-			} else if (!latest.fromSnapshot && this.#persisted.get(key) === fingerprint) {
+			} else if (this.#isAlreadyPersisted(key, fingerprint, resolved.record)) {
 				return;
 			}
 			const accepted = await this.#deps.cache.saveAtomic(
@@ -978,7 +984,7 @@ class CacheSaveScheduler {
 				resolved.permit
 			);
 			if (accepted) {
-				this.#persisted.set(key, fingerprint);
+				this.#persisted.set(key, { fingerprint, savedAt: resolved.record.savedAt ?? 0 });
 			}
 		};
 		this.#deps.work
@@ -1081,7 +1087,7 @@ class Client {
 	readonly #publishedOwners = new Map<string, string>();
 	readonly #ownedCacheKeys = new Set<string>();
 	readonly #windowFreshness = new Map<string, number>();
-	readonly #snapshotDirty = new Set<string>();
+	readonly #windowSnapshotFp = new Map<string, string>();
 	#clock = 0;
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
@@ -1165,6 +1171,10 @@ class Client {
 				version: this.#version,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
 				isOwner: (key) => this.#isCacheOwner(key),
+				hasMeta: (feedName) => {
+					const feed = contract.feeds[feedName];
+					return feed?._kind === 'collection' && feed.meta !== undefined;
+				},
 				observeClock: (savedAt) => this.#observeClock(savedAt),
 				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
 				capture: (command) => {
@@ -1189,6 +1199,17 @@ class Client {
 		if (this.#leader) {
 			this.#leader.onLine((line) => this.#receive(line));
 			this.#leader.onSend((frame) => this.#physicalSend(frame));
+			this.#leader.onCacheFreshness((key, fp, savedAt) => {
+				this.#observeClock(savedAt);
+				for (const [subId, owner] of this.#windows) {
+					if (owner.cacheKey === key && this.#windowSnapshotFp.get(subId) === fp) {
+						const current = this.#windowFreshness.get(subId) ?? 0;
+						if (savedAt > current) {
+							this.#windowFreshness.set(subId, savedAt);
+						}
+					}
+				}
+			});
 			this.#leader.onSessionReset(() => {
 				if (this.#session) {
 					this.#disconnect(true);
@@ -1317,7 +1338,7 @@ class Client {
 		this.#cacheKeys.clear();
 		this.#ownedCacheKeys.clear();
 		this.#windowFreshness.clear();
-		this.#snapshotDirty.clear();
+		this.#windowSnapshotFp.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -1888,9 +1909,8 @@ class Client {
 							break;
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
-							const fromSnapshot = this.#snapshotDirty.delete(command.subId);
 							if (key) {
-								this.#cacheSaves?.schedule(key, fromSnapshot ? { ...command, fromSnapshot } : command);
+								this.#cacheSaves?.schedule(key, command);
 							}
 							break;
 						}
@@ -2020,6 +2040,12 @@ class Client {
 		this.#kernel.transaction(() => {
 			if (record) {
 				this.#windowFreshness.set(state.subId, record.savedAt ?? 0);
+				const fp = safeRecordFingerprint(positionCacheRecord(record, owner.cachePermit), (cause) =>
+					this.report(cause)
+				);
+				if (fp !== undefined) {
+					this.#windowSnapshotFp.set(state.subId, fp);
+				}
 				this.#kernel.hydrateFromCache(state.subId, record);
 			}
 			owner.install(state);
@@ -2046,7 +2072,7 @@ class Client {
 			this.#cacheSaves?.untrackKey(owner.cacheKey);
 		}
 		this.#windowFreshness.delete(state.subId);
-		this.#snapshotDirty.delete(state.subId);
+		this.#windowSnapshotFp.delete(state.subId);
 		this.#windows.delete(state.subId);
 		this.#kernel.transaction(() => {
 			this.#kernel.closeWindow(state.subId);
@@ -2114,8 +2140,22 @@ class Client {
 				const freshness = okFrame.snapshotSeq ?? requestSeq;
 				this.#observeClock(freshness);
 				this.#windowFreshness.set(subId, freshness);
-				this.#snapshotDirty.add(subId);
-				if (this.role() === 'leader') {
+				let announced = false;
+				const owner = this.#windows.get(subId);
+				if (owner?.cacheKey) {
+					const exported = this.#kernel.exportCacheRecord(subId, this.#principal);
+					const fp = exported
+						? safeRecordFingerprint(positionCacheRecord(exported, owner.cachePermit), (cause) =>
+								this.report(cause)
+							)
+						: undefined;
+					if (fp !== undefined) {
+						this.#windowSnapshotFp.set(subId, fp);
+						this.#leader?.announceCacheFreshness(owner.cacheKey, fp, freshness);
+						announced = true;
+					}
+				}
+				if (!announced && this.role() === 'leader') {
 					this.#leader?.broadcastClock();
 				}
 			}

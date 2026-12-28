@@ -40,6 +40,7 @@ type Control =
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
+	| { readonly type: 'cache_freshness'; readonly key: string; readonly fp: string; readonly savedAt: number }
 	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
@@ -153,6 +154,7 @@ export class TransportLeader {
 	readonly #closedTabs = new Set<(tabId: string) => void>();
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
+	readonly #cacheFreshness = new Set<(key: string, fp: string, savedAt: number) => void>();
 	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
@@ -278,6 +280,22 @@ export class TransportLeader {
 	broadcastClock(): void {
 		if (this.#locks && this.#state === 'leader' && this.#tabs.size > 0) {
 			this.#sendControl({ type: 'clock' });
+		}
+	}
+
+	onCacheFreshness(listener: (key: string, fp: string, savedAt: number) => void): () => void {
+		this.#cacheFreshness.add(listener);
+		return () => this.#cacheFreshness.delete(listener);
+	}
+
+	announceCacheFreshness(key: string, fp: string, savedAt: number): void {
+		if (
+			this.#locks &&
+			this.#state !== 'disposed' &&
+			this.#state !== 'paused' &&
+			(this.#state !== 'leader' || this.#tabs.size > 0)
+		) {
+			this.#sendControl({ type: 'cache_freshness', key, fp, savedAt });
 		}
 	}
 
@@ -592,6 +610,20 @@ export class TransportLeader {
 			this.observeClock(value.c);
 		}
 		if (type === 'clock') {
+			return;
+		}
+		if (type === 'cache_freshness') {
+			if (
+				isString(value.key) &&
+				isString(value.fp) &&
+				isFiniteNumber(value.savedAt) &&
+				Number.isSafeInteger(value.savedAt) &&
+				value.savedAt > 0
+			) {
+				for (const listener of this.#cacheFreshness) {
+					listener(value.key, value.fp, value.savedAt);
+				}
+			}
 			return;
 		}
 		if (type === 'close') {

@@ -283,16 +283,29 @@ export function snapshotRequestPlan<Read>(
 	if (!read || feed._kind === 'events') {
 		throw syncError('NotFound', 'Feed has no snapshot');
 	}
-	const snapshotSeq = kernel.nextSnapshotSeq();
+	let snapshotSeq: number | undefined;
 	return {
 		read,
 		querySchema: feed._kind === 'collection' ? feed.query : undefined,
 		lens: feed._kind === 'lens',
 		speculative: feed._kind !== 'lens' && handler.speculativeRead,
-		cut: () => kernel.log.head(principal.tenantId),
+		cut: () => {
+			snapshotSeq = kernel.nextSnapshotSeq();
+			return kernel.log.head(principal.tenantId);
+		},
 		encode: (data: RuntimeSnapshot, at: number) => snapshotPlan(feed, data, at),
 		reply: <Query>(page: Kernel.PositionedSnapshot, scopes: readonly string[] | undefined, query: Query) =>
-			snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, scopes, query, snapshotSeq)
+			snapshotReplyPlan(
+				kernel,
+				feed,
+				frame,
+				principal,
+				page,
+				namespace,
+				scopes,
+				query,
+				snapshotSeq ?? kernel.nextSnapshotSeq()
+			)
 	};
 }
 
