@@ -271,6 +271,11 @@ export function subscriptionPlan(
 	};
 }
 
+export interface SnapshotCut {
+	readonly at: number;
+	readonly snapshotSeq: number;
+}
+
 export function snapshotRequestPlan<Read>(
 	kernel: Kernel.ServerKernel,
 	feed: AnyFeed,
@@ -283,29 +288,22 @@ export function snapshotRequestPlan<Read>(
 	if (!read || feed._kind === 'events') {
 		throw syncError('NotFound', 'Feed has no snapshot');
 	}
-	let snapshotSeq: number | undefined;
 	return {
 		read,
 		querySchema: feed._kind === 'collection' ? feed.query : undefined,
 		lens: feed._kind === 'lens',
 		speculative: feed._kind !== 'lens' && handler.speculativeRead,
-		cut: () => {
-			snapshotSeq = kernel.nextSnapshotSeq();
-			return kernel.log.head(principal.tenantId);
-		},
+		cut: (): SnapshotCut => ({
+			at: kernel.log.head(principal.tenantId),
+			snapshotSeq: kernel.nextSnapshotSeq()
+		}),
 		encode: (data: RuntimeSnapshot, at: number) => snapshotPlan(feed, data, at),
-		reply: <Query>(page: Kernel.PositionedSnapshot, scopes: readonly string[] | undefined, query: Query) =>
-			snapshotReplyPlan(
-				kernel,
-				feed,
-				frame,
-				principal,
-				page,
-				namespace,
-				scopes,
-				query,
-				snapshotSeq ?? kernel.nextSnapshotSeq()
-			)
+		reply: <Query>(
+			page: Kernel.PositionedSnapshot,
+			scopes: readonly string[] | undefined,
+			query: Query,
+			cut: SnapshotCut
+		) => snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, scopes, query, cut.snapshotSeq)
 	};
 }
 

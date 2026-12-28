@@ -728,6 +728,43 @@ export class ClientKernel {
 		return { accepted: true };
 	}
 
+	windowCachePosition(
+		subId: string,
+		expected?: CacheCheckpoint
+	):
+		| {
+				readonly accessGen: number;
+				readonly epoch: string;
+				readonly checkpoint: number;
+				readonly rowCount: number;
+		  }
+		| undefined {
+		const window = this.replica.windowsBySubId.get(subId);
+		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {
+			return undefined;
+		}
+		const replica = this.replica.replicas.get(window.scopeKey);
+		const accessGen = this.scopeAccessGen(window.scopeKey);
+		if (
+			!replica ||
+			replica.epoch !== window.epoch ||
+			replica.at > window.at ||
+			(expected &&
+				(expected.subId !== subId ||
+					expected.gen !== window.gen ||
+					expected.epoch !== window.epoch ||
+					expected.accessGen !== accessGen))
+		) {
+			return undefined;
+		}
+		return {
+			accessGen,
+			epoch: window.epoch,
+			checkpoint: window.at,
+			rowCount: window.isValue ? (replica.valueRow ? 1 : 0) : window.ids.length
+		};
+	}
+
 	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
 		const window = this.replica.windowsBySubId.get(subId);
 		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {

@@ -18,11 +18,20 @@ import { connectEffect, effectClientCodecAdapter } from '../../src/client/effect
 import { useValue, useWindow } from '../../src/client/solid.ts';
 import type { SolidLensWindow } from '../../src/client/solid.ts';
 import { collection, contract, defineCodec, lens, value } from '../../src/contract/index.ts';
+import { ClientKernel } from '../../src/core/client-kernel.ts';
 import { TransportLeader } from '../../src/core/leader.ts';
 import { ReplicaStore } from '../../src/core/replica.ts';
 import { serveEffect } from '../../src/server/effect.ts';
 import type { ServerImplEffect } from '../../src/server/effect.ts';
-import { makeScopeKey, makeSourceScope, readUpgradeHello, serve, ServerKernel, txLog } from '../../src/server/index.ts';
+import {
+	makeScopeKey,
+	makeSourceScope,
+	memoryLog,
+	readUpgradeHello,
+	serve,
+	ServerKernel,
+	txLog
+} from '../../src/server/index.ts';
 import type { PrincipalContext, SyncServer, WebSocketSession } from '../../src/server/index.ts';
 import {
 	byteLengthUtf8,
@@ -308,6 +317,44 @@ function countingCache(
 		keys: () => [...keys],
 		lastAt: () => checkpoints.at(-1) ?? -1,
 		lastTitle: () => lastTitle
+	};
+}
+
+function createAsyncMultiTabBus() {
+	const baseBus = createMemoryMultiTabBus();
+	return {
+		createTabPort(tabId: string) {
+			const raw = baseBus.createTabPort(tabId);
+			return {
+				send(message: string) {
+					setTimeout(() => raw.send(message), 0);
+				},
+				onMessage(listener: (message: string) => void) {
+					return raw.onMessage((message) => {
+						setTimeout(() => listener(message), 0);
+					});
+				},
+				dispose() {
+					setTimeout(() => raw.dispose(), 0);
+				}
+			};
+		},
+		locks: {
+			request(
+				name: string,
+				options: {
+					readonly steal?: boolean;
+					readonly ifAvailable?: boolean;
+					readonly signal?: AbortSignal;
+				},
+				callback: (acquired: boolean) => Promise<void>
+			) {
+				return baseBus.locks.request(name, options, async (acquired) => {
+					await new Promise((resolve) => setTimeout(resolve, 0));
+					await callback(acquired);
+				});
+			}
+		}
 	};
 }
 
@@ -6283,56 +6330,20 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 		});
 
-		it('R5.5 (P1): allocates snapshotSeq at read boundary after slow check(), preserves 3-tab A->B->C promotion freshness, and keeps snapshotSeq monotonic across server restarts', async () => {
+		it('R5.5 #1 (P1): allocates snapshotSeq at read boundary (check/scopes, Promise & Effect, SSE & WS), orders competing handles, and avoids duplicate snapshot exports', async () => {
 			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
-			const makeAsyncBus = (asyncTransport: boolean) => {
-				const baseBus = createMemoryMultiTabBus();
-				if (!asyncTransport) {
-					return baseBus;
-				}
-				return {
-					createTabPort(tabId: string) {
-						const raw = baseBus.createTabPort(tabId);
-						return {
-							send(message: string) {
-								setTimeout(() => raw.send(message), 0);
-							},
-							onMessage(listener: (message: string) => void) {
-								return raw.onMessage((message) => {
-									setTimeout(() => listener(message), 0);
-								});
-							},
-							dispose() {
-								setTimeout(() => raw.dispose(), 0);
-							}
-						};
-					},
-					locks: {
-						request(
-							name: string,
-							options: {
-								readonly steal?: boolean;
-								readonly ifAvailable?: boolean;
-								readonly signal?: AbortSignal;
-							},
-							callback: (acquired: boolean) => Promise<void>
-						) {
-							return baseBus.locks.request(name, options, async (acquired) => {
-								await new Promise((resolve) => setTimeout(resolve, 0));
-								await callback(acquired);
-							});
-						}
-					}
-				};
-			};
+			const transportFor = (server: Pick<SyncServer<never>, 'fetch' | 'attachWebSocket'>, kind: 'sse' | 'ws') =>
+				kind === 'ws'
+					? wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) })
+					: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
 
-			// Case 1: Slow check() on Leader must NOT let Follower's earlier snapshot read get a higher snapshotSeq (both directions, SSE + WS).
-			for (const transportKind of ['sse', 'ws'] as const) {
-				for (const [staleMeta, freshMeta] of [
-					[null, undefined],
-					[undefined, null]
-				] as const) {
-					let currentMeta: JsonValue | undefined = staleMeta;
+			// Part A: Slow check() (non-speculative & speculativeRead) + lens scopes() across Promise & Effect servers, SSE & WS.
+			for (const [driver, transportKind] of [
+				['promise', 'sse'],
+				['effect', 'ws']
+			] as const) {
+				for (const speculativeRead of [false, true]) {
+					let currentMeta: JsonValue | undefined = null;
 					const items = collection('items', {
 						params: paramsCodec,
 						item: rowCodec,
@@ -6340,25 +6351,409 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						sort: (r) => [r.score, r.id],
 						meta: metaCodec
 					});
-					const c = contract({ items });
+					const summary = lens('summary', {
+						from: items,
+						params: paramsCodec,
+						pick: ['id', 'title'],
+						globallyUniqueKeys: true
+					});
+					const c = contract({ items, summary });
 					const log = txLog();
-					const leaderCheckEntered = gate();
-					const leaderCheckRelease = gate();
-					let delayNextCheck = false;
+					const checkEntered = gate();
+					const checkRelease = gate();
+					const scopesEntered = gate();
+					const scopesRelease = gate();
+					let delayCheck = false;
+					let delayScopes = false;
+					const scope = makeSourceScope(principal.tenantId, 'items', { board: 'b1' });
+					const server =
+						driver === 'promise'
+							? serve(
+									c,
+									{
+										items: {
+											speculativeRead,
+											check: async () => {
+												if (delayCheck) {
+													delayCheck = false;
+													checkEntered.resolve();
+													await checkRelease.promise;
+												}
+											},
+											snapshot: () => ({
+												at: log.head(principal.tenantId),
+												items: [{ id: '1', score: 1, title: 'one' }],
+												range: {},
+												next: 'end',
+												meta: currentMeta
+											})
+										},
+										summary: {
+											check: () => {},
+											scopes: async () => {
+												if (delayScopes) {
+													delayScopes = false;
+													scopesEntered.resolve();
+													await scopesRelease.promise;
+												}
+												return [scope];
+											},
+											snapshot: () => ({
+												at: log.head(principal.tenantId),
+												items: [
+													{
+														key: '1',
+														rev: 0,
+														sourceScope: scope,
+														row: { id: '1', title: 'one' }
+													}
+												],
+												range: {},
+												next: 'end'
+											})
+										}
+									},
+									{ log, authenticate: () => principal }
+								)
+							: Effect.runSync(
+									serveEffect(
+										c,
+										{
+											items: {
+												speculativeRead,
+												check: () =>
+													delayCheck
+														? Effect.promise(async () => {
+																delayCheck = false;
+																checkEntered.resolve();
+																await checkRelease.promise;
+															})
+														: Effect.void,
+												snapshot: () =>
+													Effect.sync(() => ({
+														at: log.head(principal.tenantId),
+														items: [{ id: '1', score: 1, title: 'one' }],
+														range: {},
+														next: 'end',
+														meta: currentMeta
+													}))
+											},
+											summary: {
+												check: () => Effect.void,
+												scopes: () =>
+													delayScopes
+														? Effect.promise(async () => {
+																delayScopes = false;
+																scopesEntered.resolve();
+																await scopesRelease.promise;
+																return [scope];
+															})
+														: Effect.succeed([scope]),
+												snapshot: () =>
+													Effect.sync(() => ({
+														at: log.head(principal.tenantId),
+														items: [
+															{
+																key: '1',
+																rev: 0,
+																sourceScope: scope,
+																row: { id: '1', title: 'one' }
+															}
+														],
+														range: {},
+														next: 'end'
+													}))
+											}
+										},
+										{ log, authenticate: () => Effect.succeed(principal) }
+									)
+								);
+					const store = memoryCacheAdapter();
+					const counted = countingCache(store);
+					const bus = createAsyncMultiTabBus();
+					const leader = connect(c, {
+						tabId: 'leader',
+						transport: transportFor(server, transportKind),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+					});
+					const follower = connect(c, {
+						tabId: 'follower',
+						transport: transportFor(server, transportKind),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+					const wL = leader.items({ board: 'b1' }).window();
+					const wF = follower.items({ board: 'b1' }).window();
+					const lL = !speculativeRead ? leader.summary({ board: 'b1' }).window() : undefined;
+					const lF = !speculativeRead ? follower.summary({ board: 'b1' }).window() : undefined;
+					try {
+						await expect.poll(() => wL.status() === 'live' && wF.status() === 'live').toBe(true);
+						await expect.poll(() => counted.keys().length > 0).toBe(true);
+						const key = counted.keys()[0]!;
+
+						// Non-speculative: slow check() runs BEFORE cut(), so follower reads null(S1), leader reads omitted(S2 > S1).
+						// Speculative: cut() runs at read entry BEFORE slow check(), so leader reads null(S1), follower reads omitted(S2 > S1).
+						delayCheck = true;
+						const delayedLeader = wL.refresh();
+						await checkEntered.promise;
+						if (speculativeRead) {
+							currentMeta = undefined;
+							await wF.refresh();
+							checkRelease.resolve();
+							await delayedLeader;
+						} else {
+							await wF.refresh();
+							currentMeta = undefined;
+							checkRelease.resolve();
+							await delayedLeader;
+						}
+						await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+
+						// Lens slow scopes() allocates snapshotSeq AFTER scopes() completes.
+						if (lL && lF) {
+							await expect.poll(() => lL.status() === 'live' && lF.status() === 'live').toBe(true);
+							const lensKey = counted.keys().find((k) => k !== key)!;
+							delayScopes = true;
+							const delayedLens = lL.refresh();
+							await scopesEntered.promise;
+							await lF.refresh();
+							const afterFollower = (await store.load(lensKey))?.savedAt ?? 0;
+							scopesRelease.resolve();
+							await delayedLens;
+							await expect
+								.poll(async () => (await store.load(lensKey))?.savedAt ?? 0)
+								.toBeGreaterThan(afterFollower);
+						}
+
+						wL.dispose();
+						lL?.dispose();
+						leader.$client.dispose();
+						await expect.poll(() => follower.$client.role()).toBe('leader');
+						await expect.poll(() => wF.status()).toBe('live');
+						expect((await store.load(key))?.meta).toBeUndefined();
+					} finally {
+						checkRelease.resolve();
+						scopesRelease.resolve();
+						lL?.dispose();
+						lF?.dispose();
+						wL.dispose();
+						wF.dispose();
+						leader.$client.dispose();
+						follower.$client.dispose();
+						server.dispose();
+					}
+				}
+			}
+
+			// Part B: Two handles on the same cache key in one client (multiTab false & true, blocked & unblocked, both metadata directions).
+			for (const multiTab of [false, true]) {
+				for (const blockedPredecessor of [false, true]) {
+					for (const [staleMeta, freshMeta] of [
+						[null, undefined],
+						[undefined, null]
+					] as const) {
+						let currentMeta: JsonValue | undefined = staleMeta;
+						const items = collection('items', {
+							params: paramsCodec,
+							item: rowCodec,
+							key: (r) => r.id,
+							sort: (r) => [r.score, r.id],
+							meta: metaCodec
+						});
+						const c = contract({ items });
+						const log = txLog();
+						const checkEntered = gate();
+						const checkRelease = gate();
+						const blockSaveStarted = gate();
+						const blockSaveRelease = gate();
+						let delayCheck = false;
+						let blockNextSave = false;
+						const server = serve(
+							c,
+							{
+								items: {
+									speculativeRead: true,
+									check: async () => {
+										if (delayCheck) {
+											delayCheck = false;
+											checkEntered.resolve();
+											await checkRelease.promise;
+										}
+									},
+									snapshot: () => ({
+										at: log.head(principal.tenantId),
+										items: [{ id: '1', score: 1, title: 'one' }],
+										range: {},
+										next: 'end',
+										meta: currentMeta
+									})
+								}
+							},
+							{ log, authenticate: () => principal }
+						);
+						const store = memoryCacheAdapter();
+						const counted = countingCache(store, {
+							async beforeSave() {
+								if (blockNextSave) {
+									blockNextSave = false;
+									blockSaveStarted.resolve();
+									await blockSaveRelease.promise;
+								}
+							}
+						});
+						const bus = createMemoryMultiTabBus();
+						const app = connect(c, {
+							tabId: 'single-client',
+							transport: transportFor(server, 'sse'),
+							cache: counted.cache,
+							cacheSaveDebounceMs: 10,
+							multiTab: multiTab ? { port: bus.createTabPort('single-client'), locks: bus.locks } : false
+						});
+						const h1 = app.items({ board: 'b1' }).window();
+						const h2 = app.items({ board: 'b1' }).window();
+						let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+						let wReopen: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+						try {
+							await expect.poll(() => h1.status() === 'live' && h2.status() === 'live').toBe(true);
+							await expect.poll(() => counted.keys().length > 0).toBe(true);
+							const key = counted.keys()[0]!;
+
+							if (blockedPredecessor) {
+								blockNextSave = true;
+								await h1.refresh();
+								await blockSaveStarted.promise;
+							}
+
+							// h1 starts an older speculative read (staleMeta) whose check() finishes LAST.
+							delayCheck = true;
+							const staleRead = h1.refresh();
+							await checkEntered.promise;
+
+							// h2 reads freshMeta (higher snapshotSeq) and queues/persists it FIRST.
+							currentMeta = freshMeta;
+							await h2.refresh();
+
+							// h1's older response arrives last and MUST NOT discard or overwrite h2's freshMeta!
+							checkRelease.resolve();
+							await staleRead;
+							blockSaveRelease.resolve();
+
+							await expect.poll(async () => (await store.load(key))?.meta).toBe(freshMeta);
+							const settledWrites = counted.writes();
+							h1.dispose();
+							h2.dispose();
+							app.$client.dispose();
+
+							reopened = connect(c, {
+								multiTab: false,
+								transport: transportFor(server, 'sse'),
+								cache: store
+							});
+							wReopen = reopened.items({ board: 'b1' }).window();
+							await expect.poll(() => wReopen!.status()).toBe('live');
+							expect(wReopen.meta()).toBe(freshMeta);
+							expect(settledWrites).toBeGreaterThanOrEqual(1);
+						} finally {
+							checkRelease.resolve();
+							blockSaveRelease.resolve();
+							wReopen?.dispose();
+							reopened?.$client.dispose();
+							h1.dispose();
+							h2.dispose();
+							app.$client.dispose();
+							server.dispose();
+						}
+					}
+				}
+			}
+
+			// Part C: Hot-path serialization count — single-tab snapshot exports once (not twice) and cache hydration exports 0 times.
+			{
+				const exportSpy = vi.spyOn(ClientKernel.prototype, 'exportCacheRecord');
+				const { c, server } = makeSimpleServer();
+				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+					emit.upsert({ id: 'r1', score: 1, title: 'v1' });
+				});
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const app1 = connect(c, {
+					multiTab: false,
+					transport: transportFor(server, 'sse'),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10
+				});
+				const w1 = app1.items({ board: 'b1' }).window();
+				let app2: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let w2: ReturnType<ReturnType<typeof app1.items>['window']> | undefined;
+				const releaseApp2 = gate();
+				try {
+					await expect.poll(() => w1.status()).toBe('live');
+					await expect.poll(() => counted.writes()).toBe(1);
+					expect(exportSpy).toHaveBeenCalledTimes(1);
+
+					w1.dispose();
+					app1.$client.dispose();
+					exportSpy.mockClear();
+
+					app2 = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, {
+							fetch: async (input, init) => {
+								await releaseApp2.promise;
+								return server.fetch(new Request(input, init));
+							}
+						}),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10
+					});
+					w2 = app2.items({ board: 'b1' }).window();
+					await expect.poll(() => w2!.status() === 'loading' && w2!.row('r1')?.title === 'init').toBe(true);
+					expect(exportSpy).toHaveBeenCalledTimes(0);
+
+					releaseApp2.resolve();
+					await expect.poll(() => w2!.status()).toBe('live');
+					expect(counted.writes()).toBe(1);
+				} finally {
+					releaseApp2.resolve();
+					exportSpy.mockRestore();
+					w2?.dispose();
+					app2?.$client.dispose();
+					w1.dispose();
+					app1.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
+
+		it('R5.5 #2 (P1): preserves 3-tab handoffs (A->B->C, A->C), aliased feeds, non-meta pagination, terminal-page ordering, and in-flight joiner dedup', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+
+			// Part A: 3-tab A:null(1) -> C:omitted(2) -> B:null(3) across all 3 handoffs x 3 delta placements using an ALIASED metadata collection!
+			for (const handoff of ['A->B->C', 'A->C-B-closed', 'A->C-A-window-closed'] as const) {
+				for (const deltaMode of ['none', 'between-C-and-B', 'after-B'] as const) {
+					let currentMeta: JsonValue | undefined = null;
+					let rowTitle = 'one';
+					// Contract key 'items' differs from wire name 'articles' (explicitly testing aliased lookup).
+					const articles = collection('articles', {
+						params: paramsCodec,
+						item: rowCodec,
+						key: (r) => r.id,
+						sort: (r) => [r.score, r.id],
+						meta: metaCodec
+					});
+					const c = contract({ items: articles });
+					const log = txLog();
 					const server = serve(
 						c,
 						{
 							items: {
-								check: async () => {
-									if (delayNextCheck) {
-										delayNextCheck = false;
-										leaderCheckEntered.resolve();
-										await leaderCheckRelease.promise;
-									}
-								},
+								check: () => {},
 								snapshot: () => ({
 									at: log.head(principal.tenantId),
-									items: [{ id: '1', score: 1, title: 'one' }],
+									items: [{ id: '1', score: 1, title: rowTitle }],
 									range: {},
 									next: 'end',
 									meta: currentMeta
@@ -6368,92 +6763,274 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						{ log, authenticate: () => principal }
 					);
 					const makeTransport = () =>
-						transportKind === 'ws'
-							? wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) })
-							: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
-					const bus = makeAsyncBus(true);
+						httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+					const bus = createAsyncMultiTabBus();
 					const store = memoryCacheAdapter();
-					let savedKey = '';
-					const tracked: CacheAdapter = {
-						...store,
-						async saveAtomic(key, record, expected, permit) {
-							savedKey = key;
-							return store.saveAtomic(key, record, expected, permit);
-						}
-					};
-					const leader = connect(c, {
-						tabId: 'leader',
+					const counted = countingCache(store);
+					const tabA = connect(c, {
+						tabId: 'tab-a',
 						transport: makeTransport(),
-						cache: tracked,
+						cache: counted.cache,
 						cacheSaveDebounceMs: 10,
-						multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+						multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
 					});
-					const follower = connect(c, {
-						tabId: 'follower',
-						transport: makeTransport(),
-						cache: tracked,
-						cacheSaveDebounceMs: 10,
-						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
-					});
-					const wLeader = leader.items({ board: 'b1' }).window();
-					const wFollower = follower.items({ board: 'b1' }).window();
+					const wA = tabA.items({ board: 'b1' }).window();
+					let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let tabC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+					let wC: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
 					let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-					let wReopen: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+					let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
 					try {
-						await expect
-							.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live')
-							.toBe(true);
-						await expect.poll(() => savedKey.length > 0).toBe(true);
+						await expect.poll(() => wA.status()).toBe('live');
+						await expect.poll(() => counted.keys().length > 0).toBe(true);
+						const key = counted.keys()[0]!;
+						await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
 
-						// Leader enters slow check() FIRST, before snapshot read boundary.
-						delayNextCheck = true;
-						const leaderRefresh = wLeader.refresh();
-						await leaderCheckEntered.promise;
-
-						// Follower completes check() + snapshot read of staleMeta while leader is still inside check().
-						await wFollower.refresh();
-						expect(wFollower.meta()).toBe(staleMeta);
-
-						// Server updates metadata, then leader passes check() and reads freshMeta with a higher snapshotSeq.
-						currentMeta = freshMeta;
-						leaderCheckRelease.resolve();
-						await leaderRefresh;
-						expect(wLeader.meta()).toBe(freshMeta);
-						await expect.poll(async () => (await store.load(savedKey))?.meta).toBe(freshMeta);
-
-						// Ownership transfers to follower holding staleMeta: storage MUST preserve freshMeta!
-						wLeader.dispose();
-						leader.$client.dispose();
-						await expect.poll(() => follower.$client.role()).toBe('leader');
-						await expect.poll(() => wFollower.status()).toBe('live');
-						await new Promise((resolve) => setTimeout(resolve, 35));
-						expect((await store.load(savedKey))?.meta).toBe(freshMeta);
-
-						reopened = connect(c, {
-							multiTab: false,
+						tabB = connect(c, {
+							tabId: 'tab-b',
 							transport: makeTransport(),
-							cache: store
+							cache: counted.cache,
+							cacheSaveDebounceMs: 10,
+							multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
 						});
+						wB = tabB.items({ board: 'b1' }).window();
+						await expect.poll(() => wB!.status()).toBe('live');
+
+						tabC = connect(c, {
+							tabId: 'tab-c',
+							transport: makeTransport(),
+							cache: counted.cache,
+							cacheSaveDebounceMs: 10,
+							multiTab: { port: bus.createTabPort('tab-c'), locks: bus.locks }
+						});
+						wC = tabC.items({ board: 'b1' }).window();
+						await expect.poll(() => wC!.status()).toBe('live');
+
+						const publishDelta = async (title: string) => {
+							rowTitle = title;
+							await server.commit(
+								'items',
+								{ tenantId: principal.tenantId, params: { board: 'b1' } },
+								(emit) => {
+									emit.upsert({ id: '1', score: 1, title });
+								}
+							);
+							await expect
+								.poll(
+									() =>
+										wA.row('1')?.title === title &&
+										wB!.row('1')?.title === title &&
+										wC!.row('1')?.title === title
+								)
+								.toBe(true);
+						};
+
+						// C refreshes to omitted(2).
+						currentMeta = undefined;
+						await wC.refresh();
+						if (deltaMode === 'between-C-and-B') {
+							await publishDelta('mid');
+						}
+
+						// B refreshes to null(3).
+						currentMeta = null;
+						await wB.refresh();
+						if (deltaMode === 'after-B') {
+							await publishDelta('after');
+						}
+
+						if (handoff === 'A->B->C') {
+							wA.dispose();
+							tabA.$client.dispose();
+							await expect.poll(() => tabB!.$client.role()).toBe('leader');
+							await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+							wB.dispose();
+							tabB.$client.dispose();
+							await expect.poll(() => tabC!.$client.role()).toBe('leader');
+							await expect.poll(() => wC!.status()).toBe('live');
+						} else if (handoff === 'A->C-B-closed') {
+							wB.dispose();
+							tabB.$client.dispose();
+							wA.dispose();
+							tabA.$client.dispose();
+							await expect.poll(() => tabC!.$client.role()).toBe('leader');
+							await expect.poll(() => wC!.status()).toBe('live');
+						} else {
+							// A closes only its window while B stays open.
+							wA.dispose();
+							await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+							wB.dispose();
+							tabB.$client.dispose();
+							tabA.$client.dispose();
+							await expect.poll(() => tabC!.$client.role()).toBe('leader');
+							await expect.poll(() => wC!.status()).toBe('live');
+						}
+
+						// Flush an observable barrier on C via another board before asserting storage & reopen.
+						const wBarrier = tabC.items({ board: 'barrier' }).window();
+						await expect.poll(() => wBarrier.status()).toBe('live');
+						await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+						wBarrier.dispose();
+
+						expect((await store.load(key))?.meta).toBeNull();
+						reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
 						wReopen = reopened.items({ board: 'b1' }).window();
 						await expect.poll(() => wReopen!.status()).toBe('live');
-						expect(wReopen.meta()).toBe(freshMeta);
+						expect(wReopen.meta()).toBeNull();
 					} finally {
-						leaderCheckRelease.resolve();
 						wReopen?.dispose();
 						reopened?.$client.dispose();
-						wLeader.dispose();
-						wFollower.dispose();
-						leader.$client.dispose();
-						follower.$client.dispose();
+						wA.dispose();
+						wB?.dispose();
+						wC?.dispose();
+						tabA.$client.dispose();
+						tabB?.$client.dispose();
+						tabC?.$client.dispose();
 						server.dispose();
 					}
 				}
 			}
 
-			// Case 2: 3-tab A:null(1) -> C:omitted(2) -> B:null(3) transferred A -> B -> C preserves null (with and without intermediate delta).
-			for (const withDelta of [false, true]) {
-				let currentMeta: JsonValue | undefined = null;
+			// Part B: Non-meta collection pagination A -> B -> C and A -> C (with & without delta between reads) preserves hasMore() === false.
+			for (const [handoff, withDelta] of [
+				['A->B->C', false],
+				['A->C', false],
+				['A->C', true]
+			] as const) {
 				let rowTitle = 'one';
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id]
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ after }) =>
+								after
+									? { at: log.head(principal.tenantId), items: [], range: {}, next: 'end' }
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: rowTitle }],
+											range: { to: [1, '1'] },
+											next: 'cursor-1'
+										}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let tabC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let wC: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await expect.poll(() => wA.status()).toBe('live');
+					await wA.extend();
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+
+					tabB = connect(c, {
+						tabId: 'tab-b',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+					});
+					wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wB!.status()).toBe('live');
+
+					tabC = connect(c, {
+						tabId: 'tab-c',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-c'), locks: bus.locks }
+					});
+					wC = tabC.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					await wC.refresh();
+					expect(wC.hasMore()).toBe(true);
+					if (withDelta) {
+						rowTitle = 'two';
+						await server.commit(
+							'items',
+							{ tenantId: principal.tenantId, params: { board: 'b1' } },
+							(emit) => {
+								emit.upsert({ id: '1', score: 1, title: 'two' });
+							}
+						);
+						await expect
+							.poll(() => wC!.row('1')?.title === 'two' && wB!.row('1')?.title === 'two')
+							.toBe(true);
+					}
+					await wB.refresh();
+					await wB.extend();
+					expect(wB.hasMore()).toBe(false);
+
+					if (handoff === 'A->B->C') {
+						wA.dispose();
+						tabA.$client.dispose();
+						await expect.poll(() => tabB!.$client.role()).toBe('leader');
+						wB.dispose();
+						tabB.$client.dispose();
+					} else {
+						wB.dispose();
+						tabB.$client.dispose();
+						wA.dispose();
+						tabA.$client.dispose();
+					}
+					await expect.poll(() => tabC!.$client.role()).toBe('leader');
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					const wBarrier = tabC.items({ board: 'barrier' }).window({ limit: 1 });
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					expect((await store.load(key))?.next).toBe('end');
+					reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
+					wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.hasMore()).toBe(false);
+				} finally {
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wA.dispose();
+					wB?.dispose();
+					wC?.dispose();
+					tabA.$client.dispose();
+					tabB?.$client.dispose();
+					tabC?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part C: Older terminal empty-extend() (B: next:'end', null) MUST NOT overwrite newer refresh (A: next:'cursor-1', omitted).
+			{
+				let page1Meta: JsonValue | undefined = null;
 				const items = collection('items', {
 					params: paramsCodec,
 					item: rowCodec,
@@ -6468,138 +7045,184 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					{
 						items: {
 							check: () => {},
+							snapshot: ({ after }) =>
+								after
+									? {
+											at: log.head(principal.tenantId),
+											items: [],
+											range: {},
+											next: 'end',
+											meta: null
+										}
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: 'one' }],
+											range: { to: [1, '1'] },
+											next: 'cursor-1',
+											meta: page1Meta
+										}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const tabB = connect(c, {
+					tabId: 'tab-b',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+				const wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+				try {
+					await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+
+					// B completes older empty terminal extend() with meta: null.
+					await wB.extend();
+					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+					const afterB = (await store.load(key))?.savedAt ?? 0;
+
+					// A subsequently refreshes to newer page 1 (cursor-1, omitted metadata).
+					page1Meta = undefined;
+					await wA.refresh();
+					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+					const afterA = (await store.load(key))?.savedAt ?? 0;
+					expect(afterA).toBeGreaterThan(afterB);
+
+					// Ownership transfers A -> B: B's older terminal record MUST NOT overwrite A!
+					wA.dispose();
+					tabA.$client.dispose();
+					await expect.poll(() => tabB.$client.role()).toBe('leader');
+					const wBarrier = tabB.items({ board: 'barrier' }).window({ limit: 1 });
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					const finalRecord = await store.load(key);
+					expect(finalRecord?.meta).toBeUndefined();
+					expect(finalRecord?.next).toBe('cursor-1');
+					expect(finalRecord?.savedAt).toBe(afterA);
+				} finally {
+					wA.dispose();
+					wB.dispose();
+					tabA.$client.dispose();
+					tabB.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part D: In-flight joiner deduplication writes ONCE for BOTH non-meta AND meta-bearing collections.
+			for (const withMeta of [false, true]) {
+				const items = withMeta
+					? collection('items', {
+							params: paramsCodec,
+							item: rowCodec,
+							key: (r) => r.id,
+							sort: (r) => [r.score, r.id],
+							meta: metaCodec
+						})
+					: collection('items', {
+							params: paramsCodec,
+							item: rowCodec,
+							key: (r) => r.id,
+							sort: (r) => [r.score, r.id]
+						});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
 							snapshot: () => ({
 								at: log.head(principal.tenantId),
-								items: [{ id: '1', score: 1, title: rowTitle }],
+								items: [{ id: '1', score: 1, title: 'one' }],
 								range: {},
 								next: 'end',
-								meta: currentMeta
+								meta: withMeta ? null : undefined
 							})
 						}
 					},
 					{ log, authenticate: () => principal }
 				);
-				const bus = makeAsyncBus(true);
+				const bus = createMemoryMultiTabBus();
 				const store = memoryCacheAdapter();
-				let savedKey = '';
-				const tracked: CacheAdapter = {
-					...store,
-					async saveAtomic(key, record, expected, permit) {
-						savedKey = key;
-						return store.saveAtomic(key, record, expected, permit);
+				const saveStarted = gate();
+				const saveRelease = gate();
+				let blockedOnce = false;
+				const counted = countingCache(store, {
+					async beforeSave() {
+						if (!blockedOnce) {
+							blockedOnce = true;
+							saveStarted.resolve();
+							await saveRelease.promise;
+						}
 					}
-				};
+				});
 				const makeTransport = () =>
 					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
-				const tabA = connect(c, {
-					tabId: 'tab-a',
+				const leader = connect(c, {
+					tabId: 'leader',
 					transport: makeTransport(),
-					cache: tracked,
+					cache: counted.cache,
 					cacheSaveDebounceMs: 10,
-					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
 				});
-				const wA = tabA.items({ board: 'b1' }).window();
-				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let tabC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
-				let wC: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
-				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				const lw = leader.items({ board: 'b1' }).window();
+				let follower: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let fw: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
 				try {
-					// 1. A persists null(1).
-					await expect.poll(() => wA.status()).toBe('live');
-					await expect.poll(async () => (savedKey ? (await store.load(savedKey))?.meta : 'unset')).toBeNull();
-					const savedAtA = (await store.load(savedKey))?.savedAt ?? 0;
-
-					// Register B before C so FIFO Web Lock ownership transfers A -> B -> C.
-					tabB = connect(c, {
-						tabId: 'tab-b',
+					await saveStarted.promise;
+					follower = connect(c, {
+						tabId: 'follower',
 						transport: makeTransport(),
-						cache: tracked,
+						cache: counted.cache,
 						cacheSaveDebounceMs: 10,
-						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
 					});
-					wB = tabB.items({ board: 'b1' }).window();
-					await expect.poll(() => wB!.status()).toBe('live');
+					fw = follower.items({ board: 'b1' }).window();
+					await expect.poll(() => fw!.status()).toBe('live');
 
-					tabC = connect(c, {
-						tabId: 'tab-c',
-						transport: makeTransport(),
-						cache: tracked,
-						cacheSaveDebounceMs: 10,
-						multiTab: { port: bus.createTabPort('tab-c'), locks: bus.locks }
-					});
-					wC = tabC.items({ board: 'b1' }).window();
-					await expect.poll(() => wC!.status()).toBe('live');
-
-					// 2. C refreshes to omitted(2).
-					currentMeta = undefined;
-					await wC.refresh();
-					expect(wC.meta()).toBeUndefined();
-
-					// 3. B refreshes to null(3).
-					currentMeta = null;
-					await wB.refresh();
-					expect(wB.meta()).toBeNull();
-
-					if (withDelta) {
-						rowTitle = 'two';
-						await server.commit(
-							'items',
-							{ tenantId: principal.tenantId, params: { board: 'b1' } },
-							(emit) => {
-								emit.upsert({ id: '1', score: 1, title: 'two' });
-							}
-						);
-						await expect
-							.poll(
-								() =>
-									wA.row('1')?.title === 'two' &&
-									wB!.row('1')?.title === 'two' &&
-									wC!.row('1')?.title === 'two'
-							)
-							.toBe(true);
-					}
-
-					// 4. Ownership transfers A -> B: B MUST advance stored savedAt beyond savedAtA!
-					wA.dispose();
-					tabA.$client.dispose();
-					await expect.poll(() => tabB!.$client.role()).toBe('leader');
-					await expect.poll(() => wB!.status()).toBe('live');
-					await expect.poll(async () => (await store.load(savedKey))?.savedAt ?? 0).toBeGreaterThan(savedAtA);
-					expect((await store.load(savedKey))?.meta).toBeNull();
-
-					// 5. Ownership transfers B -> C: C (holding stale omitted(2)) MUST be rejected!
-					wB.dispose();
-					tabB.$client.dispose();
-					await expect.poll(() => tabC!.$client.role()).toBe('leader');
-					await expect.poll(() => wC!.status()).toBe('live');
-					await new Promise((resolve) => setTimeout(resolve, 35));
-					expect((await store.load(savedKey))?.meta).toBeNull();
-
-					reopened = connect(c, {
-						multiTab: false,
-						transport: makeTransport(),
-						cache: store
-					});
-					wReopen = reopened.items({ board: 'b1' }).window();
-					await expect.poll(() => wReopen!.status()).toBe('live');
-					expect(wReopen.meta()).toBeNull();
+					leader.$client.abdicate();
+					await expect.poll(() => follower!.$client.role()).toBe('leader');
+					saveRelease.resolve();
+					await expect.poll(() => counted.writes()).toBe(1);
+					const key = counted.keys()[0]!;
+					const wBarrier = follower.items({ board: 'barrier' }).window();
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+					expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
 				} finally {
-					wReopen?.dispose();
-					reopened?.$client.dispose();
-					wA.dispose();
-					wB?.dispose();
-					wC?.dispose();
-					tabA.$client.dispose();
-					tabB?.$client.dispose();
-					tabC?.$client.dispose();
+					saveRelease.resolve();
+					fw?.dispose();
+					lw.dispose();
+					follower?.$client.dispose();
+					leader.$client.dispose();
 					server.dispose();
 				}
 			}
+		}, 15_000);
 
-			// Case 3: Restarting ServerKernel with the same journal & epoch keeps snapshotSeq strictly increasing and persists final empty extend() in both multiTab modes.
-			for (const multiTab of [false, true]) {
+		it('R5.5 #3 (P1): keeps journal-owned snapshotSeq strictly monotonic across fresh ServerKernel restarts and frozen clocks', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
+			try {
+				// Part A: Independent ServerKernel instances sharing memoryLog & txLog keep nextSnapshotSeq strictly increasing under frozen Date.now without advancing log.head.
 				const items = collection('items', {
 					params: paramsCodec,
 					item: rowCodec,
@@ -6608,96 +7231,116 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					meta: metaCodec
 				});
 				const c = contract({ items });
-				const log = txLog();
-				const handlers = {
-					items: {
-						check: () => {},
-						snapshot: ({ after }: { readonly after?: string }) =>
-							after
-								? {
-										at: log.head(principal.tenantId),
-										items: [],
-										range: {},
-										next: 'end',
-										meta: null
-									}
-								: {
-										at: log.head(principal.tenantId),
-										items: [{ id: '1', score: 1, title: 'one' }],
-										range: { to: [1, '1'] as const },
-										next: 'cursor-1'
-									}
-					}
-				};
-				const server1 = serve(c, handlers, { log, authenticate: () => principal });
-				let activeServer = server1;
-				let server2: ReturnType<typeof serve<typeof c.feeds>> | undefined;
-				const bus = createMemoryMultiTabBus();
-				const store = memoryCacheAdapter();
-				let savedKey = '';
-				const tracked: CacheAdapter = {
-					...store,
-					async saveAtomic(key, record, expected, permit) {
-						savedKey = key;
-						return store.saveAtomic(key, record, expected, permit);
-					}
-				};
-				const app = connect(c, {
-					tabId: 'tab-restart',
-					transport: httpSseTransport(base, {
-						fetch: (i, init) => activeServer.fetch(new Request(i, init))
-					}),
-					cache: tracked,
-					cacheSaveDebounceMs: 10,
-					multiTab: multiTab ? { port: bus.createTabPort('tab-restart'), locks: bus.locks } : false
-				});
-				const win = app.items({ board: 'b1' }).window({ limit: 1 });
-				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let wReopen: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
-				try {
-					await expect.poll(() => win.status()).toBe('live');
-					await expect
-						.poll(async () => (savedKey ? (await store.load(savedKey))?.next : undefined))
-						.toBe('cursor-1');
-					const beforeRestartSavedAt = (await store.load(savedKey))?.savedAt ?? 0;
-					expect(beforeRestartSavedAt).toBeGreaterThan(0);
+				for (const sharedLog of [memoryLog({ epoch: 'e-mem' }), txLog()]) {
+					const k1 = new ServerKernel(c, sharedLog);
+					const s1 = k1.nextSnapshotSeq();
+					const s2 = k1.nextSnapshotSeq();
+					const k2 = new ServerKernel(c, sharedLog);
+					const s3 = k2.nextSnapshotSeq();
+					expect(s2).toBeGreaterThan(s1);
+					expect(s3).toBeGreaterThan(s2);
+					expect(sharedLog.head(principal.tenantId)).toBe(0);
+				}
 
-					// Restart ServerKernel sharing the exact same journal (log) & epoch (within the same ms!).
-					server2 = serve(c, handlers, { log, authenticate: () => principal });
-					activeServer = server2;
-					server1.dispose();
-
-					await win.extend();
-					expect(win.ids()).toEqual(['1']);
-					expect(win.hasMore()).toBe(false);
-					expect(win.meta()).toBeNull();
-
-					await expect.poll(async () => (await store.load(savedKey))?.next).toBe('end');
-					const afterRestart = await store.load(savedKey);
-					expect(afterRestart?.meta).toBeNull();
-					expect(afterRestart?.savedAt ?? 0).toBeGreaterThan(beforeRestartSavedAt);
-
-					win.dispose();
-					app.$client.dispose();
-					reopened = connect(c, {
-						multiTab: false,
+				// Part B: End-to-end restart sharing exact journal & epoch under frozen clock persists final empty extend() AND accepts same-ms metadata refresh in both multiTab modes.
+				for (const multiTab of [false, true]) {
+					let page1Meta: JsonValue | undefined = undefined;
+					let endMeta: JsonValue | undefined = null;
+					const log = txLog();
+					const handlers = {
+						items: {
+							check: () => {},
+							snapshot: ({ after }: { readonly after?: string }) =>
+								after
+									? {
+											at: log.head(principal.tenantId),
+											items: [],
+											range: {},
+											next: 'end',
+											meta: endMeta
+										}
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: 'one' }],
+											range: { to: [1, '1'] as const },
+											next: 'cursor-1',
+											meta: page1Meta
+										}
+						}
+					};
+					const server1 = serve(c, handlers, { log, authenticate: () => principal });
+					let activeServer = server1;
+					let server2: ReturnType<typeof serve<typeof c.feeds>> | undefined;
+					const bus = createMemoryMultiTabBus();
+					const store = memoryCacheAdapter();
+					const counted = countingCache(store);
+					const app = connect(c, {
+						tabId: 'tab-restart',
 						transport: httpSseTransport(base, {
 							fetch: (i, init) => activeServer.fetch(new Request(i, init))
 						}),
-						cache: store
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: multiTab ? { port: bus.createTabPort('tab-restart'), locks: bus.locks } : false
 					});
-					wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
-					await expect.poll(() => wReopen!.status()).toBe('live');
-					expect(wReopen.meta()).toBeNull();
-					expect(wReopen.hasMore()).toBe(false);
-				} finally {
-					wReopen?.dispose();
-					reopened?.$client.dispose();
-					win.dispose();
-					app.$client.dispose();
-					server1.dispose();
-					server2?.dispose();
+					const win = app.items({ board: 'b1' }).window({ limit: 1 });
+					let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wReopen: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+					try {
+						await expect.poll(() => win.status()).toBe('live');
+						await expect.poll(() => counted.keys().length > 0).toBe(true);
+						const key = counted.keys()[0]!;
+						const seq1 = (await store.load(key))?.savedAt ?? 0;
+						expect(seq1).toBeGreaterThan(0);
+
+						// Restart with a fresh ServerKernel sharing the exact same journal & epoch at the EXACT same frozen Date.now()!
+						server2 = serve(c, handlers, { log, authenticate: () => principal });
+						activeServer = server2;
+						server1.dispose();
+
+						await win.extend();
+						await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+						const afterExtend = await store.load(key);
+						expect(afterExtend?.meta).toBeNull();
+						expect(afterExtend?.savedAt ?? 0).toBeGreaterThan(seq1);
+
+						// Same-ms metadata refresh after restart (null -> 'fresh') is also accepted and advances savedAt!
+						page1Meta = 'fresh';
+						await win.refresh();
+						await expect.poll(async () => (await store.load(key))?.meta).toBe('fresh');
+						const afterRefresh = await store.load(key);
+						expect(afterRefresh?.savedAt ?? 0).toBeGreaterThan(afterExtend?.savedAt ?? 0);
+
+						// And a second empty extend() returns to next:'end', meta:null and persists cleanly for reopen!
+						endMeta = null;
+						await win.extend();
+						await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+						expect((await store.load(key))?.meta).toBeNull();
+
+						win.dispose();
+						app.$client.dispose();
+						reopened = connect(c, {
+							multiTab: false,
+							transport: httpSseTransport(base, {
+								fetch: (i, init) => activeServer.fetch(new Request(i, init))
+							}),
+							cache: store
+						});
+						wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
+						await expect.poll(() => wReopen!.status()).toBe('live');
+						expect(wReopen.meta()).toBeNull();
+						expect(wReopen.hasMore()).toBe(false);
+					} finally {
+						wReopen?.dispose();
+						reopened?.$client.dispose();
+						win.dispose();
+						app.$client.dispose();
+						server1.dispose();
+						server2?.dispose();
+					}
 				}
+			} finally {
+				nowSpy.mockRestore();
 			}
 		});
 	});

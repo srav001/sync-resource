@@ -68,6 +68,7 @@ import {
 	prepareReply,
 	resetScopePlan,
 	resolvedSub,
+	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
 	transactionKernel,
@@ -454,13 +455,13 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		const query = plan.querySchema !== undefined ? await decode(plan.querySchema, frame.query ?? null) : undefined;
 		const ctx = { principal, params, query, limit, after: frame.after, signal };
 		signal?.throwIfAborted();
-		let at: number;
+		let cut: SnapshotCut;
 		let data: RuntimeSnapshot;
 		let sourceScopes: readonly string[] | undefined;
 		if (plan.speculative) {
-			at = plan.cut();
+			cut = plan.cut();
 			[data] = await Promise.all([
-				Promise.resolve().then(() => read({ ...ctx, at })),
+				Promise.resolve().then(() => read({ ...ctx, at: cut.at })),
 				Promise.resolve().then(() => handler.check(ctx))
 			]);
 		} else {
@@ -470,13 +471,13 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				sourceScopes = await handler.scopes?.(ctx);
 			}
 			signal?.throwIfAborted();
-			at = plan.cut();
-			data = await read({ ...ctx, at });
+			cut = plan.cut();
+			data = await read({ ...ctx, at: cut.at });
 		}
 		signal?.throwIfAborted();
-		const page = await encodePlan(plan.encode(data, at));
+		const page = await encodePlan(plan.encode(data, cut.at));
 		signal?.throwIfAborted();
-		const replay = plan.reply(page, sourceScopes, query);
+		const replay = plan.reply(page, sourceScopes, query, cut);
 		let step = replay.next();
 		while (!step.done) {
 			signal?.throwIfAborted();

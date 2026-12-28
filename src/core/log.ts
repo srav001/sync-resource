@@ -88,6 +88,7 @@ export interface SyncLog {
 	readonly _tier: 'memory' | 'transactional';
 	readonly epoch: string;
 	head(tenantId: string): number;
+	nextSnapshotSeq?(): number;
 	expire?(now: number): void;
 	append(input: AppendLogInput): LogEntry;
 	replay(
@@ -363,6 +364,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 	let entryCount = 0;
 	let gapIndexBytes = 0;
 	let clock = -Infinity;
+	let snapshotSeq = 0;
 
 	function dropReceipt(id: string, namespace: string): void {
 		receipts.delete(id);
@@ -696,6 +698,10 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 		},
 		stats() {
 			return { globalBytes: global.bytes, entryCount, receiptCount: receipts.entries.size };
+		},
+		nextSnapshotSeq() {
+			snapshotSeq = Math.max(snapshotSeq + 1, Date.now() * 1024);
+			return snapshotSeq;
 		}
 	};
 }
@@ -743,12 +749,19 @@ export function txLog(adapter: TxLogStorageAdapter = createMemoryTxLogAdapter())
 	const owned = ownedTxAdapters.has(adapter);
 	const prepare = (input: AppendLogInput) => commitRevisions(input, nextLogSequence(adapter.head(input.tenantId)));
 	const applyWake = adapter.applyWake?.bind(adapter);
+	let snapshotSeq = 0;
 	return {
 		_tier: 'transactional',
 		get epoch() {
 			return adapter.epoch;
 		},
 		head: adapter.head.bind(adapter),
+		nextSnapshotSeq: adapter.nextSnapshotSeq
+			? adapter.nextSnapshotSeq.bind(adapter)
+			: () => {
+					snapshotSeq = Math.max(snapshotSeq + 1, Date.now() * 1024);
+					return snapshotSeq;
+				},
 		expire: adapter.expire?.bind(adapter),
 		append(input) {
 			return owned ? adapter.append(input) : adapter.append(prepare(input));

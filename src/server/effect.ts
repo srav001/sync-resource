@@ -88,6 +88,7 @@ import {
 	prepareReply,
 	resetScopePlan,
 	resolvedSub,
+	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
 	sourceScopeKey,
@@ -490,12 +491,12 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 			query: plan.querySchema !== undefined ? yield* decode(plan.querySchema, frame.query ?? null) : undefined
 		};
 		const checked = Effect.suspend(() => handler.check(ctx));
-		let at: number;
+		let cut: SnapshotCut;
 		let sourceScopes: readonly string[] | undefined;
 		let data: RuntimeSnapshot;
 		if (plan.speculative) {
-			at = plan.cut();
-			[, data] = yield* Effect.all([checked, Effect.suspend(() => read({ ...ctx, at }))], {
+			cut = plan.cut();
+			[, data] = yield* Effect.all([checked, Effect.suspend(() => read({ ...ctx, at: cut.at }))], {
 				concurrency: 'unbounded'
 			});
 		} else {
@@ -503,11 +504,11 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 			if (plan.lens && handler.scopes) {
 				sourceScopes = yield* handler.scopes(ctx);
 			}
-			at = plan.cut();
-			data = yield* read({ ...ctx, at });
+			cut = plan.cut();
+			data = yield* read({ ...ctx, at: cut.at });
 		}
-		const wire = yield* encodePlan(plan.encode(data, at));
-		const replay = plan.reply(wire, sourceScopes, ctx.query);
+		const wire = yield* encodePlan(plan.encode(data, cut.at));
+		const replay = plan.reply(wire, sourceScopes, ctx.query, cut);
 		let step = replay.next();
 		while (!step.done) {
 			step = replay.next(yield* decode(step.value.schema, step.value.wire));

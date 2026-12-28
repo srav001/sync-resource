@@ -640,6 +640,61 @@ function safeRecordFingerprint(record: CachedWindowRecord, onError: (cause: unkn
 	}
 }
 
+type SaveSource = 'delta' | 'open' | 'refresh';
+type ScheduledSaveCommand = SaveCommand & { readonly source: SaveSource };
+
+interface CachePosition {
+	readonly accessGen: number;
+	readonly epoch: string;
+	readonly checkpoint: number;
+	readonly savedAt: number;
+	readonly rowCount: number;
+}
+
+function recordPosition(record: CachedWindowRecord): CachePosition {
+	return {
+		accessGen: record.accessGen ?? 0,
+		epoch: record.epoch,
+		checkpoint: record.checkpoint,
+		savedAt: record.savedAt ?? 0,
+		rowCount: record.ids.length
+	};
+}
+
+// > 0 if `existing` strictly supersedes `incoming`; < 0 if `incoming` wins (including epoch change); 0 if equal.
+function compareCachePosition(existing: CachePosition, incoming: CachePosition): number {
+	if (existing.accessGen !== incoming.accessGen) {
+		return existing.accessGen - incoming.accessGen;
+	}
+	if (existing.epoch !== incoming.epoch) {
+		return -1;
+	}
+	if (existing.checkpoint !== incoming.checkpoint) {
+		return existing.checkpoint - incoming.checkpoint;
+	}
+	if (existing.savedAt !== incoming.savedAt) {
+		return existing.savedAt - incoming.savedAt;
+	}
+	return existing.rowCount - incoming.rowCount;
+}
+
+function shouldSkipPersist(
+	existingPos: CachePosition,
+	existingFp: string | undefined,
+	incomingPos: CachePosition,
+	incomingFp: string,
+	allowSameContentAdvance: boolean
+): boolean {
+	const cmp = compareCachePosition(existingPos, incomingPos);
+	if (cmp > 0) {
+		return true;
+	}
+	if (existingFp === incomingFp) {
+		return !allowSameContentAdvance || existingPos.savedAt >= incomingPos.savedAt;
+	}
+	return cmp >= 0;
+}
+
 interface CapturedSave {
 	readonly record: CachedWindowRecord;
 	readonly permit?: CachePermit;
@@ -652,13 +707,13 @@ type QueuedSavePayload =
 type QueuedCacheEntry = {
 	readonly state: 'queued';
 	readonly barrier: Promise<void>;
-	command: SaveCommand;
+	command: ScheduledSaveCommand;
 	payload: QueuedSavePayload;
 };
 
 type CacheSaveEntry =
-	| { readonly state: 'dirty'; command: SaveCommand }
-	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
+	| { readonly state: 'dirty'; command: ScheduledSaveCommand }
+	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: ScheduledSaveCommand }
 	| QueuedCacheEntry;
 
 function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit): CachedWindowRecord {
@@ -668,42 +723,6 @@ function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit): 
 	return { ...record, accessGen: permit.minimumAccessGen };
 }
 
-function isSupersededByExisting(
-	existing: CachedWindowRecord,
-	existingFp: string | undefined,
-	record: CachedWindowRecord,
-	fingerprint: string,
-	hasMeta: boolean
-): boolean {
-	if (existingFp === fingerprint) {
-		return !hasMeta || (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
-	}
-	const existingGen = existing.accessGen ?? 0;
-	const recordGen = record.accessGen ?? 0;
-	if (existingGen > recordGen) {
-		return true;
-	}
-	if (existingGen < recordGen || existing.epoch !== record.epoch) {
-		return false;
-	}
-	if (existing.checkpoint > record.checkpoint) {
-		return true;
-	}
-	if (existing.checkpoint < record.checkpoint) {
-		return false;
-	}
-	if (existing.ids.length > record.ids.length) {
-		return true;
-	}
-	if (record.ids.length > existing.ids.length) {
-		return false;
-	}
-	if (existing.next !== 'end' && record.next === 'end') {
-		return false;
-	}
-	return (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
-}
-
 interface CacheSchedulerDeps {
 	readonly cache: CacheAdapter;
 	readonly work: CacheWorkQueue;
@@ -711,17 +730,18 @@ interface CacheSchedulerDeps {
 	readonly version: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
-	readonly hasMeta: (feedName: string) => boolean;
 	readonly observeClock: (savedAt?: number) => void;
 	readonly isCurrent: (command: SaveCommand) => boolean;
+	readonly position: (command: SaveCommand) => CachePosition | undefined;
 	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
+	readonly onPersistedSnapshot?: (key: string, savedAt: number) => void;
 	readonly onError: (cause: unknown) => void;
 }
 
 class CacheSaveScheduler {
 	readonly #entries = new Map<string, CacheSaveEntry>();
 	readonly #tracked = new Map<string, number>();
-	readonly #persisted = new Map<string, { readonly fingerprint: string; readonly savedAt: number }>();
+	readonly #persisted = new Map<string, { readonly position: CachePosition; readonly fingerprint: string }>();
 	readonly #activeWrites = new Map<string, number>();
 	readonly #deps: CacheSchedulerDeps;
 
@@ -735,7 +755,7 @@ class CacheSaveScheduler {
 			this.#deps.observeClock(loaded.savedAt);
 			const fingerprint = safeRecordFingerprint(loaded, this.#deps.onError);
 			if (fingerprint !== undefined) {
-				this.#persisted.set(key, { fingerprint, savedAt: loaded.savedAt ?? 0 });
+				this.#persisted.set(key, { position: recordPosition(loaded), fingerprint });
 			}
 		} else if (!this.#activeWrites.has(key)) {
 			this.#persisted.delete(key);
@@ -752,15 +772,31 @@ class CacheSaveScheduler {
 		this.#cleanupIfUntracked(key);
 	}
 
-	schedule(key: string, command: SaveCommand): void {
+	schedule(key: string, incoming: ScheduledSaveCommand): void {
 		const existing = this.#entries.get(key);
-		if (!this.#deps.isOwner(key)) {
+		if (existing && this.#shouldKeepExisting(existing, incoming)) {
+			if (incoming.immediate && existing.state === 'scheduled' && this.#deps.isOwner(key)) {
+				this.#flushEntry(key, existing, false);
+			}
+			return;
+		}
+		const command =
+			existing !== undefined &&
+			existing.command.subId === incoming.subId &&
+			existing.command.source === 'refresh' &&
+			incoming.source === 'delta'
+				? { ...incoming, source: 'refresh' as const }
+				: incoming;
+		const owned = this.#deps.isOwner(key);
+		const persistNonOwner =
+			command.source === 'refresh' || (command.source === 'open' && Boolean(this.#deps.locks));
+		if (!owned && !persistNonOwner) {
 			if (!existing || existing.state !== 'queued' || existing.payload.mode !== 'captured') {
 				this.#demote(key, existing, command);
 			}
 			return;
 		}
-		if (command.immediate || this.#deps.debounceMs <= 0) {
+		if (command.immediate || this.#deps.debounceMs <= 0 || !owned) {
 			if (existing) {
 				this.#clearTimer(existing);
 			}
@@ -800,7 +836,7 @@ class CacheSaveScheduler {
 			}
 		} else if (
 			existing.state === 'scheduled' ||
-			(existing.state === 'queued' && existing.payload.mode === 'lazy')
+			(existing.state === 'queued' && existing.payload.mode === 'lazy' && existing.command.source === 'delta')
 		) {
 			this.#demote(key, existing, existing.command);
 		}
@@ -850,13 +886,21 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#isAlreadyPersisted(key: string, fingerprint: string, record: CachedWindowRecord): boolean {
-		const persisted = this.#persisted.get(key);
-		return (
-			persisted !== undefined &&
-			persisted.fingerprint === fingerprint &&
-			(!this.#deps.hasMeta(record.feedName) || persisted.savedAt >= (record.savedAt ?? 0))
-		);
+	#shouldKeepExisting(existing: CacheSaveEntry, incoming: ScheduledSaveCommand): boolean {
+		const incomingPos = this.#deps.position(incoming);
+		if (existing.state === 'queued' && existing.payload.mode === 'captured') {
+			if (incomingPos === undefined) {
+				return true;
+			}
+			return compareCachePosition(recordPosition(existing.payload.capture.record), incomingPos) > 0;
+		}
+		if (existing.command.subId !== incoming.subId && incomingPos !== undefined) {
+			const existingPos = this.#deps.position(existing.command);
+			if (existingPos !== undefined && compareCachePosition(existingPos, incomingPos) > 0) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	#cleanupIfUntracked(key: string): void {
@@ -871,14 +915,14 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#demote(key: string, entry: CacheSaveEntry | undefined, command: SaveCommand): void {
+	#demote(key: string, entry: CacheSaveEntry | undefined, command: ScheduledSaveCommand): void {
 		if (entry) {
 			this.#clearTimer(entry);
 		}
 		this.#entries.set(key, { state: 'dirty', command });
 	}
 
-	#replaceQueued(entry: QueuedCacheEntry, command: SaveCommand, payload: QueuedSavePayload): boolean {
+	#replaceQueued(entry: QueuedCacheEntry, command: ScheduledSaveCommand, payload: QueuedSavePayload): boolean {
 		if (entry.barrier !== this.#deps.work.barrier) {
 			return false;
 		}
@@ -901,14 +945,35 @@ class CacheSaveScheduler {
 			return;
 		}
 		const capture = this.#deps.capture(entry.command);
-		const fingerprint = capture && safeRecordFingerprint(capture.record, this.#deps.onError);
-		if (!capture || fingerprint === undefined) {
+		if (!capture) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
 		}
+		const incomingPos = recordPosition(capture.record);
 		const otherWrites = (this.#activeWrites.get(key) ?? 0) - (entry.state === 'queued' ? 1 : 0);
-		if (!this.#deps.locks && otherWrites === 0 && this.#isAlreadyPersisted(key, fingerprint, capture.record)) {
+		const persisted = !this.#deps.locks && otherWrites === 0 ? this.#persisted.get(key) : undefined;
+		if (persisted !== undefined && compareCachePosition(persisted.position, incomingPos) > 0) {
+			this.#entries.delete(key);
+			this.#cleanupIfUntracked(key);
+			return;
+		}
+		const fingerprint = safeRecordFingerprint(capture.record, this.#deps.onError);
+		if (fingerprint === undefined) {
+			this.#entries.delete(key);
+			this.#cleanupIfUntracked(key);
+			return;
+		}
+		if (
+			persisted !== undefined &&
+			shouldSkipPersist(
+				persisted.position,
+				persisted.fingerprint,
+				incomingPos,
+				fingerprint,
+				entry.command.source === 'refresh'
+			)
+		) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
@@ -921,7 +986,7 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#enqueue(key: string, command: SaveCommand, payload: QueuedSavePayload): void {
+	#enqueue(key: string, command: ScheduledSaveCommand, payload: QueuedSavePayload): void {
 		const existing = this.#entries.get(key);
 		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, payload)) {
 			return;
@@ -935,7 +1000,7 @@ class CacheSaveScheduler {
 			}
 			const latest = queued.command;
 			const owned = this.#deps.isOwner(key);
-			if (queued.payload.mode === 'lazy' && !owned) {
+			if (queued.payload.mode === 'lazy' && !owned && latest.source === 'delta') {
 				this.#entries.set(key, { state: 'dirty', command: latest });
 				return;
 			}
@@ -947,34 +1012,81 @@ class CacheSaveScheduler {
 			if (!resolved) {
 				return;
 			}
-			const fingerprint =
-				queued.payload.mode === 'captured'
-					? queued.payload.fingerprint
-					: safeRecordFingerprint(resolved.record, this.#deps.onError);
-			if (fingerprint === undefined) {
-				return;
-			}
+			const incomingPos = recordPosition(resolved.record);
+			let stored: CachedWindowRecord | undefined;
+			let fingerprint = queued.payload.mode === 'captured' ? queued.payload.fingerprint : undefined;
 			if (this.#deps.locks) {
-				const stored = await this.#deps.cache.load(key);
-				if (stored) {
+				stored = await this.#deps.cache.load(key);
+				if (stored === undefined && !owned && latest.source === 'open') {
+					if (queued.payload.mode === 'lazy' && !this.#entries.has(key)) {
+						this.#entries.set(key, { state: 'dirty', command: latest });
+					}
+					return;
+				}
+				if (stored !== undefined) {
 					this.#deps.observeClock(stored.savedAt);
+					const storedPos = recordPosition(stored);
+					if (compareCachePosition(storedPos, incomingPos) > 0) {
+						return;
+					}
+					fingerprint ??= safeRecordFingerprint(resolved.record, this.#deps.onError);
+					if (fingerprint === undefined) {
+						return;
+					}
+					const persisted = this.#persisted.get(key);
+					const regressed =
+						persisted !== undefined &&
+						storedPos.epoch === persisted.position.epoch &&
+						storedPos.savedAt < persisted.position.savedAt;
 					const storedFp = safeRecordFingerprint(stored, this.#deps.onError);
 					if (
-						isSupersededByExisting(
-							stored,
+						shouldSkipPersist(
+							storedPos,
 							storedFp,
-							resolved.record,
+							incomingPos,
 							fingerprint,
-							this.#deps.hasMeta(resolved.record.feedName)
+							latest.source === 'refresh' || regressed
 						)
 					) {
-						if (storedFp !== undefined) {
-							this.#persisted.set(key, { fingerprint: storedFp, savedAt: stored.savedAt ?? 0 });
+						if (
+							storedFp !== undefined &&
+							(persisted === undefined ||
+								storedPos.epoch !== persisted.position.epoch ||
+								storedPos.savedAt >= persisted.position.savedAt)
+						) {
+							this.#persisted.set(key, { position: storedPos, fingerprint: storedFp });
 						}
 						return;
 					}
+					if (!owned && latest.source === 'open' && storedFp === fingerprint) {
+						return;
+					}
 				}
-			} else if (this.#isAlreadyPersisted(key, fingerprint, resolved.record)) {
+			} else {
+				const persisted = this.#persisted.get(key);
+				if (persisted !== undefined) {
+					if (compareCachePosition(persisted.position, incomingPos) > 0) {
+						return;
+					}
+					fingerprint ??= safeRecordFingerprint(resolved.record, this.#deps.onError);
+					if (fingerprint === undefined) {
+						return;
+					}
+					if (
+						shouldSkipPersist(
+							persisted.position,
+							persisted.fingerprint,
+							incomingPos,
+							fingerprint,
+							latest.source === 'refresh'
+						)
+					) {
+						return;
+					}
+				}
+			}
+			fingerprint ??= safeRecordFingerprint(resolved.record, this.#deps.onError);
+			if (fingerprint === undefined) {
 				return;
 			}
 			const accepted = await this.#deps.cache.saveAtomic(
@@ -984,7 +1096,10 @@ class CacheSaveScheduler {
 				resolved.permit
 			);
 			if (accepted) {
-				this.#persisted.set(key, { fingerprint, savedAt: resolved.record.savedAt ?? 0 });
+				this.#persisted.set(key, { position: incomingPos, fingerprint });
+				if (latest.source === 'refresh' || (latest.source === 'open' && stored !== undefined)) {
+					this.#deps.onPersistedSnapshot?.(key, incomingPos.savedAt);
+				}
 			}
 		};
 		this.#deps.work
@@ -1085,9 +1200,10 @@ class Client {
 	>();
 	readonly #keyMembers = new Map<string, Set<string>>();
 	readonly #publishedOwners = new Map<string, string>();
+	readonly #preferredOwners = new Map<string, { readonly tab: string; readonly savedAt: number }>();
 	readonly #ownedCacheKeys = new Set<string>();
 	readonly #windowFreshness = new Map<string, number>();
-	readonly #windowSnapshotFp = new Map<string, string>();
+	#snapshotSaveSource?: { readonly subId: string; readonly source: SaveSource };
 	#clock = 0;
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
@@ -1171,12 +1287,26 @@ class Client {
 				version: this.#version,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
 				isOwner: (key) => this.#isCacheOwner(key),
-				hasMeta: (feedName) => {
-					const feed = contract.feeds[feedName];
-					return feed?._kind === 'collection' && feed.meta !== undefined;
-				},
 				observeClock: (savedAt) => this.#observeClock(savedAt),
 				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
+				position: (command) => {
+					const pos = this.#kernel.windowCachePosition(command.subId, command);
+					if (!pos) {
+						return undefined;
+					}
+					const permit = this.#windows.get(command.subId)?.cachePermit;
+					const accessGen =
+						permit?.minimumAccessGen !== undefined && pos.accessGen < permit.minimumAccessGen
+							? permit.minimumAccessGen
+							: pos.accessGen;
+					return {
+						accessGen,
+						epoch: pos.epoch,
+						checkpoint: pos.checkpoint,
+						savedAt: this.#windowFreshness.get(command.subId) ?? 0,
+						rowCount: pos.rowCount
+					};
+				},
 				capture: (command) => {
 					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
 					if (!record) {
@@ -1187,6 +1317,15 @@ class Client {
 					const savedAt = this.#windowFreshness.get(command.subId);
 					return { record: savedAt === undefined ? positioned : { ...positioned, savedAt }, permit };
 				},
+				onPersistedSnapshot: this.#leader
+					? (key, savedAt) => {
+							if (this.role() === 'leader') {
+								this.#claimPreferredOwner(key, this.#tabId, savedAt);
+							} else {
+								this.#leader?.claimCacheOwner(key, savedAt);
+							}
+						}
+					: undefined,
 				onError: (cause) => this.report(cause)
 			});
 		}
@@ -1199,16 +1338,9 @@ class Client {
 		if (this.#leader) {
 			this.#leader.onLine((line) => this.#receive(line));
 			this.#leader.onSend((frame) => this.#physicalSend(frame));
-			this.#leader.onCacheFreshness((key, fp, savedAt) => {
+			this.#leader.onCacheOwnerClaim((key, owner, savedAt) => {
 				this.#observeClock(savedAt);
-				for (const [subId, owner] of this.#windows) {
-					if (owner.cacheKey === key && this.#windowSnapshotFp.get(subId) === fp) {
-						const current = this.#windowFreshness.get(subId) ?? 0;
-						if (savedAt > current) {
-							this.#windowFreshness.set(subId, savedAt);
-						}
-					}
-				}
+				this.#claimPreferredOwner(key, owner, savedAt);
 			});
 			this.#leader.onSessionReset(() => {
 				if (this.#session) {
@@ -1281,6 +1413,7 @@ class Client {
 				}
 				if (isLeader) {
 					this.#publishedOwners.clear();
+					this.#preferredOwners.clear();
 					this.#open();
 					if (!wasLeader) {
 						this.#kernel.queueCacheSaves();
@@ -1337,8 +1470,8 @@ class Client {
 		this.#actions.clear();
 		this.#cacheKeys.clear();
 		this.#ownedCacheKeys.clear();
+		this.#preferredOwners.clear();
 		this.#windowFreshness.clear();
-		this.#windowSnapshotFp.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -1670,24 +1803,75 @@ class Client {
 		return key;
 	}
 
+	#localKeyFreshness(key: string): number {
+		let max = 0;
+		for (const [subId, owner] of this.#windows) {
+			if (owner.cacheKey === key) {
+				const at = this.#windowFreshness.get(subId) ?? 0;
+				if (at > max) {
+					max = at;
+				}
+			}
+		}
+		return max;
+	}
+
+	#claimPreferredOwner(key: string, tab: string, savedAt: number): void {
+		const leader = this.#leader;
+		if (!leader || this.role() !== 'leader' || !leader.isCacheTab(tab)) {
+			return;
+		}
+		let isMember = false;
+		for (const subId of this.#keyMembers.get(key) ?? []) {
+			if (tabOf(subId) === tab) {
+				isMember = true;
+				break;
+			}
+		}
+		if (!isMember) {
+			return;
+		}
+		const current = this.#preferredOwners.get(key)?.savedAt ?? 0;
+		const floor = tab === this.#tabId ? current : Math.max(current, this.#localKeyFreshness(key));
+		if (savedAt >= floor) {
+			this.#preferredOwners.set(key, { tab, savedAt });
+			this.#syncCacheOwners([key]);
+		}
+	}
+
 	#syncCacheOwners(keys: Iterable<string>, rejoinedTab?: string): void {
 		const leader = this.#leader;
 		if (!leader) {
 			return;
 		}
 		for (const key of new Set(keys)) {
+			const members = this.#keyMembers.get(key);
+			const preferred = this.#preferredOwners.get(key);
 			let nextOwner: string | undefined;
-			for (const subId of this.#keyMembers.get(key) ?? []) {
-				const tab = tabOf(subId);
-				if (!leader.isCacheTab(tab)) {
-					continue;
+			if (preferred && leader.isCacheTab(preferred.tab) && members) {
+				for (const subId of members) {
+					if (tabOf(subId) === preferred.tab) {
+						nextOwner = preferred.tab;
+						break;
+					}
 				}
-				if (tab === this.#tabId) {
-					nextOwner = this.#tabId;
-					break;
+			}
+			if (nextOwner === undefined) {
+				if (preferred) {
+					this.#preferredOwners.delete(key);
 				}
-				if (nextOwner === undefined || tab < nextOwner) {
-					nextOwner = tab;
+				for (const subId of members ?? []) {
+					const tab = tabOf(subId);
+					if (!leader.isCacheTab(tab)) {
+						continue;
+					}
+					if (tab === this.#tabId) {
+						nextOwner = this.#tabId;
+						break;
+					}
+					if (nextOwner === undefined || tab < nextOwner) {
+						nextOwner = tab;
+					}
 				}
 			}
 			const changed = this.#publishedOwners.get(key) !== nextOwner;
@@ -1700,6 +1884,9 @@ class Client {
 			}
 			if (changed || (rejoinedTab !== undefined && nextOwner === rejoinedTab)) {
 				leader.publishCacheOwner(key, nextOwner);
+			}
+			if (changed && this.#cacheSaves) {
+				this.#cacheSaves.setOwned(key, nextOwner === this.#tabId);
 			}
 		}
 	}
@@ -1910,7 +2097,11 @@ class Client {
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
 							if (key) {
-								this.#cacheSaves?.schedule(key, command);
+								const source: SaveSource =
+									this.#snapshotSaveSource?.subId === command.subId
+										? this.#snapshotSaveSource.source
+										: 'delta';
+								this.#cacheSaves?.schedule(key, { ...command, source });
 							}
 							break;
 						}
@@ -2040,12 +2231,6 @@ class Client {
 		this.#kernel.transaction(() => {
 			if (record) {
 				this.#windowFreshness.set(state.subId, record.savedAt ?? 0);
-				const fp = safeRecordFingerprint(positionCacheRecord(record, owner.cachePermit), (cause) =>
-					this.report(cause)
-				);
-				if (fp !== undefined) {
-					this.#windowSnapshotFp.set(state.subId, fp);
-				}
 				this.#kernel.hydrateFromCache(state.subId, record);
 			}
 			owner.install(state);
@@ -2072,7 +2257,6 @@ class Client {
 			this.#cacheSaves?.untrackKey(owner.cacheKey);
 		}
 		this.#windowFreshness.delete(state.subId);
-		this.#windowSnapshotFp.delete(state.subId);
 		this.#windows.delete(state.subId);
 		this.#kernel.transaction(() => {
 			this.#kernel.closeWindow(state.subId);
@@ -2124,6 +2308,7 @@ class Client {
 		if (attempt.expectedEpoch !== undefined && page.epoch !== attempt.expectedEpoch) {
 			throw syncError('Cancelled', 'Initial snapshot belongs to a different epoch.');
 		}
+		const saveSource: SaveSource = attempt.extend || attempt.explicit ? 'refresh' : 'open';
 		const applied = this.#kernel.transaction(() => {
 			const ok = extend
 				? this.#kernel.applyExtend(subId, gen, page)
@@ -2140,26 +2325,16 @@ class Client {
 				const freshness = okFrame.snapshotSeq ?? requestSeq;
 				this.#observeClock(freshness);
 				this.#windowFreshness.set(subId, freshness);
-				let announced = false;
-				const owner = this.#windows.get(subId);
-				if (owner?.cacheKey) {
-					const exported = this.#kernel.exportCacheRecord(subId, this.#principal);
-					const fp = exported
-						? safeRecordFingerprint(positionCacheRecord(exported, owner.cachePermit), (cause) =>
-								this.report(cause)
-							)
-						: undefined;
-					if (fp !== undefined) {
-						this.#windowSnapshotFp.set(subId, fp);
-						this.#leader?.announceCacheFreshness(owner.cacheKey, fp, freshness);
-						announced = true;
-					}
-				}
-				if (!announced && this.role() === 'leader') {
+				if (this.role() === 'leader') {
 					this.#leader?.broadcastClock();
 				}
 			}
-			this.drain();
+			this.#snapshotSaveSource = { subId, source: saveSource };
+			try {
+				this.drain();
+			} finally {
+				this.#snapshotSaveSource = undefined;
+			}
 			return ok;
 		});
 		if (!applied) {
@@ -2541,6 +2716,7 @@ interface WindowReadAttempt {
 	readonly gen: number;
 	repairGen: number;
 	readonly extend: boolean;
+	explicit: boolean;
 	fromRepair: boolean;
 	expectedEpoch?: string;
 }
@@ -2893,13 +3069,22 @@ class ClientWindow implements EventsHandle {
 					attempt.expectedEpoch = repair.expectedEpoch;
 					attempt.fromRepair = true;
 				}
+				if (repair === undefined) {
+					attempt.explicit = true;
+				}
 				if (attempt.repairGen === repairGen) {
 					return pending.task.join(signal);
 				}
 			}
 		}
 		pending?.task.controller.abort();
-		const attempt: WindowReadAttempt = { gen, repairGen, extend, fromRepair: repair !== undefined };
+		const attempt: WindowReadAttempt = {
+			gen,
+			repairGen,
+			extend,
+			explicit: repair === undefined,
+			fromRepair: repair !== undefined
+		};
 		const task: Task<void> = new Task(async (active) => {
 			await Promise.resolve();
 			try {
