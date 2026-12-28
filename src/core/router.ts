@@ -55,7 +55,6 @@ export interface ConnectionSlot {
 	readonly subs: Map<string, SubSlot>;
 	readonly maxPendingBytes: number;
 	readonly maxFrameBytes?: number;
-	readonly cutGrant?: boolean;
 	closed: boolean;
 }
 

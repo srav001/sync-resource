@@ -114,6 +114,7 @@ export interface SnapshotGrantScope {
 	readonly browserGroup?: string;
 	readonly subId?: string;
 	readonly gen?: number;
+	readonly cutGrant?: boolean;
 }
 
 export interface SnapshotReplayOptions {
@@ -520,8 +521,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			return undefined;
 		}
 		if (grant !== true && grant !== undefined) {
-			let token: string | undefined;
 			const scopedSub = grant.subId !== undefined && grant.gen !== undefined;
+			const token = scopedSub && grant.cutGrant ? crypto.randomUUID() : undefined;
 			for (const conn of this.matchingConnections(tenantId, grant)) {
 				let grants = this.#connGrants.get(conn);
 				if (!grants) {
@@ -529,12 +530,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 					this.#connGrants.set(conn, grants);
 				}
 				if (scopedSub) {
-					if (conn.cutGrant) {
-						token ??= crypto.randomUUID();
-						grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
-					} else {
-						grants.bySub.set(grant.subId!, { gen: grant.gen!, scopeKey, epoch, at });
-					}
+					grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
 				} else {
 					grants.byScope.set(scopeKey, { epoch, at });
 				}
@@ -677,7 +673,6 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			subs: new Map(),
 			maxPendingBytes: this.limits.maxPendingBytesPerConn,
 			maxFrameBytes,
-			cutGrant: frame.cutGrant === true,
 			closed: false
 		};
 		const welcome: WelcomeFrame = {

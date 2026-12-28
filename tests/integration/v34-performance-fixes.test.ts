@@ -4437,14 +4437,16 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				kind: inner.kind,
 				responseLimits: inner.responseLimits,
 				connectStream(hello, handlers) {
-					const { cutGrant: _cg, ...legacyHello } = hello;
-					const conn = inner.connectStream(legacyHello, handlers);
+					const conn = inner.connectStream(hello, handlers);
 					return {
 						sendControl: (frames) => conn.sendControl(stripSubCutGrant(frames)),
 						close: () => conn.close()
 					};
 				},
-				snapshot: async (req, signal) => stripCutOffered(await inner.snapshot(req, signal)),
+				snapshot: async (req, signal) => {
+					const { cutGrant: _cg, ...legacyReq } = req;
+					return stripCutOffered(await inner.snapshot(legacyReq, signal));
+				},
 				action: (req, signal) => inner.action(req, signal),
 				jobStatus: (req, signal) => inner.jobStatus(req, signal)
 			});
@@ -5207,6 +5209,473 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				delayALock.resolve();
 				wReopen?.dispose();
 				reopenClient?.$client.dispose();
+				wA.dispose();
+				wB.dispose();
+				tabA.$client.dispose();
+				tabB.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R5.2 #1 (P1): mixed-version tabs — 3.3.0 follower sharing a 3.4.0 leader opens and refreshes replay: false feeds in 1 snapshot over HTTP/SSE and WebSocket', async () => {
+			let snapshotCalls = 0;
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (r) => r.id,
+				sort: (r) => [r.score, r.id],
+				replay: false
+			});
+			const c = contract({ items });
+			const log = txLog();
+			const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'v0' }]]);
+			const server = serve(
+				c,
+				{
+					items: {
+						check: () => {},
+						snapshot: () => {
+							snapshotCalls++;
+							return {
+								at: log.head(principal.tenantId),
+								items: [...rows.values()],
+								range: {},
+								next: 'end'
+							};
+						}
+					}
+				},
+				{ log, authenticate: () => principal }
+			);
+
+			const stripCutOffered = (res: ResFrame): ResFrame => {
+				if (!res.ok) {
+					return res;
+				}
+				const { cutOffered: _co, cutGrant: _cg, ...rest } = res;
+				return rest;
+			};
+			const asLegacy33FollowerPort = (
+				rawPort: ReturnType<ReturnType<typeof createMemoryMultiTabBus>['createTabPort']>
+			) => ({
+				send(message: string) {
+					if (message.startsWith('C\t')) {
+						const envelope = JSON.parse(message.slice(2)) as {
+							readonly type?: string;
+							readonly raw?: string;
+							readonly [k: string]: unknown;
+						};
+						if ((envelope.type === 'sub' || envelope.type === 'req') && typeof envelope.raw === 'string') {
+							const frame = JSON.parse(envelope.raw) as Record<string, unknown>;
+							if (frame.t === 'sub' && Array.isArray(frame.add)) {
+								frame.add = frame.add.map((spec: Record<string, unknown>) => {
+									const { cutGrant: _cg, ...rest } = spec;
+									return rest;
+								});
+								rawPort.send(`C\t${JSON.stringify({ ...envelope, raw: JSON.stringify(frame) })}`);
+								return;
+							}
+							if (frame.t === 'req' && frame.op === 'snapshot') {
+								const { cutGrant: _cg, ...rest } = frame;
+								rawPort.send(`C\t${JSON.stringify({ ...envelope, raw: JSON.stringify(rest) })}`);
+								return;
+							}
+						}
+					}
+					rawPort.send(message);
+				},
+				onMessage(listener: (msg: string) => void) {
+					return rawPort.onMessage((msg) => {
+						if (msg.startsWith('L\t')) {
+							const tabEnd = msg.indexOf('\t', msg.indexOf('\t', 2) + 1);
+							if (tabEnd > 0) {
+								const payload = msg.slice(tabEnd + 1);
+								if (payload.startsWith('{"t":"res",')) {
+									const frame = JSON.parse(payload) as ResFrame;
+									listener(`${msg.slice(0, tabEnd + 1)}${JSON.stringify(stripCutOffered(frame))}`);
+									return;
+								}
+							}
+						}
+						listener(msg);
+					});
+				},
+				dispose: () => rawPort.dispose()
+			});
+			const asLegacy33SnapshotTransport = (inner: SyncTransport): SyncTransport => ({
+				kind: inner.kind,
+				responseLimits: inner.responseLimits,
+				connectStream: (hello, handlers) => inner.connectStream(hello, handlers),
+				snapshot: async (req, signal) => {
+					const { cutGrant: _cg, ...legacyReq } = req;
+					return stripCutOffered(await inner.snapshot(legacyReq, signal));
+				},
+				action: (req, signal) => inner.action(req, signal),
+				jobStatus: (req, signal) => inner.jobStatus(req, signal)
+			});
+
+			try {
+				for (const mode of ['httpSse', 'ws'] as const) {
+					snapshotCalls = 0;
+					const bus = createMemoryMultiTabBus();
+					const makeTransport = () =>
+						mode === 'httpSse'
+							? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+							: wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) });
+					const leader = connect(c, {
+						tabId: `leader-${mode}`,
+						transport: makeTransport(),
+						multiTab: { port: bus.createTabPort(`leader-${mode}`), locks: bus.locks }
+					});
+					const follower33 = connect(c, {
+						tabId: `follower33-${mode}`,
+						transport: asLegacy33SnapshotTransport(makeTransport()),
+						multiTab: {
+							port: asLegacy33FollowerPort(bus.createTabPort(`follower33-${mode}`)),
+							locks: bus.locks
+						}
+					});
+					const lw = leader.items({ board: 'b1' }).window();
+					const fw = follower33.items({ board: 'b2' }).window();
+					try {
+						await expect.poll(() => lw.status() === 'live' && fw.status() === 'live').toBe(true);
+						expect(leader.$client.role()).toBe('leader');
+						expect(follower33.$client.role()).toBe('follower');
+						// 1 snapshot for 3.4.0 leader + 1 snapshot for 3.3.0 follower = 2 total (NOT 3).
+						expect(snapshotCalls).toBe(2);
+
+						// Live commits arrive on the 3.3.0 follower through the 3.4.0 leader's connection.
+						const vNext: Row = { id: 'r1', score: 1, title: `live-${mode}` };
+						rows.set('r1', vNext);
+						await server.commit(
+							'items',
+							{ tenantId: principal.tenantId, params: { board: 'b2' } },
+							(emit) => {
+								emit.upsert(vNext);
+							}
+						);
+						await expect.poll(() => fw.row('r1')?.title).toBe(`live-${mode}`);
+
+						// Refreshing the 3.3.0 follower takes exactly 1 snapshot and stays live.
+						await fw.refresh();
+						await expect.poll(() => fw.status()).toBe('live');
+						expect(snapshotCalls).toBe(3);
+
+						// Refreshing the 3.4.0 leader also takes exactly 1 tokened snapshot and stays live.
+						await lw.refresh();
+						await expect.poll(() => lw.status()).toBe('live');
+						expect(snapshotCalls).toBe(4);
+					} finally {
+						lw.dispose();
+						fw.dispose();
+						leader.$client.dispose();
+						follower33.$client.dispose();
+					}
+				}
+			} finally {
+				server.dispose();
+			}
+		});
+
+		it('R5.2 #2 (P1): successor disposal before blocked predecessor save releases preserves both extended rows and metadata transitions', async () => {
+			// Part A: blocked 1-row predecessor save -> ownership transfer -> successor extends to 2 rows and disposes BEFORE predecessor releases.
+			{
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id]
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const allRows: Row[] = [
+					{ id: '1', score: 1, title: 'one' },
+					{ id: '2', score: 2, title: 'two' }
+				];
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ limit, after }) => {
+								const start = after ? Number(after) : 0;
+								const size = limit ?? 1;
+								const page = allRows.slice(start, start + size);
+								const next = start + size < allRows.length ? String(start + size) : 'end';
+								return { at: log.head(principal.tenantId), items: page, range: {}, next };
+							}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const bus = createMemoryMultiTabBus();
+				const store = memoryCacheAdapter();
+				const predBlocked = gate();
+				const predRelease = gate();
+				let savedKey = '';
+				const predCache: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, expected, permit) {
+						savedKey = key;
+						predBlocked.resolve();
+						await predRelease.promise;
+						return store.saveAtomic(key, record, expected, permit);
+					}
+				};
+				const tabA = connect(c, {
+					tabId: 'a',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: predCache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('a'), locks: bus.locks }
+				});
+				const tabB = connect(c, {
+					tabId: 'b',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: store,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('b'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+				const wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await predBlocked.promise;
+					await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+					tabA.$client.abdicate();
+					await expect.poll(() => tabB.$client.role()).toBe('leader');
+
+					await wB.extend();
+					expect(wB.ids()).toEqual(['1', '2']);
+					// Dispose successor window AND client BEFORE predecessor's blocked 1-row save releases.
+					wB.dispose();
+					tabB.$client.dispose();
+
+					predRelease.resolve();
+					await expect.poll(async () => (await store.load(savedKey))?.ids).toEqual(['1', '2']);
+
+					reopened = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store
+					});
+					wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wReopen!.ids()).toEqual(['1', '2']);
+				} finally {
+					predRelease.resolve();
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wA.dispose();
+					wB.dispose();
+					tabA.$client.dispose();
+					tabB.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part B: blocked meta: null predecessor save -> ownership transfer -> successor refreshes to meta: undefined and disposes BEFORE predecessor releases.
+			{
+				let currentMeta: JsonValue | undefined = null;
+				const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'one' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const bus = createMemoryMultiTabBus();
+				const store = memoryCacheAdapter();
+				const predBlocked = gate();
+				const predRelease = gate();
+				let savedKey = '';
+				const predCache: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, expected, permit) {
+						savedKey = key;
+						if (record.meta === null) {
+							predBlocked.resolve();
+							await predRelease.promise;
+						}
+						return store.saveAtomic(key, record, expected, permit);
+					}
+				};
+				const tabA = connect(c, {
+					tabId: 'a',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: predCache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('a'), locks: bus.locks }
+				});
+				const tabB = connect(c, {
+					tabId: 'b',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: store,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('b'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window();
+				const wB = tabB.items({ board: 'b1' }).window();
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await predBlocked.promise;
+					await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+					tabA.$client.abdicate();
+					await expect.poll(() => tabB.$client.role()).toBe('leader');
+
+					currentMeta = undefined;
+					await wB.refresh();
+					expect(wB.meta()).toBeUndefined();
+					// Dispose successor window AND client BEFORE predecessor's blocked meta: null save releases.
+					wB.dispose();
+					tabB.$client.dispose();
+
+					predRelease.resolve();
+					await expect
+						.poll(async () => {
+							const rec = await store.load(savedKey);
+							return rec !== undefined && rec.meta === undefined;
+						})
+						.toBe(true);
+
+					reopened = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store
+					});
+					wReopen = reopened.items({ board: 'b1' }).window();
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.meta()).toBeUndefined();
+				} finally {
+					predRelease.resolve();
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wA.dispose();
+					wB.dispose();
+					tabA.$client.dispose();
+					tabB.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
+
+		it('R5.2 #3 (P1): leadership change after follower skips overwriting an extended 2-row record preserves [1, 2] (never 1 -> 2 -> 1)', async () => {
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (r) => r.id,
+				sort: (r) => [r.score, r.id]
+			});
+			const c = contract({ items });
+			const log = txLog();
+			const allRows: Row[] = [
+				{ id: '1', score: 1, title: 'one' },
+				{ id: '2', score: 2, title: 'two' }
+			];
+			const server = serve(
+				c,
+				{
+					items: {
+						check: () => {},
+						snapshot: ({ limit, after }) => {
+							const start = after ? Number(after) : 0;
+							const size = limit ?? 1;
+							const page = allRows.slice(start, start + size);
+							const next = start + size < allRows.length ? String(start + size) : 'end';
+							return { at: log.head(principal.tenantId), items: page, range: {}, next };
+						}
+					}
+				},
+				{ log, authenticate: () => principal }
+			);
+			const bus = createMemoryMultiTabBus();
+			const store = memoryCacheAdapter();
+			const savedLengths: number[] = [];
+			let savedKey = '';
+			const tracked: CacheAdapter = {
+				...store,
+				async saveAtomic(key, record, expected, permit) {
+					savedKey = key;
+					const ok = await store.saveAtomic(key, record, expected, permit);
+					if (ok) {
+						savedLengths.push(record.ids.length);
+					}
+					return ok;
+				}
+			};
+			const tabA = connect(c, {
+				tabId: 'a',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: tracked,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('a'), locks: bus.locks }
+			});
+			const tabB = connect(c, {
+				tabId: 'b',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: tracked,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('b'), locks: bus.locks }
+			});
+			const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+			const wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+			let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+			let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+			try {
+				await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+				await expect.poll(() => savedLengths).toEqual([1]);
+
+				// Leader A extends to 2 rows -> persisted lengths become [1, 2].
+				await wA.extend();
+				expect(wA.ids()).toEqual(['1', '2']);
+				await expect.poll(() => savedLengths).toEqual([1, 2]);
+
+				// Step 1: A closes wA while remaining leader -> follower B takes ownership of the key and skips overwriting ['1', '2'] with its 1-row state.
+				wA.dispose();
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				expect((await store.load(savedKey))?.ids).toEqual(['1', '2']);
+				expect(savedLengths).toEqual([1, 2]);
+
+				// Step 2: A disposes -> follower B becomes leader and runs queueCacheSaves() for its 1-row window -> MUST NOT overwrite ['1', '2'] back to ['1']!
+				tabA.$client.dispose();
+				await expect.poll(() => tabB.$client.role()).toBe('leader');
+				await expect.poll(() => wB.status()).toBe('live');
+				await new Promise((resolve) => setTimeout(resolve, 40));
+
+				expect((await store.load(savedKey))?.ids).toEqual(['1', '2']);
+				expect(savedLengths).toEqual([1, 2]);
+
+				// Reopening from cache restores BOTH rows ['1', '2'].
+				reopened = connect(c, {
+					multiTab: false,
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: store
+				});
+				wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
+				await expect.poll(() => wReopen!.ids()).toEqual(['1', '2']);
+			} finally {
+				wReopen?.dispose();
+				reopened?.$client.dispose();
 				wA.dispose();
 				wB.dispose();
 				tabA.$client.dispose();

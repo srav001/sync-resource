@@ -638,7 +638,12 @@ interface CapturedSave {
 
 type QueuedSavePayload =
 	| { readonly mode: 'lazy' }
-	| { readonly mode: 'captured'; readonly capture: CapturedSave; readonly fingerprint: string };
+	| {
+			readonly mode: 'captured';
+			readonly capture: CapturedSave;
+			readonly fingerprint: string;
+			readonly handoff: boolean;
+	  };
 
 type QueuedCacheEntry = {
 	readonly state: 'queued';
@@ -664,8 +669,8 @@ function isSupersededByExisting(
 	existingFp: string | undefined,
 	record: CachedWindowRecord,
 	fingerprint: string,
-	liveOwned: boolean,
-	lastLocalPersisted: string | undefined
+	handoff: boolean,
+	lastWrittenBySelf: string | undefined
 ): boolean {
 	if (existingFp === fingerprint) {
 		return true;
@@ -681,8 +686,14 @@ function isSupersededByExisting(
 	if (existing.checkpoint > record.checkpoint) {
 		return true;
 	}
-	if (existing.checkpoint === record.checkpoint && existingFp !== lastLocalPersisted) {
-		return !liveOwned || existing.ids.length > record.ids.length;
+	if (existing.checkpoint === record.checkpoint) {
+		if (existing.ids.length > record.ids.length) {
+			return true;
+		}
+		if (record.ids.length > existing.ids.length) {
+			return false;
+		}
+		return handoff && existingFp !== lastWrittenBySelf;
 	}
 	return false;
 }
@@ -694,6 +705,7 @@ interface CacheSchedulerDeps {
 	readonly version: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
+	readonly hasOtherOwner: (key: string) => boolean;
 	readonly isCurrent: (command: SaveCommand) => boolean;
 	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
 	readonly onError: (cause: unknown) => void;
@@ -703,6 +715,7 @@ class CacheSaveScheduler {
 	readonly #entries = new Map<string, CacheSaveEntry>();
 	readonly #tracked = new Map<string, number>();
 	readonly #persisted = new Map<string, string>();
+	readonly #writtenBySelf = new Map<string, string>();
 	readonly #activeWrites = new Map<string, number>();
 	readonly #deps: CacheSchedulerDeps;
 
@@ -719,6 +732,7 @@ class CacheSaveScheduler {
 			}
 		} else if (!this.#activeWrites.has(key)) {
 			this.#persisted.delete(key);
+			this.#writtenBySelf.delete(key);
 		}
 	}
 
@@ -786,7 +800,7 @@ class CacheSaveScheduler {
 		}
 	}
 
-	captureKey(key: string, subId: string): void {
+	captureKey(key: string, subId: string, handoff = false): void {
 		const entry = this.#entries.get(key);
 		if (!entry || entry.command.subId !== subId) {
 			return;
@@ -794,14 +808,14 @@ class CacheSaveScheduler {
 		if (entry.state === 'dirty') {
 			this.#entries.delete(key);
 		} else {
-			this.#flushEntry(key, entry, true);
+			this.#flushEntry(key, entry, true, handoff);
 		}
 	}
 
-	flushAll(captureNow: boolean): void {
+	flushAll(captureNow: boolean, handoff?: (key: string) => boolean): void {
 		for (const [key, entry] of this.#entries) {
 			if (entry.state !== 'dirty') {
-				this.#flushEntry(key, entry, captureNow);
+				this.#flushEntry(key, entry, captureNow, handoff?.(key) ?? false);
 			}
 		}
 	}
@@ -814,6 +828,7 @@ class CacheSaveScheduler {
 	): void {
 		for (const key of keys) {
 			this.#persisted.delete(key);
+			this.#writtenBySelf.delete(key);
 		}
 		for (const [key, entry] of this.#entries) {
 			if (
@@ -825,7 +840,7 @@ class CacheSaveScheduler {
 				this.#entries.delete(key);
 				this.#cleanupIfUntracked(key);
 			} else if (entry.state === 'scheduled') {
-				this.#flushEntry(key, entry, false);
+				this.#flushEntry(key, entry, false, false);
 			}
 		}
 	}
@@ -842,6 +857,7 @@ class CacheSaveScheduler {
 	#cleanupIfUntracked(key: string): void {
 		if (!this.#tracked.has(key) && !this.#activeWrites.has(key) && !this.#entries.has(key)) {
 			this.#persisted.delete(key);
+			this.#writtenBySelf.delete(key);
 		}
 	}
 
@@ -867,7 +883,12 @@ class CacheSaveScheduler {
 		return true;
 	}
 
-	#flushEntry(key: string, entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>, captureNow: boolean): void {
+	#flushEntry(
+		key: string,
+		entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>,
+		captureNow: boolean,
+		handoff: boolean
+	): void {
 		if (entry.state === 'scheduled') {
 			clearTimeout(entry.timer);
 		}
@@ -893,7 +914,7 @@ class CacheSaveScheduler {
 			this.#cleanupIfUntracked(key);
 			return;
 		}
-		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint };
+		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint, handoff };
 		if (entry.state === 'queued') {
 			entry.payload = payload;
 		} else {
@@ -938,14 +959,16 @@ class CacheSaveScheduler {
 				const stored = await this.#deps.cache.load(key);
 				if (stored) {
 					const storedFp = this.#safeFingerprint(stored);
+					const handoff =
+						queued.payload.mode === 'captured' && (queued.payload.handoff || this.#deps.hasOtherOwner(key));
 					if (
 						isSupersededByExisting(
 							stored,
 							storedFp,
 							resolved.record,
 							fingerprint,
-							owned && queued.payload.mode === 'lazy',
-							this.#persisted.get(key)
+							handoff,
+							this.#writtenBySelf.get(key)
 						)
 					) {
 						if (storedFp !== undefined) {
@@ -965,6 +988,7 @@ class CacheSaveScheduler {
 			);
 			if (accepted) {
 				this.#persisted.set(key, fingerprint);
+				this.#writtenBySelf.set(key, fingerprint);
 			}
 		};
 		this.#deps.work
@@ -1065,7 +1089,7 @@ class Client {
 	>();
 	readonly #keyMembers = new Map<string, Set<string>>();
 	readonly #publishedOwners = new Map<string, string>();
-	readonly #ownedCacheKeys = new Set<string>();
+	readonly #cacheOwners = new Map<string, string>();
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
@@ -1148,6 +1172,7 @@ class Client {
 				version: this.#version,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
 				isOwner: (key) => this.#isCacheOwner(key),
+				hasOtherOwner: (key) => this.#hasOtherCacheOwner(key),
 				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
 				capture: (command) => {
 					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
@@ -1175,13 +1200,12 @@ class Client {
 				}
 			});
 			this.#leader.onCacheOwner((key, owner) => {
-				const owned = owner === this.#tabId;
-				if (owned) {
-					this.#ownedCacheKeys.add(key);
+				if (owner !== undefined) {
+					this.#cacheOwners.set(key, owner);
 				} else {
-					this.#ownedCacheKeys.delete(key);
+					this.#cacheOwners.delete(key);
 				}
-				this.#cacheSaves?.setOwned(key, owned);
+				this.#cacheSaves?.setOwned(key, owner === this.#tabId);
 			});
 			this.#leader.onSubFailed((subId, gen, wireError) => {
 				const error = fromWireError(wireError);
@@ -1228,12 +1252,12 @@ class Client {
 				const suspended = next === 'paused';
 				activeRole = next;
 				this.#term = term;
-				if (suspended || termChanged || (wasLeader && !isLeader)) {
-					this.#cacheSaves?.flushAll(true);
+				if ((suspended || termChanged || (wasLeader && !isLeader)) && !this.#disposed) {
+					this.#cacheSaves?.flushAll(true, () => true);
 					this.#flushOutbox();
 				}
 				if (suspended || termChanged || wasLeader || isLeader) {
-					this.#ownedCacheKeys.clear();
+					this.#cacheOwners.clear();
 				}
 				if (suspended || termChanged || (!isLeader && this.#connection)) {
 					this.#disconnect(suspended);
@@ -1261,7 +1285,7 @@ class Client {
 		if (this.#leader && !event.persisted) {
 			return this.dispose();
 		}
-		this.#cacheSaves?.flushAll(true);
+		this.#cacheSaves?.flushAll(true, () => true);
 		this.#flushOutbox();
 	};
 
@@ -1279,7 +1303,7 @@ class Client {
 		globalThis.removeEventListener?.('focus', this.notifyFocus);
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		globalThis.document?.removeEventListener('visibilitychange', this.#visibilityChange);
-		this.#cacheSaves?.flushAll(true);
+		this.#cacheSaves?.flushAll(true, (key) => this.#hasOtherCachePeer(key));
 		this.#flushOutbox();
 		this.#disconnect();
 		this.#readLifetime.abort();
@@ -1295,7 +1319,7 @@ class Client {
 		}
 		this.#actions.clear();
 		this.#cacheKeys.clear();
-		this.#ownedCacheKeys.clear();
+		this.#cacheOwners.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -1318,7 +1342,7 @@ class Client {
 			this.#leader.abdicate();
 			return;
 		}
-		this.#cacheSaves?.flushAll(true);
+		this.#cacheSaves?.flushAll(true, () => true);
 		this.#flushOutbox();
 		this.#disconnect(true);
 	};
@@ -1372,8 +1396,7 @@ class Client {
 					clientId: this.#namespace,
 					term: this.#term,
 					contractVersion: this.#version,
-					sessionGen: generation,
-					cutGrant: true
+					sessionGen: generation
 				},
 				{
 					onLine: (line) =>
@@ -1671,7 +1694,36 @@ class Client {
 			const published = this.#publishedOwners.get(key);
 			return published === undefined || published === this.#tabId;
 		}
-		return this.#ownedCacheKeys.has(key);
+		return this.#cacheOwners.get(key) === this.#tabId;
+	}
+
+	#hasOtherCacheOwner(key: string): boolean {
+		if (this.#disposed) {
+			return false;
+		}
+		const owner = this.role() === 'leader' ? this.#publishedOwners.get(key) : this.#cacheOwners.get(key);
+		return owner !== undefined && owner !== this.#tabId;
+	}
+
+	#hasOtherCachePeer(key: string): boolean {
+		if (!this.#leader) {
+			return false;
+		}
+		if (this.role() === 'leader') {
+			const published = this.#publishedOwners.get(key);
+			if (published !== undefined && published !== this.#tabId) {
+				return true;
+			}
+			for (const subId of this.#keyMembers.get(key) ?? []) {
+				const tab = tabOf(subId);
+				if (tab !== this.#tabId && this.#leader.isCacheTab(tab)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		const owner = this.#cacheOwners.get(key);
+		return owner !== undefined && owner !== this.#tabId;
 	}
 
 	#physicalSend(frame: ClientWireFrame): void {
@@ -2005,7 +2057,7 @@ class Client {
 
 	closeWindow(owner: ClientWindow, state: WindowState): void {
 		if (owner.cacheKey) {
-			this.#cacheSaves?.captureKey(owner.cacheKey, state.subId);
+			this.#cacheSaves?.captureKey(owner.cacheKey, state.subId, this.#hasOtherCachePeer(owner.cacheKey));
 			this.#cacheSaves?.untrackKey(owner.cacheKey);
 		}
 		this.#windows.delete(state.subId);
@@ -2032,7 +2084,8 @@ class Client {
 			after: extend ? state.next : state.after,
 			subId,
 			clientNamespace: this.#namespace,
-			gen
+			gen,
+			cutGrant: !extend || undefined
 		};
 		let response: ResFrame;
 		let validated = false;

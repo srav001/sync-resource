@@ -40,7 +40,6 @@ interface Handshake {
 export interface HelloFrame extends Handshake {
 	readonly t: 'hello';
 	readonly clientId: string;
-	readonly cutGrant?: boolean;
 }
 
 export interface WelcomeFrame extends Required<Handshake> {
@@ -104,6 +103,7 @@ export interface SnapshotReqFrame extends FeedRequest, SnapshotWindow {
 	readonly query?: JsonValue;
 	readonly subId?: string;
 	readonly gen?: number;
+	readonly cutGrant?: boolean;
 }
 
 export interface ActionReqFrame extends FeedRequest {
@@ -386,7 +386,8 @@ function isReq(value: JsonObject): boolean {
 				optional(value.query, isJsonValue) &&
 				hasWindow(value) &&
 				optional(value.subId, isSubId) &&
-				optional(value.gen, isPosInt)
+				optional(value.gen, isPosInt) &&
+				optional(value.cutGrant, isBoolean)
 			);
 		case 'action':
 			return (
@@ -500,8 +501,7 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 		isHandshake(value) &&
 		isString(value.clientId) &&
 		optional(value.sessionGen, isFiniteNumber) &&
-		optional(value.maxFrameBytes, isFiniteNumber) &&
-		optional(value.cutGrant, isBoolean),
+		optional(value.maxFrameBytes, isFiniteNumber),
 	sub: ({ add, remove }) =>
 		optional(add, (items) => listOf(items, isSubAdd)) && optional(remove, (items) => listOf(items, isSubRemove)),
 	req: isReq,

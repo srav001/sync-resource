@@ -388,7 +388,8 @@ export function* snapshotReplyPlan<Query>(
 					clientNamespace: namespace,
 					browserGroup: principal.browserGroup,
 					subId: frame.subId,
-					gen: frame.gen
+					gen: frame.gen,
+					cutGrant: frame.cutGrant === true
 				}
 			: false;
 	const replay = kernel.snapshotReplayPlan(
