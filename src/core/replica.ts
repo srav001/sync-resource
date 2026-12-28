@@ -317,6 +317,32 @@ function popHeap(heap: number[]): number | undefined {
 	return min;
 }
 
+function compactHeap(index: PruneIndex): void {
+	const { heap } = index;
+	heap.length = 0;
+	for (const at of index.byAt.keys()) {
+		heap.push(at);
+	}
+	const half = heap.length >> 1;
+	for (let i = half - 1; i >= 0; i--) {
+		let parent = i;
+		const value = heap[parent]!;
+		while (parent < half) {
+			let child = (parent << 1) + 1;
+			const right = child + 1;
+			if (right < heap.length && heap[right]! < heap[child]!) {
+				child = right;
+			}
+			if (value <= heap[child]!) {
+				break;
+			}
+			heap[parent] = heap[child]!;
+			parent = child;
+		}
+		heap[parent] = value;
+	}
+}
+
 export class ReplicaStore {
 	readonly replicas = new Map<string, ScopeReplica>();
 	readonly windowsBySubId = new Map<string, WindowState>();
@@ -748,6 +774,9 @@ export class ReplicaStore {
 			const priorBucket = index.byAt.get(previous.at);
 			if (priorBucket?.delete(key) && !priorBucket.size) {
 				index.byAt.delete(previous.at);
+				if (index.heap.length > index.byAt.size * 2 + 16) {
+					compactHeap(index);
+				}
 			}
 			index.blocked.delete(key);
 		}
@@ -768,6 +797,10 @@ export class ReplicaStore {
 		const index = this.#getPruneIndex(replica);
 		const isRetained = (key: string) =>
 			options?.retained ? options.retained.has(key) : this.#isRetained(replica, key);
+		const retire = (key: string, at: number) => {
+			replica.tombstones.delete(key);
+			replica.prunedThrough = Math.max(replica.prunedThrough, at);
+		};
 		while (index.heap.length && index.heap[0]! <= oldest) {
 			const at = popHeap(index.heap)!;
 			const keys = index.byAt.get(at);
@@ -783,13 +816,12 @@ export class ReplicaStore {
 				if (isRetained(key)) {
 					index.blocked.add(key);
 				} else {
-					replica.tombstones.delete(key);
-					replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
+					retire(key, tombstone.at);
 				}
 			}
 		}
 		if (index.blocked.size && (options?.checkBlocked || options?.unretained?.size)) {
-			const targets = options.checkBlocked ? [...index.blocked] : options.unretained!;
+			const targets = options.checkBlocked ? index.blocked : options.unretained!;
 			for (const key of targets) {
 				if (!index.blocked.has(key)) {
 					continue;
@@ -802,8 +834,7 @@ export class ReplicaStore {
 					this.#indexTombstone(index, key, tombstone.at);
 				} else if (!isRetained(key)) {
 					index.blocked.delete(key);
-					replica.tombstones.delete(key);
-					replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
+					retire(key, tombstone.at);
 				}
 			}
 		}

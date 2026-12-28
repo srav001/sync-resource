@@ -386,7 +386,18 @@ export function* snapshotReplyPlan<Query>(
 		{
 			actorId: principal.actorId,
 			principalId: principal.principalId,
-			grant: frame.op === 'snapshot',
+			grant:
+				frame.op === 'snapshot'
+					? {
+							principalId: principal.principalId,
+							actorId: principal.actorId,
+							authSession: principal.authSession,
+							clientNamespace: namespace,
+							browserGroup: principal.browserGroup,
+							subId: frame.subId,
+							gen: frame.gen
+						}
+					: false,
 			sourceScopes,
 			query: frame.query
 		},

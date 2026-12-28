@@ -25,6 +25,7 @@ export {
 	encodeSseLine,
 	encodeWireFrame,
 	formatSubTarget,
+	hasUpgradeHelloParam,
 	parseSubTarget,
 	parseWireLine
 } from './protocol.ts';

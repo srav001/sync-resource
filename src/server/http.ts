@@ -4,6 +4,7 @@ import {
 	byteLengthUtf8,
 	decodeClientFrame,
 	encodeWireFrame,
+	hasUpgradeHelloParam,
 	isFiniteNumber,
 	isJsonObject,
 	isString,
@@ -270,14 +271,7 @@ function toHeaders(headers: NodeHeaders = {}): Headers {
 export function readUpgradeHello(reqUrl: string | URL, headers?: NodeHeaders): HelloFrame | undefined {
 	const url = reqUrl instanceof URL ? reqUrl : new URL(reqUrl, 'http://localhost');
 	const normalized = toHeaders(headers);
-	let hasUpgradeParam = false;
-	for (const key of url.searchParams.keys()) {
-		if (key.startsWith(UPGRADE_HELLO_PREFIX)) {
-			hasUpgradeParam = true;
-			break;
-		}
-	}
-	if (hasUpgradeParam) {
+	if (hasUpgradeHelloParam(url.searchParams)) {
 		if (url.searchParams.get(UPGRADE_HELLO_MARKER) !== '1') {
 			throw protocol('Expected hello');
 		}
@@ -603,14 +597,19 @@ function sendFrame(kernel: SyncHttpDriver['kernel'], connId: string, frame: Serv
 	}
 }
 
-function boundSubResultEntry(entry: SubResultEntry, maxEntryBytes: number): SubResultEntry {
-	if (entry.status !== 'denied' || !entry.error || byteLengthUtf8(JSON.stringify(entry)) <= maxEntryBytes) {
-		return entry;
+function boundSubResultEntry(
+	entry: SubResultEntry,
+	maxEntryBytes: number
+): { readonly entry: SubResultEntry; readonly bytes: number } {
+	const initialBytes = byteLengthUtf8(JSON.stringify(entry));
+	if (entry.status !== 'denied' || !entry.error || initialBytes <= maxEntryBytes) {
+		return { entry, bytes: initialBytes };
 	}
 	const { details: _details, ...baseError } = entry.error;
 	const withoutDetails: SubResultEntry = { ...entry, error: baseError };
-	if (byteLengthUtf8(JSON.stringify(withoutDetails)) <= maxEntryBytes) {
-		return withoutDetails;
+	const baseBytes = byteLengthUtf8(JSON.stringify(withoutDetails));
+	if (baseBytes <= maxEntryBytes) {
+		return { entry: withoutDetails, bytes: baseBytes };
 	}
 	const { message } = baseError;
 	const candidate = (length: number): SubResultEntry => ({
@@ -633,7 +632,8 @@ function boundSubResultEntry(entry: SubResultEntry, maxEntryBytes: number): SubR
 			low--;
 		}
 	}
-	return candidate(low);
+	const bounded = candidate(low);
+	return { entry: bounded, bytes: byteLengthUtf8(JSON.stringify(bounded)) };
 }
 
 function sendSubResult(kernel: SyncHttpDriver['kernel'], connId: string, frame: SubResultFrame): void {
@@ -641,18 +641,10 @@ function sendSubResult(kernel: SyncHttpDriver['kernel'], connId: string, frame: 
 	const conn = kernel.validateTerm(connId);
 	const maxBytes = conn.maxFrameBytes ?? kernel.limits.maxFrameBytes;
 	const maxEntryBytes = maxBytes - SUB_RESULT_ENVELOPE_BYTES;
-	if (results.length <= 1) {
-		sendFrame(kernel, connId, {
-			t: 'subResult',
-			results: results.length === 1 ? [boundSubResultEntry(results[0]!, maxEntryBytes)] : results
-		});
-		return;
-	}
 	let batch: SubResultEntry[] = [];
 	let bytes = SUB_RESULT_ENVELOPE_BYTES;
 	for (const rawEntry of results) {
-		const entry = boundSubResultEntry(rawEntry, maxEntryBytes);
-		const entryBytes = byteLengthUtf8(JSON.stringify(entry));
+		const { entry, bytes: entryBytes } = boundSubResultEntry(rawEntry, maxEntryBytes);
 		const nextBytes = bytes + entryBytes + Number(batch.length > 0);
 		if (batch.length > 0 && nextBytes > maxBytes) {
 			sendFrame(kernel, connId, { t: 'subResult', results: batch });
@@ -1069,16 +1061,12 @@ export function websocketDriver(
 							offered ? { ...result, cutOffered: true } : result,
 							{ maxFrameBytes: conn.maxFrameBytes, active: eligible }
 						);
-					} catch (cause) {
-						if (offered) {
+					} finally {
+						if (offered && (!sent || !eligible())) {
 							subscriptions.clearOffer(conn, frame);
 						}
-						throw cause;
 					}
 					if (!sent || !eligible()) {
-						if (offered) {
-							subscriptions.clearOffer(conn, frame);
-						}
 						if (eligible()) {
 							sink.close('slow_reader');
 						} else if (active()) {

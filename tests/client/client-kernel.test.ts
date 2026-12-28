@@ -198,6 +198,77 @@ describe('client kernel windows', () => {
 		expect(a).toMatchObject({ debt: false, status: 'live', at: 2 });
 	});
 
+	it('retires repair retry budget on confirmed cuts while keeping consecutive unconfirmed repairs bounded', () => {
+		const kernel = client();
+		welcome(kernel);
+		const window = open(kernel);
+		kernel.registerWindow(window.subId);
+		kernel.drainCommands();
+
+		// Four consecutive independent repair cycles that each confirm their offered cut must all succeed.
+		for (let cycle = 1; cycle <= 4; cycle++) {
+			if (cycle > 1) {
+				// Simulate a manual refresh that falls back to gen++ registration (not cutOffered), then server offers cut.
+				expect(
+					kernel.applySnapshot(window.subId, window.gen, { at: cycle, epoch, items: [task('t1', cycle)] })
+				).toBe(true);
+				const sent = kernel.drainCommands().filter((c) => c.type === 'send');
+				expect(sent.some((c) => c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)).toBe(true);
+			}
+			kernel.handleFrame({
+				t: 'subResult',
+				results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: cycle }]
+			});
+			const repairCmd = kernel.drainCommands().find((c) => c.type === 'needSnapshot');
+			expect(repairCmd).toBeDefined();
+			expect(
+				kernel.applySnapshot(
+					window.subId,
+					window.gen,
+					{ at: cycle, epoch, items: [task('t1', cycle)] },
+					window.repairGen,
+					true
+				)
+			).toBe(true);
+			const ackCmd = kernel.drainCommands().find((c) => c.type === 'send' && c.frame.t === 'ack');
+			expect(ackCmd).toBeDefined();
+			expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
+		}
+
+		// Consecutive unconfirmed repairs within ONE lifecycle still fail boundedly with Unavailable.
+		kernel.handleFrame({
+			t: 'subResult',
+			results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: 5 }]
+		});
+		kernel.drainCommands();
+		for (let attempt = 1; attempt <= 2; attempt++) {
+			expect(
+				kernel.applySnapshot(
+					window.subId,
+					window.gen,
+					{ at: 5, epoch, items: [task('t1', 5)] },
+					window.repairGen,
+					false
+				)
+			).toBe(true);
+			kernel.drainCommands();
+			kernel.handleFrame({
+				t: 'subResult',
+				results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: 5 }]
+			});
+			const commands = kernel.drainCommands();
+			if (attempt < 2) {
+				expect(commands.some((c) => c.type === 'needSnapshot')).toBe(true);
+			} else {
+				expect(commands).toContainEqual({
+					type: 'error',
+					error: expect.objectContaining({ _tag: 'Unavailable' })
+				});
+				expect(window.error?._tag).toBe('Unavailable');
+			}
+		}
+	});
+
 	const orders = [
 		['receipt', 'a', 'b'],
 		['receipt', 'b', 'a'],

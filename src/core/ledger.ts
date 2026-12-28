@@ -248,6 +248,46 @@ function setOverlay(
 	}
 }
 
+export function projectPickRow(
+	row: JsonValue | undefined,
+	key: string,
+	pickFields: readonly PropertyKey[],
+	patchOps: readonly RecordedPatchOp[],
+	missingFields?: JsonObject
+): JsonValue | undefined {
+	const pick = (source: JsonValue): JsonObject =>
+		Object.fromEntries(
+			isJsonObject(source)
+				? pickFields.flatMap((field) => {
+						const name = String(field);
+						return Object.hasOwn(source, name) ? [[name, source[name]!]] : [];
+					})
+				: []
+		);
+	for (const op of patchOps) {
+		if (op.key !== key) {
+			continue;
+		}
+		if (op.kind === 'put') {
+			row = pick(op.row);
+		} else if (op.kind === 'remove') {
+			row = undefined;
+		} else if (isJsonObject(row)) {
+			const selected = pick(op.fields);
+			if (Object.keys(selected).length) {
+				row = { ...row, ...selected };
+			}
+		}
+	}
+	if (missingFields && isJsonObject(row)) {
+		const selected = pick(missingFields);
+		if (Object.keys(selected).length) {
+			row = { ...row, ...selected };
+		}
+	}
+	return row;
+}
+
 export class PendingLedger {
 	readonly #entries = new Map<string, Entry>();
 	readonly #scopes = new Map<string, ScopeEntries>();
@@ -465,37 +505,6 @@ export class PendingLedger {
 		return scope
 			? this.#rebase(replica, scope, new Map([...changedRows].map((key) => [key, 0])), [])
 			: { affectedKeys: new Set(), cancelled: [] };
-	}
-
-	projectPickLens(sourceScopeKey: string, pickFields: readonly PropertyKey[]): readonly RecordedPatchOp[] {
-		const pick = (row: JsonValue) =>
-			Object.fromEntries(
-				isJsonObject(row)
-					? pickFields.flatMap((key) => {
-							const field = String(key);
-							return Object.hasOwn(row, field) ? [[field, row[field]!]] : [];
-						})
-					: []
-			);
-		const ops: RecordedPatchOp[] = [];
-		for (const entry of this.#scopes.get(sourceScopeKey)?.entries ?? []) {
-			if (entry.covered) {
-				continue;
-			}
-			for (const op of entry.mutation.patchOps) {
-				if (op.kind === 'remove') {
-					ops.push(op);
-				} else if (op.kind === 'put') {
-					ops.push({ ...op, row: pick(op.row) });
-				} else {
-					const fields = pick(op.fields);
-					if (Object.keys(fields).length) {
-						ops.push({ ...op, fields });
-					}
-				}
-			}
-		}
-		return ops;
 	}
 
 	purgeScope(scopeKey: string, replica: ScopeReplica): LedgerChanges {

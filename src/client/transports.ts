@@ -5,6 +5,7 @@ import {
 	decodeServerFrame,
 	DEFAULT_MAX_FRAME_BYTES,
 	encodeWireFrame,
+	hasUpgradeHelloParam,
 	isJsonObject,
 	isString,
 	normalizeSyncError,
@@ -162,12 +163,8 @@ function appendUpgradeHello(
 	const hash = hashIndex === -1 ? '' : baseUrl.slice(hashIndex);
 	const queryIndex = beforeHash.indexOf('?');
 	const existingQuery = queryIndex === -1 ? '' : beforeHash.slice(queryIndex + 1);
-	if (existingQuery) {
-		for (const key of new URLSearchParams(existingQuery).keys()) {
-			if (key.startsWith(UPGRADE_HELLO_PREFIX)) {
-				return { url: baseUrl, sendHelloOnOpen: true };
-			}
-		}
+	if (existingQuery && hasUpgradeHelloParam(new URLSearchParams(existingQuery))) {
+		throw syncError('Protocol', 'WebSocket URL cannot contain reserved _sr_* query parameters with upgradeHello.');
 	}
 	const encoded = helloParams(hello, UPGRADE_HELLO_PREFIX).toString();
 	const separator = queryIndex === -1 ? '?' : existingQuery.length === 0 || existingQuery.endsWith('&') ? '' : '&';

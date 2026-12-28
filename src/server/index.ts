@@ -111,6 +111,7 @@ export type {
 	PrincipalContext,
 	PublishCommitInput,
 	ResolvedSub,
+	SnapshotGrantScope,
 	SnapshotReplayOptions,
 	SnapshotRow,
 	SubApplication

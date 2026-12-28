@@ -106,11 +106,21 @@ export interface PositionedSnapshot {
 	readonly includedMutations?: readonly string[];
 }
 
+export interface SnapshotGrantScope {
+	readonly principalId: string;
+	readonly actorId: string;
+	readonly authSession: string;
+	readonly clientNamespace?: string;
+	readonly browserGroup?: string;
+	readonly subId?: string;
+	readonly gen?: number;
+}
+
 export interface SnapshotReplayOptions {
 	readonly now?: number;
 	readonly actorId?: string;
 	readonly principalId?: string;
-	readonly grant?: boolean;
+	readonly grant?: boolean | SnapshotGrantScope;
 	readonly query?: JsonValue;
 	readonly matches?: (wire: JsonValue) => boolean | 'server-filtered';
 	readonly sourceScopes?: readonly string[];
@@ -452,13 +462,57 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #initialEpoch: string;
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
 	readonly #snapshotGrants = new Map<string, number>();
+	readonly #connGrants = new WeakMap<
+		ConnectionSlot,
+		{
+			readonly bySub: Map<
+				string,
+				{ readonly gen: number; readonly scopeKey: string; readonly epoch: string; readonly at: number }
+			>;
+			readonly byScope: Map<string, { readonly epoch: string; readonly at: number }>;
+		}
+	>();
 
 	#grantKey(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): string {
 		return `${tenantId}\0${principalId}\0${scopeKey}\0${epoch}\0${at}`;
 	}
 
-	#grantSnapshot(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): void {
-		const key = this.#grantKey(tenantId, principalId, scopeKey, epoch, at);
+	#grantSnapshot(
+		tenantId: string,
+		scopeKey: string,
+		epoch: string,
+		at: number,
+		grant: boolean | SnapshotGrantScope | undefined,
+		principalId?: string
+	): void {
+		if (grant === false) {
+			return;
+		}
+		if (grant !== true && grant !== undefined) {
+			for (const conn of this.router.principalConns.get(grant.principalId) ?? []) {
+				if (
+					conn.tenantId !== tenantId ||
+					conn.actorId !== grant.actorId ||
+					conn.authSession !== grant.authSession ||
+					(grant.clientNamespace !== undefined && conn.clientNamespace !== grant.clientNamespace) ||
+					(grant.browserGroup !== undefined && grant.browserGroup !== conn.browserGroup)
+				) {
+					continue;
+				}
+				let grants = this.#connGrants.get(conn);
+				if (!grants) {
+					grants = { bySub: new Map(), byScope: new Map() };
+					this.#connGrants.set(conn, grants);
+				}
+				if (grant.subId !== undefined && grant.gen !== undefined) {
+					grants.bySub.set(grant.subId, { gen: grant.gen, scopeKey, epoch, at });
+				} else {
+					grants.byScope.set(scopeKey, { epoch, at });
+				}
+			}
+			return;
+		}
+		const key = this.#grantKey(tenantId, principalId ?? '', scopeKey, epoch, at);
 		this.#snapshotGrants.set(key, (this.#snapshotGrants.get(key) ?? 0) + 1);
 		if (this.#snapshotGrants.size > 4096) {
 			const oldest = this.#snapshotGrants.keys().next().value;
@@ -468,18 +522,48 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 	}
 
-	#consumeSnapshotGrant(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): boolean {
-		const key = this.#grantKey(tenantId, principalId, scopeKey, epoch, at);
-		const count = this.#snapshotGrants.get(key) ?? 0;
-		if (count <= 0) {
-			return false;
+	#consumeLegacyGrant(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): boolean {
+		for (const candidate of principalId ? [principalId, ''] : ['']) {
+			const key = this.#grantKey(tenantId, candidate, scopeKey, epoch, at);
+			const count = this.#snapshotGrants.get(key) ?? 0;
+			if (count > 0) {
+				if (count === 1) {
+					this.#snapshotGrants.delete(key);
+				} else {
+					this.#snapshotGrants.set(key, count - 1);
+				}
+				return true;
+			}
 		}
-		if (count === 1) {
-			this.#snapshotGrants.delete(key);
-		} else {
-			this.#snapshotGrants.set(key, count - 1);
+		return false;
+	}
+
+	#consumeSnapshotGrant(
+		conn: ConnectionSlot,
+		subId: string,
+		gen: number,
+		scopeKey: string,
+		epoch: string,
+		at: number
+	): boolean {
+		const grants = this.#connGrants.get(conn);
+		const entry = grants?.bySub.get(subId);
+		if (
+			entry &&
+			entry.scopeKey === scopeKey &&
+			entry.epoch === epoch &&
+			entry.at === at &&
+			(gen === entry.gen || gen === entry.gen + 1)
+		) {
+			grants!.bySub.delete(subId);
+			return true;
 		}
-		return true;
+		const scoped = grants?.byScope.get(scopeKey);
+		if (scoped && scoped.epoch === epoch && scoped.at === at) {
+			grants!.byScope.delete(scopeKey);
+			return true;
+		}
+		return this.#consumeLegacyGrant(conn.tenantId, conn.principalId, scopeKey, epoch, at);
 	}
 
 	constructor(
@@ -606,6 +690,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			throw syncError('Revoked', 'Subscription authorization is no longer current');
 		}
 		for (const { subId, gen } of frame.remove ?? []) {
+			this.#connGrants.get(conn)?.bySub.delete(subId);
 			this.router.removeSub(connId, subId, gen);
 		}
 		const results: SubResultEntry[] = [];
@@ -661,7 +746,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				allowsReplay ||
 				(spec.at !== undefined &&
 					spec.epoch !== undefined &&
-					this.#consumeSnapshotGrant(conn.tenantId, conn.principalId, scopeKey, spec.epoch, spec.at));
+					this.#consumeSnapshotGrant(conn, subId, gen, scopeKey, spec.epoch, spec.at));
+			this.#connGrants.get(conn)?.bySub.delete(subId);
 			const replay =
 				kind !== 'events' && canResume && spec.at !== undefined && spec.epoch !== undefined
 					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)
@@ -768,7 +854,13 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		) {
 			return false;
 		}
-		this.#consumeSnapshotGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
+		const grants = this.#connGrants.get(conn);
+		grants?.bySub.delete(subId);
+		const scoped = grants?.byScope.get(sub.scopeKey);
+		if (scoped && scoped.epoch === epoch && scoped.at === at) {
+			grants!.byScope.delete(sub.scopeKey);
+		}
+		this.#consumeLegacyGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
 		sub.epoch = epoch;
 		sub.sentSeq = at;
 		sub.state = 'catching_up';
@@ -1030,8 +1122,15 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			return matched;
 		}
 		const grantCut = () => {
-			if (options?.grant !== false && feed !== undefined && 'replay' in feed && feed.replay === false) {
-				this.#grantSnapshot(tenantId, options?.principalId ?? '', scopeKey, replay.epoch, replay.head);
+			if (feed !== undefined && 'replay' in feed && feed.replay === false) {
+				this.#grantSnapshot(
+					tenantId,
+					scopeKey,
+					replay.epoch,
+					replay.head,
+					options?.grant,
+					options?.principalId
+				);
 			}
 		};
 		if (!replay.entries.length) {

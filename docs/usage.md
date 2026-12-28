@@ -200,8 +200,9 @@ Use `wsTransport(url, options?)` on the client. By default `wsTransport` preserv
 `attachWebSocket` and opt in with `upgradeHello: true` on `wsTransport` (which appends `_sr_*` hello query parameters
 without overwriting existing query parameters or altering relative URLs; note that `_sr_clientId` carries the client
 namespace, which includes a `principalKey`-derived identifier when `multiTab` is enabled, so consider URL logging
-policies before enabling it). One transport multiplexes logical subscriptions; do
-not open a connection per feed. Concurrent WebSocket reads are bounded separately (`maxConcurrentWsReads`, default
+policies before enabling it). The `_sr_*` query parameter prefix is reserved for Sync Resource upgrade handshakes; do
+not use `_sr_*` parameters for application query strings on endpoints configured with `readUpgradeHello` or clients
+using `upgradeHello: true`. One transport multiplexes logical subscriptions; do not open a connection per feed. Concurrent WebSocket reads are bounded separately (`maxConcurrentWsReads`, default
 `32`) from frame-size (`maxFrameBytes`) and queued-byte (`maxPendingBytesPerConn`) limits; a connected socket is not a
 guarantee of delivery.
 
@@ -272,15 +273,17 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   `cacheSaveDebounceMs` (default `250` ms). `visibilitychange` (`hidden`), `pagehide`, `abdicate()`, window `dispose()`,
   and client `dispose()` request an immediate flush; durable completion depends on the underlying cache transaction
   completing. Under `multiTab: true`, the leader coordinates per-key cache ownership so the leader persists shared or
-  leader-held windows and one assigned follower persists eligible follower-only windows without duplicate writes.
+  leader-held windows and one assigned cache-capable follower persists follower-only windows; tabs also share
+  last-persisted record fingerprints across ownership handoffs so a successor skips writing an identical record while
+  still persisting distinct records at the same checkpoint.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable
   browser primitives the client can run independently. Events can opt into delivery to all tabs with
   `on(listener, { tabs: 'all' })`.
-- `batch` on `connect(...)` groups notifications for each logical transition (including delta, snapshot, and optimistic
-  lens updates). A custom `batch` scheduler must execute its callback synchronously. The [Solid](./solid.md) adapter
-  configures `Solid.batch` automatically.
+- `batch` on `connect(...)` groups notifications for each logical transition (including delta, snapshot, optimistic
+  lens, and asynchronous row-decoding notifications). A custom `batch` scheduler must execute its callback
+  synchronously. The [Solid](./solid.md) adapter configures `Solid.batch` automatically.
 - Dispose each handle with its consumer and `app.$client` at app teardown. See [Solid](./solid.md) for owner-based
   cleanup and separate row subscriptions.
 

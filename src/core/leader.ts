@@ -5,10 +5,11 @@ import {
 	isFiniteNumber,
 	isJsonObject,
 	isString,
+	isSyncWireError,
 	parseSubTarget,
 	parseWireLine
 } from '../shared/index.ts';
-import type { ClientWireFrame, JsonValue, Port } from '../shared/index.ts';
+import type { ClientWireFrame, JsonValue, Port, SyncWireError } from '../shared/index.ts';
 
 export type LeaderRole = 'standalone' | 'electing' | 'leader' | 'follower';
 
@@ -38,6 +39,14 @@ type Control =
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
+	| { readonly type: 'cache_persisted'; readonly key: string; readonly fingerprint?: string }
+	| {
+			readonly type: 'sub_failed';
+			readonly target: string;
+			readonly subId: string;
+			readonly gen: number;
+			readonly error: SyncWireError;
+	  }
 	| { readonly type: RelayFrame['t']; readonly raw: string };
 
 export interface ServerLineRoute {
@@ -142,6 +151,8 @@ export class TransportLeader {
 	readonly #closedTabs = new Set<(tabId: string) => void>();
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
+	readonly #cachePersisted = new Set<(key: string, fingerprint?: string) => void>();
+	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
 	readonly #cacheTabs = new Set<string>();
 	readonly #winners = new Map<string, string>();
@@ -175,6 +186,10 @@ export class TransportLeader {
 		return this.#term;
 	}
 
+	get paused(): boolean {
+		return this.#state === 'paused';
+	}
+
 	start(): void {
 		if (this.#state !== 'paused') {
 			return;
@@ -188,7 +203,7 @@ export class TransportLeader {
 		globalThis.addEventListener?.('pageshow', this.#onResume);
 		globalThis.document?.addEventListener('resume', this.#onResume);
 		this.#state = 'follower';
-		this.#sendControl({ type: 'ping', wantWelcome: true, cache: this.options.cache });
+		this.#sendControl(this.#ping(true));
 		this.#elect({ ifAvailable: true });
 		this.#heartbeat = setInterval(
 			() => this.#tick(),
@@ -238,6 +253,28 @@ export class TransportLeader {
 	publishCacheOwner(key: string, owner?: string): void {
 		if (this.#state === 'leader') {
 			this.#sendControl({ type: 'cache_owner', key, owner });
+		}
+	}
+
+	onCachePersisted(listener: (key: string, fingerprint?: string) => void): () => void {
+		this.#cachePersisted.add(listener);
+		return () => this.#cachePersisted.delete(listener);
+	}
+
+	publishCachePersisted(key: string, fingerprint?: string): void {
+		if (this.#state !== 'disposed') {
+			this.#sendControl({ type: 'cache_persisted', key, fingerprint });
+		}
+	}
+
+	onSubFailed(listener: (subId: string, gen: number, error: SyncWireError) => void): () => void {
+		this.#subFailures.add(listener);
+		return () => this.#subFailures.delete(listener);
+	}
+
+	failFollowerSub(tab: string, subId: string, gen: number, error: SyncWireError): void {
+		if (this.#state === 'leader') {
+			this.#sendControl({ type: 'sub_failed', target: tab, subId, gen, error });
 		}
 	}
 
@@ -440,10 +477,14 @@ export class TransportLeader {
 		if (this.#state !== 'leader' && now >= this.#leaderDeadline) {
 			this.#elect({ steal: true });
 		} else {
-			this.#sendControl(
-				this.#state === 'leader' ? { type: 'pong' } : { type: 'ping', cache: this.options.cache }
-			);
+			this.#sendControl(this.#state === 'leader' ? { type: 'pong' } : this.#ping());
 		}
+	}
+
+	#ping(wantWelcome?: boolean): Control {
+		return wantWelcome
+			? { type: 'ping', wantWelcome: true, cache: this.options.cache }
+			: { type: 'ping', cache: this.options.cache };
 	}
 
 	#removeTab(tab: string): void {
@@ -553,7 +594,7 @@ export class TransportLeader {
 				} else {
 					this.#watchLeader();
 					if (type === 'become_leader') {
-						this.#sendControl({ type: 'ping', cache: this.options.cache });
+						this.#sendControl(this.#ping());
 					}
 				}
 			}
@@ -568,6 +609,26 @@ export class TransportLeader {
 			) {
 				for (const listener of this.#cacheOwners) {
 					listener(value.key, value.owner);
+				}
+			} else if (
+				type === 'cache_persisted' &&
+				isString(value.key) &&
+				(value.fingerprint === undefined || isString(value.fingerprint))
+			) {
+				for (const listener of this.#cachePersisted) {
+					listener(value.key, value.fingerprint);
+				}
+			} else if (
+				type === 'sub_failed' &&
+				value.target === this.options.tabId &&
+				isString(value.subId) &&
+				isFiniteNumber(value.gen) &&
+				Number.isSafeInteger(value.gen) &&
+				isSyncWireError(value.error) &&
+				this.#state !== 'leader'
+			) {
+				for (const listener of this.#subFailures) {
+					listener(value.subId, value.gen, value.error);
 				}
 			} else if (
 				(type === 'sub' || type === 'unsub' || type === 'req' || type === 'ack' || type === 'credit') &&

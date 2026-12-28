@@ -20,6 +20,15 @@ export const DEFAULT_CREDIT = 64;
 export const UPGRADE_HELLO_PREFIX = '_sr_';
 export const UPGRADE_HELLO_MARKER = '_sr_hello';
 
+export function hasUpgradeHelloParam(params: URLSearchParams): boolean {
+	for (const key of params.keys()) {
+		if (key.startsWith(UPGRADE_HELLO_PREFIX)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 interface Handshake {
 	readonly v: 3;
 	readonly contractVersion: string;

@@ -97,9 +97,10 @@ async function observeTaskDeltas(
 	await send({ t: 'sub', add: [{ subId: 'tasks', gen: 1, feed: 'tasks', params, epoch, at: 0 }] });
 }
 
-class TenantClock extends Context.Service<TenantClock, { now: DateTime.Utc; caller?: number; parallelSub?: boolean }>()(
-	'TenantClock'
-) {}
+class TenantClock extends Context.Service<
+	TenantClock,
+	{ now: DateTime.Utc; caller?: number; parallelFeeds?: ReadonlySet<string> }
+>()('TenantClock') {}
 
 class QuotaExceeded extends Schema.TaggedError<QuotaExceeded>()('QuotaExceeded', { limit: Schema.Number }) {}
 
@@ -131,18 +132,24 @@ function effectFixture(log = txLog()) {
 		fiber: number;
 		caller: number | undefined;
 		now: DateTime.Utc;
-		parallelSub: boolean;
+		parallel: boolean;
 	}[] = [];
-	const clock = (step: string) =>
+	const clock = (step: string, subFeed?: string) =>
 		Effect.gen(function* () {
-			const { now, caller, parallelSub } = yield* TenantClock;
-			calls.push({ step, fiber: yield* Effect.fiberId, caller, now, parallelSub: parallelSub ?? false });
+			const { now, caller, parallelFeeds } = yield* TenantClock;
+			calls.push({
+				step,
+				fiber: yield* Effect.fiberId,
+				caller,
+				now,
+				parallel: subFeed !== undefined && (parallelFeeds?.has(subFeed) ?? false)
+			});
 			return now;
 		});
 	const rows = new Map([['r1', { id: 'r1', due: startupTime }]]);
 	const impl = {
 		tasks: {
-			check: () => Effect.asVoid(clock('check')),
+			check: () => Effect.asVoid(clock('check', 'tasks')),
 			snapshot: () =>
 				Effect.map(clock('snapshot'), () => ({
 					at: log.head(principal.tenantId),
@@ -167,8 +174,9 @@ function effectFixture(log = txLog()) {
 			}
 		},
 		agenda: {
-			check: () => Effect.asVoid(clock('lensCheck')),
-			scopes: () => Effect.map(clock('scopes'), () => [makeSourceScope(principal.tenantId, 'tasks', params)]),
+			check: () => Effect.asVoid(clock('lensCheck', 'agenda')),
+			scopes: () =>
+				Effect.map(clock('scopes', 'agenda'), () => [makeSourceScope(principal.tenantId, 'tasks', params)]),
 			snapshot: () => Effect.succeed({ at: log.head(principal.tenantId), items: [], range: {}, next: 'end' })
 		},
 		notices: { check: () => Effect.void }
@@ -183,14 +191,16 @@ function effectClient(server: { handleRequestEffect(request: Request): Effect.Ef
 		transport: httpSseTransport(base, {
 			async fetch(input, init) {
 				const request = new Request(input, init);
-				let parallelSub = false;
+				const parallelFeeds = new Set<string>();
 				if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/control')) {
 					const parsed: unknown = JSON.parse(await request.clone().text());
 					if (Array.isArray(parsed)) {
 						for (const item of parsed) {
 							const decoded = decodeClientFrame(JSON.stringify(item));
 							if (decoded.ok && decoded.value.t === 'sub' && (decoded.value.add?.length ?? 0) > 1) {
-								parallelSub = true;
+								for (const spec of decoded.value.add ?? []) {
+									parallelFeeds.add(spec.feed);
+								}
 							}
 						}
 					}
@@ -200,7 +210,7 @@ function effectClient(server: { handleRequestEffect(request: Request): Effect.Ef
 						Effect.provideService(server.handleRequestEffect(request), TenantClock, {
 							now: requestTime,
 							caller,
-							parallelSub
+							parallelFeeds
 						})
 					),
 					{ signal: request.signal }
@@ -247,10 +257,9 @@ describe('native Effect server and client', () => {
 		expect(calls.map(({ step }) => step)).toEqual(
 			expect.arrayContaining(['check', 'snapshot', 'scopes', 'actionCheck', 'commit', 'status'])
 		);
-		expect(calls.some((call) => call.step === 'check' && !call.parallelSub)).toBe(true);
-		const parallelSubSteps = new Set(['check', 'lensCheck', 'scopes']);
-		for (const { step, fiber, caller, now, parallelSub } of calls) {
-			if (!parallelSub || !parallelSubSteps.has(step)) {
+		expect(calls.some((call) => call.step === 'check' && !call.parallel)).toBe(true);
+		for (const { fiber, caller, now, parallel } of calls) {
+			if (!parallel) {
 				expect(fiber).toBe(caller);
 			}
 			expect(now).toEqual(requestTime);
