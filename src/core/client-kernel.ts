@@ -112,10 +112,6 @@ export interface OpenWindowSpec {
 	readonly config?: ReplicaFeedConfig;
 }
 
-export type SnapshotContinuation =
-	| { readonly kind: 'register' }
-	| { readonly kind: 'confirm'; readonly session: string };
-
 interface CacheCheckpoint {
 	readonly subId: string;
 	readonly gen: number;
@@ -131,7 +127,6 @@ export type ClientCommand =
 			readonly subId: string;
 			readonly gen: number;
 			readonly repairGen: number;
-			readonly continuation: SnapshotContinuation;
 			readonly adoptInitial?: true;
 			readonly expectedEpoch?: string;
 	  }
@@ -174,6 +169,7 @@ interface Subscription {
 	readonly events: boolean;
 	remainingCredit: number;
 	repair?: RepairState;
+	pendingGrant?: string;
 }
 
 interface WindowView {
@@ -285,7 +281,7 @@ export class ClientKernel {
 			}
 			return;
 		}
-		const set = listeners instanceof Set ? listeners : new Set(listeners);
+		const set = new Set(listeners);
 		if (set.size) {
 			this.#flushListeners(set);
 		}
@@ -446,9 +442,9 @@ export class ClientKernel {
 		}
 	}
 
-	failRegistration(subId: string, error: SyncError, gen?: number): void {
-		const sub = gen === undefined ? this.#subscriptions.get(subId) : this.#active(subId, gen);
-		if (!sub || sub.window.status === 'revoked') {
+	failRegistration(subId: string, error: SyncError, gen: number): void {
+		const sub = this.#active(subId, gen);
+		if (!sub) {
 			return;
 		}
 		const { window } = sub;
@@ -668,10 +664,14 @@ export class ClientKernel {
 		gen: number,
 		snapshot: Snapshot,
 		expectedRepairGen?: number,
-		cutOffered = false
+		cutOffered = false,
+		fromRepair = false,
+		cutGrant?: string
 	): boolean {
 		const sub = this.#active(subId, gen);
-		return sub && !sub.events ? this.#applyPage(sub, snapshot, false, expectedRepairGen, cutOffered) : false;
+		return sub && !sub.events
+			? this.#applyPage(sub, snapshot, false, expectedRepairGen, cutOffered, fromRepair, cutGrant)
+			: false;
 	}
 
 	applyExtend(subId: string, gen: number, page: Snapshot): boolean {
@@ -729,7 +729,7 @@ export class ClientKernel {
 
 	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
 		const window = this.replica.windowsBySubId.get(subId);
-		if (!this.options.hasCache || !window?.authorized || window.debt || window.epoch === undefined) {
+		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {
 			return undefined;
 		}
 		const replica = this.replica.replicas.get(window.scopeKey)!;
@@ -785,7 +785,7 @@ export class ClientKernel {
 		};
 	}
 
-	#manifestEntry({ window, params, events }: Subscription): SubAddSpec {
+	#manifestEntry({ window, params, events, pendingGrant }: Subscription): SubAddSpec {
 		const usable = !window.debt && window.epoch !== undefined;
 		return {
 			subId: window.subId,
@@ -796,6 +796,7 @@ export class ClientKernel {
 			window: window.isValue || events ? undefined : { limit: window.limit, after: window.after },
 			at: usable ? window.at : undefined,
 			epoch: usable ? window.epoch : undefined,
+			cutGrant: usable ? pendingGrant : undefined,
 			attachedRefs:
 				usable && window.attachedRefs.size
 					? Object.fromEntries([...window.attachedRefs].map(([kind, refs]) => [kind, [...refs]]))
@@ -838,10 +839,12 @@ export class ClientKernel {
 
 	#retireRepair(sub: Subscription): void {
 		sub.repair = undefined;
+		sub.pendingGrant = undefined;
 	}
 
 	#needSnapshot(sub: Subscription, registration?: SubResultEntry): void {
 		const { window } = sub;
+		sub.pendingGrant = undefined;
 		if (sub.events) {
 			window.gen++;
 			window.status = 'loading';
@@ -890,9 +893,7 @@ export class ClientKernel {
 			unconfirmedCount: previous?.unconfirmedCount ?? 0,
 			unconfirmedEpoch: previous?.unconfirmedEpoch
 		};
-		const continuation: SnapshotContinuation =
-			confirmSession !== undefined ? { kind: 'confirm', session: confirmSession } : { kind: 'register' };
-		const command = { type: 'needSnapshot', subId, gen, repairGen, continuation } as const;
+		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
 		this.#commands.push(
 			options?.adoptInitial ? { ...command, adoptInitial: true, expectedEpoch: options.expectedEpoch } : command
 		);
@@ -996,7 +997,9 @@ export class ClientKernel {
 		page: Snapshot,
 		extend: boolean,
 		expectedRepairGen?: number,
-		cutOffered = false
+		cutOffered = false,
+		fromRepair = false,
+		cutGrant?: string
 	): boolean {
 		const { window } = sub;
 		const { subId, gen, scopeKey } = window;
@@ -1016,16 +1019,19 @@ export class ClientKernel {
 				cutOffered &&
 				active?.phase === 'snapshot' &&
 				active.repairGen === window.repairGen &&
-				active.confirmSession !== undefined &&
 				active.confirmSession === this.#session;
 			if (confirm) {
 				this.#retireRepair(sub);
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
 			} else {
 				// EDGE_CASE: Reset or unoffered cut unlinks the server slot; restart replay at the installed cut.
-				const unconfirmedCount =
-					active && active.unconfirmedEpoch === page.epoch ? active.unconfirmedCount + 1 : 1;
+				const unconfirmedCount = fromRepair
+					? active?.phase === 'snapshot' && active.unconfirmedEpoch === page.epoch
+						? active.unconfirmedCount + 1
+						: 1
+					: 0;
 				sub.repair = { phase: 'registering', unconfirmedCount, unconfirmedEpoch: page.epoch };
+				sub.pendingGrant = cutGrant;
 				window.gen++;
 				sub.remainingCredit = this.#defaultCredit;
 				this.registerWindow(subId);

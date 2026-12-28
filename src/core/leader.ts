@@ -32,14 +32,23 @@ export interface LeaderOptions {
 	readonly toastLruSize?: number;
 }
 
+export type CacheSavePhase = 'pending' | 'accepted' | 'failed';
+
 type RelayFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'req' | 'ack' | 'credit' }>;
 type Control =
-	| { readonly type: 'pong' | 'become_leader' | 'abdicate' | 'close' }
+	| { readonly type: 'pong' | 'become_leader' | 'abdicate' }
+	| { readonly type: 'close'; readonly pendingSaves?: boolean }
+	| { readonly type: 'reset_session'; readonly target: string }
 	| { readonly type: 'present'; readonly eventId: string; readonly winner: string }
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
-	| { readonly type: 'cache_persisted'; readonly key: string; readonly fingerprint?: string }
+	| {
+			readonly type: 'cache_save';
+			readonly key: string;
+			readonly phase: CacheSavePhase;
+			readonly fingerprint: string;
+	  }
 	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
@@ -149,15 +158,19 @@ export class TransportLeader {
 	readonly #rawRelays = new Set<(line: string) => void>();
 	readonly #roles = new Set<(role: LeaderRole, term: number) => void>();
 	readonly #closedTabs = new Set<(tabId: string) => void>();
+	readonly #expiredPeers = new Set<(tabId: string) => void>();
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
-	readonly #cachePersisted = new Set<(key: string, fingerprint?: string) => void>();
+	readonly #cacheSaves = new Set<(tabId: string, key: string, phase: CacheSavePhase, fingerprint: string) => void>();
+	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
+	readonly #expiredTabs = new Set<string>();
 	readonly #cacheTabs = new Set<string>();
 	readonly #winners = new Map<string, string>();
 	readonly #removePortListener: () => void;
 	#state: LeaderRole | 'paused' | 'disposed' = 'paused';
+	#portClosed = false;
 	#attempt?: AbortController;
 	#heartbeat?: ReturnType<typeof setInterval>;
 	#leaderDeadline = 0;
@@ -236,6 +249,16 @@ export class TransportLeader {
 		return () => this.#closedTabs.delete(listener);
 	}
 
+	onPeerExpired(listener: (tabId: string) => void): () => void {
+		this.#expiredPeers.add(listener);
+		return () => this.#expiredPeers.delete(listener);
+	}
+
+	onSessionReset(listener: () => void): () => void {
+		this.#sessionResets.add(listener);
+		return () => this.#sessionResets.delete(listener);
+	}
+
 	onTabJoin(listener: (tabId: string) => void): () => void {
 		this.#joinedTabs.add(listener);
 		return () => this.#joinedTabs.delete(listener);
@@ -256,14 +279,16 @@ export class TransportLeader {
 		}
 	}
 
-	onCachePersisted(listener: (key: string, fingerprint?: string) => void): () => void {
-		this.#cachePersisted.add(listener);
-		return () => this.#cachePersisted.delete(listener);
+	onCacheSave(
+		listener: (tabId: string, key: string, phase: CacheSavePhase, fingerprint: string) => void
+	): () => void {
+		this.#cacheSaves.add(listener);
+		return () => this.#cacheSaves.delete(listener);
 	}
 
-	publishCachePersisted(key: string, fingerprint?: string): void {
-		if (this.#state !== 'disposed') {
-			this.#sendControl({ type: 'cache_persisted', key, fingerprint });
+	publishCacheSave(key: string, phase: CacheSavePhase, fingerprint: string): void {
+		if (!this.#portClosed) {
+			this.#sendControl({ type: 'cache_save', key, phase, fingerprint });
 		}
 	}
 
@@ -387,19 +412,29 @@ export class TransportLeader {
 		this.#notifyRole();
 	}
 
-	dispose(): void {
+	dispose(pendingSaves?: Promise<void>): void {
 		if (this.#state === 'disposed') {
 			return;
 		}
 		this.abdicate();
 		this.#state = 'disposed';
-		this.#sendControl({ type: 'close' });
+		this.#sendControl(pendingSaves ? { type: 'close', pendingSaves: true } : { type: 'close' });
 		globalThis.removeEventListener?.('pagehide', this.#onHide);
 		globalThis.document?.removeEventListener('freeze', this.#onHide);
 		globalThis.removeEventListener?.('pageshow', this.#onResume);
 		globalThis.document?.removeEventListener('resume', this.#onResume);
 		this.#removePortListener();
-		this.options.port.dispose();
+		const closePort = () => {
+			if (!this.#portClosed) {
+				this.#portClosed = true;
+				this.options.port.dispose();
+			}
+		};
+		if (pendingSaves) {
+			void pendingSaves.finally(closePort);
+		} else {
+			closePort();
+		}
 	}
 
 	readonly #onHide = () => this.abdicate();
@@ -449,6 +484,7 @@ export class TransportLeader {
 				);
 				this.#term = this.#nextTerm();
 				this.#winners.clear();
+				this.#expiredTabs.clear();
 				this.#setRole('leader');
 				this.#sendControl({ type: 'become_leader' });
 				await hold;
@@ -471,7 +507,7 @@ export class TransportLeader {
 		const now = Date.now();
 		for (const [tab, seen] of this.#tabs) {
 			if (now - seen >= this.#stale) {
-				this.#removeTab(tab);
+				this.#removeTab(tab, true);
 			}
 		}
 		if (this.#state !== 'leader' && now >= this.#leaderDeadline) {
@@ -482,17 +518,28 @@ export class TransportLeader {
 	}
 
 	#ping(wantWelcome?: boolean): Control {
-		return wantWelcome
-			? { type: 'ping', wantWelcome: true, cache: this.options.cache }
-			: { type: 'ping', cache: this.options.cache };
+		return {
+			type: 'ping',
+			wantWelcome: wantWelcome || undefined,
+			cache: this.options.cache
+		};
 	}
 
-	#removeTab(tab: string): void {
-		if (!this.#tabs.delete(tab)) {
+	#removeTab(tab: string, expired: boolean): void {
+		const removed = this.#tabs.delete(tab);
+		if (expired) {
+			this.#expiredTabs.add(tab);
+		}
+		if (!removed) {
 			return;
 		}
 		this.#cacheTabs.delete(tab);
 		this.#presenter.remove(tab);
+		if (expired) {
+			for (const listener of this.#expiredPeers) {
+				listener(tab);
+			}
+		}
 		if (this.#state === 'leader') {
 			for (const listener of this.#closedTabs) {
 				listener(tab);
@@ -555,13 +602,34 @@ export class TransportLeader {
 		}
 		const { tab, term, type } = value;
 		if (type === 'close') {
-			if (term === this.#term) {
-				this.#removeTab(tab);
+			if (term === this.#term || value.pendingSaves !== true) {
+				this.#removeTab(tab, value.pendingSaves !== true);
+			}
+			return;
+		}
+		if (
+			type === 'cache_save' &&
+			isString(value.key) &&
+			(value.phase === 'pending' || value.phase === 'accepted' || value.phase === 'failed') &&
+			isString(value.fingerprint)
+		) {
+			for (const listener of this.#cacheSaves) {
+				listener(tab, value.key, value.phase, value.fingerprint);
 			}
 			return;
 		}
 		const first = !this.#tabs.has(tab);
+		const expired = this.#expiredTabs.delete(tab);
 		this.#tabs.set(tab, Date.now());
+		if (expired && this.#state === 'leader') {
+			this.#sendControl({ type: 'reset_session', target: tab });
+			if (this.#welcome) {
+				this.#forward(tab, this.#welcome);
+			}
+			if (type !== 'ping') {
+				return;
+			}
+		}
 		if (type === 'ping') {
 			const hadCache = this.#cacheTabs.has(tab);
 			if (value.cache === true) {
@@ -573,7 +641,7 @@ export class TransportLeader {
 			if (this.#state === 'leader') {
 				this.#sendControl({ type: 'pong' });
 				const rejoined = first || term < this.#term || value.wantWelcome === true;
-				if (rejoined && this.#welcome) {
+				if (!expired && rejoined && this.#welcome) {
 					this.#forward(tab, this.#welcome);
 				}
 				if (rejoined || cacheChanged) {
@@ -599,7 +667,16 @@ export class TransportLeader {
 				}
 			}
 		} else if (term === this.#term) {
-			if (type === 'present' && isString(value.eventId) && isString(value.winner) && this.#state !== 'leader') {
+			if (type === 'reset_session' && value.target === this.options.tabId && this.#state !== 'leader') {
+				for (const listener of this.#sessionResets) {
+					listener();
+				}
+			} else if (
+				type === 'present' &&
+				isString(value.eventId) &&
+				isString(value.winner) &&
+				this.#state !== 'leader'
+			) {
 				remember(this.#winners, Math.max(1, this.#presenter.capacity), value.eventId, value.winner);
 			} else if (
 				type === 'cache_owner' &&
@@ -609,14 +686,6 @@ export class TransportLeader {
 			) {
 				for (const listener of this.#cacheOwners) {
 					listener(value.key, value.owner);
-				}
-			} else if (
-				type === 'cache_persisted' &&
-				isString(value.key) &&
-				(value.fingerprint === undefined || isString(value.fingerprint))
-			) {
-				for (const listener of this.#cachePersisted) {
-					listener(value.key, value.fingerprint);
 				}
 			} else if (
 				type === 'sub_failed' &&

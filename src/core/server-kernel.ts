@@ -129,6 +129,7 @@ export interface SnapshotReplayOptions {
 export interface FinalizedSnapshot extends PositionedSnapshot {
 	readonly epoch: string;
 	readonly includedMutations: readonly string[];
+	readonly cutGrant?: string;
 }
 
 export interface CommitEvent {
@@ -467,11 +468,41 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		{
 			readonly bySub: Map<
 				string,
-				{ readonly gen: number; readonly scopeKey: string; readonly epoch: string; readonly at: number }
+				{
+					readonly token: string;
+					readonly gen: number;
+					readonly scopeKey: string;
+					readonly epoch: string;
+					readonly at: number;
+				}
 			>;
 			readonly byScope: Map<string, { readonly epoch: string; readonly at: number }>;
 		}
 	>();
+
+	matchingConnections(tenantId: string, grant: Omit<SnapshotGrantScope, 'subId' | 'gen'>): ConnectionSlot[] {
+		const matched: ConnectionSlot[] = [];
+		for (const conn of this.router.principalConns.get(grant.principalId) ?? []) {
+			if (
+				conn.tenantId === tenantId &&
+				conn.actorId === grant.actorId &&
+				conn.authSession === grant.authSession &&
+				(grant.clientNamespace === undefined || conn.clientNamespace === grant.clientNamespace) &&
+				(grant.browserGroup === undefined || grant.browserGroup === conn.browserGroup)
+			) {
+				matched.push(conn);
+			}
+		}
+		return matched;
+	}
+
+	retireSnapshotGrant(conn: ConnectionSlot, subId: string, cutGrant?: string): void {
+		const grants = this.#connGrants.get(conn);
+		const entry = grants?.bySub.get(subId);
+		if (entry && (cutGrant === undefined || entry.token === cutGrant)) {
+			grants!.bySub.delete(subId);
+		}
+	}
 
 	#grantKey(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): string {
 		return `${tenantId}\0${principalId}\0${scopeKey}\0${epoch}\0${at}`;
@@ -484,33 +515,25 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		at: number,
 		grant: boolean | SnapshotGrantScope | undefined,
 		principalId?: string
-	): void {
+	): string | undefined {
 		if (grant === false) {
-			return;
+			return undefined;
 		}
 		if (grant !== true && grant !== undefined) {
-			for (const conn of this.router.principalConns.get(grant.principalId) ?? []) {
-				if (
-					conn.tenantId !== tenantId ||
-					conn.actorId !== grant.actorId ||
-					conn.authSession !== grant.authSession ||
-					(grant.clientNamespace !== undefined && conn.clientNamespace !== grant.clientNamespace) ||
-					(grant.browserGroup !== undefined && grant.browserGroup !== conn.browserGroup)
-				) {
-					continue;
-				}
+			const token = grant.subId !== undefined && grant.gen !== undefined ? crypto.randomUUID() : undefined;
+			for (const conn of this.matchingConnections(tenantId, grant)) {
 				let grants = this.#connGrants.get(conn);
 				if (!grants) {
 					grants = { bySub: new Map(), byScope: new Map() };
 					this.#connGrants.set(conn, grants);
 				}
-				if (grant.subId !== undefined && grant.gen !== undefined) {
-					grants.bySub.set(grant.subId, { gen: grant.gen, scopeKey, epoch, at });
+				if (token !== undefined) {
+					grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
 				} else {
 					grants.byScope.set(scopeKey, { epoch, at });
 				}
 			}
-			return;
+			return token;
 		}
 		const key = this.#grantKey(tenantId, principalId ?? '', scopeKey, epoch, at);
 		this.#snapshotGrants.set(key, (this.#snapshotGrants.get(key) ?? 0) + 1);
@@ -520,6 +543,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				this.#snapshotGrants.delete(oldest);
 			}
 		}
+		return undefined;
 	}
 
 	#consumeLegacyGrant(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): boolean {
@@ -543,20 +567,28 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		subId: string,
 		gen: number,
 		scopeKey: string,
-		epoch: string,
-		at: number
+		epoch: string | undefined,
+		at: number | undefined,
+		cutGrant?: string
 	): boolean {
 		const grants = this.#connGrants.get(conn);
 		const entry = grants?.bySub.get(subId);
-		if (
-			entry &&
-			entry.scopeKey === scopeKey &&
-			entry.epoch === epoch &&
-			entry.at === at &&
-			(gen === entry.gen || gen === entry.gen + 1)
-		) {
-			grants!.bySub.delete(subId);
-			return true;
+		grants?.bySub.delete(subId);
+		if (epoch === undefined || at === undefined) {
+			return false;
+		}
+		if (entry) {
+			return (
+				cutGrant !== undefined &&
+				entry.token === cutGrant &&
+				entry.scopeKey === scopeKey &&
+				entry.epoch === epoch &&
+				entry.at === at &&
+				(gen === entry.gen || gen === entry.gen + 1)
+			);
+		}
+		if (cutGrant !== undefined) {
+			return false;
 		}
 		const scoped = grants?.byScope.get(scopeKey);
 		if (scoped && scoped.epoch === epoch && scoped.at === at) {
@@ -744,10 +776,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			const allowsReplay = feed === undefined || !('replay' in feed) || feed.replay !== false;
 			const canResume =
 				allowsReplay ||
-				(spec.at !== undefined &&
-					spec.epoch !== undefined &&
-					this.#consumeSnapshotGrant(conn, subId, gen, scopeKey, spec.epoch, spec.at));
-			this.#connGrants.get(conn)?.bySub.delete(subId);
+				this.#consumeSnapshotGrant(conn, subId, gen, scopeKey, spec.epoch, spec.at, spec.cutGrant);
 			const replay =
 				kind !== 'events' && canResume && spec.at !== undefined && spec.epoch !== undefined
 					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)
@@ -855,12 +884,14 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			return false;
 		}
 		const grants = this.#connGrants.get(conn);
-		grants?.bySub.delete(subId);
-		const scoped = grants?.byScope.get(sub.scopeKey);
-		if (scoped && scoped.epoch === epoch && scoped.at === at) {
-			grants!.byScope.delete(sub.scopeKey);
+		if (!grants?.bySub.delete(subId)) {
+			const scoped = grants?.byScope.get(sub.scopeKey);
+			if (scoped && scoped.epoch === epoch && scoped.at === at) {
+				grants!.byScope.delete(sub.scopeKey);
+			} else {
+				this.#consumeLegacyGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
+			}
 		}
-		this.#consumeLegacyGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
 		sub.epoch = epoch;
 		sub.sentSeq = at;
 		sub.state = 'catching_up';
@@ -1121,18 +1152,17 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			}
 			return matched;
 		}
-		const grantCut = () => {
-			if (feed !== undefined && 'replay' in feed && feed.replay === false) {
-				this.#grantSnapshot(
-					tenantId,
-					scopeKey,
-					replay.epoch,
-					replay.head,
-					options?.grant,
-					options?.principalId
-				);
-			}
-		};
+		const grantCut = (): string | undefined =>
+			feed !== undefined && 'replay' in feed && feed.replay === false
+				? this.#grantSnapshot(
+						tenantId,
+						scopeKey,
+						replay.epoch,
+						replay.head,
+						options?.grant,
+						options?.principalId
+					)
+				: undefined;
 		if (!replay.entries.length) {
 			for (const row of snapshot.items) {
 				checkRevision(row.rev);
@@ -1142,8 +1172,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 					checkRevision(row.rev);
 				}
 			}
-			grantCut();
-			return { ...snapshot, at: replay.head, epoch: replay.epoch, includedMutations: [...included] };
+			const cutGrant = grantCut();
+			return { ...snapshot, at: replay.head, epoch: replay.epoch, includedMutations: [...included], cutGrant };
 		}
 		const range = snapshot.range ?? (snapshot.bound === undefined ? undefined : { to: snapshot.bound });
 		const rows = new SnapshotRows(snapshot.items);
@@ -1224,7 +1254,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				}
 			}
 		}
-		grantCut();
+		const cutGrant = grantCut();
 		return {
 			...snapshot,
 			at: replay.head,
@@ -1234,7 +1264,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				attached.size === 0 && snapshot.attached === undefined
 					? undefined
 					: Object.fromEntries([...attached].map(([kind, collection]) => [kind, collection.items()])),
-			includedMutations: [...included]
+			includedMutations: [...included],
+			cutGrant
 		};
 	}
 

@@ -154,10 +154,7 @@ function helloParams(hello: HelloFrame, prefix = ''): URLSearchParams {
 	return params;
 }
 
-function appendUpgradeHello(
-	baseUrl: string,
-	hello: HelloFrame
-): { readonly url: string; readonly sendHelloOnOpen: boolean } {
+function appendUpgradeHello(baseUrl: string, hello: HelloFrame): string {
 	const hashIndex = baseUrl.indexOf('#');
 	const beforeHash = hashIndex === -1 ? baseUrl : baseUrl.slice(0, hashIndex);
 	const hash = hashIndex === -1 ? '' : baseUrl.slice(hashIndex);
@@ -168,7 +165,7 @@ function appendUpgradeHello(
 	}
 	const encoded = helloParams(hello, UPGRADE_HELLO_PREFIX).toString();
 	const separator = queryIndex === -1 ? '?' : existingQuery.length === 0 || existingQuery.endsWith('&') ? '' : '&';
-	return { url: `${beforeHash}${separator}${encoded}${hash}`, sendHelloOnOpen: false };
+	return `${beforeHash}${separator}${encoded}${hash}`;
 }
 
 export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
@@ -551,12 +548,12 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 		jobStatus: sendRequest,
 		connectStream(hello, handlers) {
 			current?.close();
-			const target = options?.upgradeHello ? appendUpgradeHello(url, hello) : { url, sendHelloOnOpen: true };
-			const socket = create(target.url);
+			const upgradeHello = Boolean(options?.upgradeHello);
+			const socket = create(upgradeHello ? appendUpgradeHello(url, hello) : url);
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
-			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: target.sendHelloOnOpen };
+			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: !upgradeHello };
 			let ready!: () => void;
 			const handshake = new Promise<void>((resolve) => {
 				ready = resolve;

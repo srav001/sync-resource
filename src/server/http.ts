@@ -1045,6 +1045,9 @@ export function websocketDriver(
 					controller.signal
 				);
 				if (!active()) {
+					if (result.ok && frame.op === 'snapshot' && frame.subId !== undefined) {
+						kernel.retireSnapshotGrant(conn, frame.subId, result.cutGrant);
+					}
 					return;
 				}
 				if (result.ok && (frame.op === 'snapshot' || frame.op === 'extend')) {
@@ -1062,8 +1065,13 @@ export function websocketDriver(
 							{ maxFrameBytes: conn.maxFrameBytes, active: eligible }
 						);
 					} finally {
-						if (offered && (!sent || !eligible())) {
-							subscriptions.clearOffer(conn, frame);
+						if (!sent || !eligible()) {
+							if (offered) {
+								subscriptions.clearOffer(conn, frame);
+							}
+							if (frame.op === 'snapshot' && frame.subId !== undefined) {
+								kernel.retireSnapshotGrant(conn, frame.subId, result.cutGrant);
+							}
 						}
 					}
 					if (!sent || !eligible()) {
@@ -1236,15 +1244,14 @@ export function offerHttpCut(
 		return result;
 	}
 	let offered = false;
-	for (const conn of kernel.router.principalConns.get(principal.principalId) ?? []) {
-		if (
-			conn.tenantId === principal.tenantId &&
-			conn.actorId === principal.actorId &&
-			conn.authSession === principal.authSession &&
-			conn.clientNamespace === ns &&
-			(principal.browserGroup === undefined || principal.browserGroup === conn.browserGroup) &&
-			subscriptions.offer(conn, frame, result)
-		) {
+	for (const conn of kernel.matchingConnections(principal.tenantId, {
+		principalId: principal.principalId,
+		actorId: principal.actorId,
+		authSession: principal.authSession,
+		clientNamespace: ns,
+		browserGroup: principal.browserGroup
+	})) {
+		if (subscriptions.offer(conn, frame, result)) {
 			offered = true;
 		}
 	}

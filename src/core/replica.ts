@@ -291,6 +291,24 @@ function pushHeap(heap: number[], value: number): void {
 	heap[index] = value;
 }
 
+function siftDown(heap: number[], start: number, value: number): void {
+	let index = start;
+	const half = heap.length >> 1;
+	while (index < half) {
+		let child = (index << 1) + 1;
+		const right = child + 1;
+		if (right < heap.length && heap[right]! < heap[child]!) {
+			child = right;
+		}
+		if (value <= heap[child]!) {
+			break;
+		}
+		heap[index] = heap[child]!;
+		index = child;
+	}
+	heap[index] = value;
+}
+
 function popHeap(heap: number[]): number | undefined {
 	if (!heap.length) {
 		return undefined;
@@ -298,48 +316,22 @@ function popHeap(heap: number[]): number | undefined {
 	const min = heap[0]!;
 	const last = heap.pop()!;
 	if (heap.length) {
-		let index = 0;
-		const half = heap.length >> 1;
-		while (index < half) {
-			let child = (index << 1) + 1;
-			const right = child + 1;
-			if (right < heap.length && heap[right]! < heap[child]!) {
-				child = right;
-			}
-			if (last <= heap[child]!) {
-				break;
-			}
-			heap[index] = heap[child]!;
-			index = child;
-		}
-		heap[index] = last;
+		siftDown(heap, 0, last);
 	}
 	return min;
 }
 
-function compactHeap(index: PruneIndex): void {
+function maybeCompactHeap(index: PruneIndex): void {
 	const { heap } = index;
+	if (heap.length <= index.byAt.size * 2 + 16) {
+		return;
+	}
 	heap.length = 0;
 	for (const at of index.byAt.keys()) {
 		heap.push(at);
 	}
-	const half = heap.length >> 1;
-	for (let i = half - 1; i >= 0; i--) {
-		let parent = i;
-		const value = heap[parent]!;
-		while (parent < half) {
-			let child = (parent << 1) + 1;
-			const right = child + 1;
-			if (right < heap.length && heap[right]! < heap[child]!) {
-				child = right;
-			}
-			if (value <= heap[child]!) {
-				break;
-			}
-			heap[parent] = heap[child]!;
-			parent = child;
-		}
-		heap[parent] = value;
+	for (let i = (heap.length >> 1) - 1; i >= 0; i--) {
+		siftDown(heap, i, heap[i]!);
 	}
 }
 
@@ -528,7 +520,11 @@ export class ReplicaStore {
 		} else {
 			markLive(window);
 		}
-		this.#pruneTombstones(replica, extend ? undefined : { checkBlocked: true });
+		if (extend) {
+			this.#pruneTombstones(replica);
+		} else {
+			this.#prune(replica, c);
+		}
 		c.changedWindows.add(subId);
 		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
 	}
@@ -774,9 +770,7 @@ export class ReplicaStore {
 			const priorBucket = index.byAt.get(previous.at);
 			if (priorBucket?.delete(key) && !priorBucket.size) {
 				index.byAt.delete(previous.at);
-				if (index.heap.length > index.byAt.size * 2 + 16) {
-					compactHeap(index);
-				}
+				maybeCompactHeap(index);
 			}
 			index.blocked.delete(key);
 		}
@@ -840,6 +834,8 @@ export class ReplicaStore {
 		}
 		if (!replica.tombstones.size) {
 			this.#pruneIndex.delete(replica);
+		} else {
+			maybeCompactHeap(index);
 		}
 	}
 

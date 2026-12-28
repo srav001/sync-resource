@@ -61,6 +61,7 @@ export interface SubAddSpec extends SubRemoveSpec {
 	readonly window?: SnapshotWindow;
 	readonly at?: number;
 	readonly epoch?: string;
+	readonly cutGrant?: string;
 	readonly attachedRefs?: Readonly<Record<string, readonly string[]>>;
 }
 
@@ -137,6 +138,7 @@ export interface ResOkFrame extends ResponseFrame {
 	readonly data: JsonValue;
 	readonly epoch?: string;
 	readonly cutOffered?: boolean;
+	readonly cutGrant?: string;
 	readonly chunkId?: number;
 	readonly done?: boolean;
 }
@@ -336,6 +338,7 @@ function isSubAdd(value: unknown): value is SubAddSpec {
 		optional(value.query, isJsonValue) &&
 		optional(value.at, isNonNegInt) &&
 		(value.at === undefined ? optional(value.epoch, isString) : isString(value.epoch)) &&
+		optional(value.cutGrant, isString) &&
 		optional(value.window, (window) => isJsonObject(window) && hasWindow(window)) &&
 		optional(
 			value.attachedRefs,
@@ -408,6 +411,7 @@ function isRes(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 			jsonValue(value.data) &&
 			optional(value.epoch, isString) &&
 			optional(value.cutOffered, isBoolean) &&
+			optional(value.cutGrant, isString) &&
 			optional(value.chunkId, isNonNegInt) &&
 			(value.done === undefined || (isBoolean(value.done) && isNonNegInt(value.chunkId)))
 		);

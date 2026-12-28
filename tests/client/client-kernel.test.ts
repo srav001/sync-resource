@@ -73,8 +73,7 @@ function registerRepair(window: WindowState) {
 		type: 'needSnapshot' as const,
 		subId: window.subId,
 		gen: window.gen,
-		repairGen: window.repairGen,
-		continuation: { kind: 'register' as const }
+		repairGen: window.repairGen
 	};
 }
 
@@ -235,6 +234,41 @@ describe('client kernel windows', () => {
 			expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
 		}
 
+		// Two back-to-back explicit refreshes before registration confirms do not consume repair retry budget.
+		for (let refresh = 1; refresh <= 2; refresh++) {
+			expect(
+				kernel.applySnapshot(
+					window.subId,
+					window.gen,
+					{ at: 4, epoch, items: [task('t1', 4)] },
+					undefined,
+					false,
+					false
+				)
+			).toBe(true);
+			const sent = kernel.drainCommands().filter((c) => c.type === 'send');
+			expect(sent.some((c) => c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)).toBe(true);
+		}
+		kernel.handleFrame({
+			t: 'subResult',
+			results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: 4 }]
+		});
+		const afterRefreshCommands = kernel.drainCommands();
+		expect(afterRefreshCommands.some((c) => c.type === 'needSnapshot')).toBe(true);
+		expect(window.error).toBeUndefined();
+		expect(
+			kernel.applySnapshot(
+				window.subId,
+				window.gen,
+				{ at: 4, epoch, items: [task('t1', 4)] },
+				window.repairGen,
+				true,
+				true
+			)
+		).toBe(true);
+		expect(kernel.drainCommands().some((c) => c.type === 'send' && c.frame.t === 'ack')).toBe(true);
+		expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
+
 		// Consecutive unconfirmed repairs within ONE lifecycle still fail boundedly with Unavailable.
 		kernel.handleFrame({
 			t: 'subResult',
@@ -248,7 +282,8 @@ describe('client kernel windows', () => {
 					window.gen,
 					{ at: 5, epoch, items: [task('t1', 5)] },
 					window.repairGen,
-					false
+					false,
+					true
 				)
 			).toBe(true);
 			kernel.drainCommands();

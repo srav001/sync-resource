@@ -1,3 +1,6 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
+
 import { Context, Effect, Schema, SchemaIssue, SchemaTransformation } from 'effect';
 import { batch, createEffect, createRoot } from 'solid-js';
 import { describe, expect, it, vi } from 'vite-plus/test';
@@ -394,6 +397,107 @@ function makeSimpleServer(options?: {
 		});
 	};
 	return { c, log, rows, server, publish };
+}
+
+function makePickLensServer(options?: {
+	readonly boards?: Readonly<Record<string, readonly Row[]>>;
+	readonly canonicalize?: boolean;
+	readonly encodeInput?: (input: { readonly id: string; readonly title: string }) => {
+		readonly id: string;
+		readonly title: string;
+	};
+	readonly beforeCommit?: () => Promise<void> | void;
+	readonly beforeLensSnapshot?: (callCount: number) => Promise<void> | void;
+	readonly resolveLensBoard?: (params: BoardParams) => string;
+}) {
+	type RenameInput = { readonly id: string; readonly title: string };
+	const inputCodec = defineCodec<RenameInput, RenameInput>({
+		decode: (v) => v,
+		encode: (v) => (options?.encodeInput ? options.encodeInput(v) : v)
+	});
+	const items = collection('items', {
+		params: paramsCodec,
+		item: rowCodec,
+		key: (r) => r.id,
+		sort: (r) => [r.score, r.id],
+		actions: (action) => ({
+			rename: action({
+				input: inputCodec,
+				apply: (tx, input) => tx.patch(input.id, { title: input.title })
+			})
+		})
+	});
+	const summary = lens('summary', {
+		from: items,
+		params: paramsCodec,
+		pick: ['id', 'title'],
+		globallyUniqueKeys: true
+	});
+	const c = contract({ items, summary });
+	const log = txLog();
+	const boardRows = new Map<string, Map<string, Row>>(
+		Object.entries(options?.boards ?? { b1: [{ id: 'r1', score: 1, title: 'initial' }] }).map(([board, list]) => [
+			board,
+			new Map(list.map((row) => [row.id, row]))
+		])
+	);
+	let lensSnapshotCount = 0;
+	const server = serve(
+		c,
+		{
+			items: {
+				check: () => {},
+				snapshot: ({ params }) => ({
+					at: log.head(principal.tenantId),
+					items: [...(boardRows.get(params.board)?.values() ?? [])],
+					range: {},
+					next: 'end'
+				}),
+				actions: {
+					rename: {
+						check: () => {},
+						commit: async ({ params, input, emit }) => {
+							await options?.beforeCommit?.();
+							const map = boardRows.get(params.board)!;
+							const updated = {
+								...map.get(input.id)!,
+								title: options?.canonicalize ? input.title.toUpperCase() : input.title
+							};
+							map.set(input.id, updated);
+							emit.upsert(updated);
+						}
+					}
+				}
+			},
+			summary: {
+				check: () => {},
+				scopes: ({ params }) => [
+					makeSourceScope(principal.tenantId, 'items', {
+						board: options?.resolveLensBoard ? options.resolveLensBoard(params) : params.board
+					})
+				],
+				snapshot: async ({ params }) => {
+					await options?.beforeLensSnapshot?.(++lensSnapshotCount);
+					const board = options?.resolveLensBoard ? options.resolveLensBoard(params) : params.board;
+					const sourceScope = makeSourceScope(principal.tenantId, 'items', { board });
+					const at = log.head(principal.tenantId);
+					return {
+						at,
+						items: [...(boardRows.get(board)?.values() ?? [])].map(({ id, title }) => ({
+							key: id,
+							rev: at,
+							sourceScope,
+							row: { id, title }
+						})),
+						range: {},
+						next: 'end'
+					};
+				}
+			}
+		},
+		{ log, authenticate: () => principal }
+	);
+	return { c, log, boardRows, server };
 }
 
 describe('v3.4.0 performance and protocol fixes', () => {
@@ -2812,7 +2916,6 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 
 				// Client and configured server parser agree on rejecting reserved _sr_* params when upgradeHello is enabled.
-				const reservedErrors: string[] = [];
 				const reservedTransport = wsTransport(`ws://sync.test/ws?${UPGRADE_HELLO_MARKER}=1&token=1`, {
 					upgradeHello: true,
 					createWebSocket: createTestSocket(server, { useUpgradeHello: true })
@@ -2826,11 +2929,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 							contractVersion: c.version,
 							term: 1
 						},
-						{
-							onOpen: () => {},
-							onLine: () => {},
-							onClose: (reason) => reservedErrors.push(reason ?? '')
-						}
+						{ onOpen: () => {}, onLine: () => {}, onClose: () => {} }
 					)
 				).toThrowError(/reserved/i);
 
@@ -3410,74 +3509,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 		});
 
 		it('R3 #7 (P2): delayed action receipt does not hide authoritative canonicalized or subsequent lens updates', async () => {
-			const inputCodec = defineCodec<{ readonly id: string; readonly title: string }>({
-				decode: (v) => v,
-				encode: (v) => v
-			});
-			const items = collection('items', {
-				params: paramsCodec,
-				item: rowCodec,
-				key: (r) => r.id,
-				sort: (r) => [r.score, r.id],
-				actions: (action) => ({
-					rename: action({
-						input: inputCodec,
-						apply: (tx, input) => tx.patch(input.id, { title: input.title })
-					})
-				})
-			});
-			const summary = lens('summary', {
-				from: items,
-				params: paramsCodec,
-				pick: ['id', 'title'],
-				globallyUniqueKeys: true
-			});
-			const c = contract({ items, summary });
-			const log = txLog();
-			const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'initial' }]]);
-			const server = serve(
-				c,
-				{
-					items: {
-						check: () => {},
-						snapshot: () => ({
-							at: log.head(principal.tenantId),
-							items: [...rows.values()],
-							range: {},
-							next: 'end'
-						}),
-						actions: {
-							rename: {
-								check: () => {},
-								commit: ({ input, emit }) => {
-									const canonical = { ...rows.get(input.id)!, title: input.title.toUpperCase() };
-									rows.set(input.id, canonical);
-									emit.upsert(canonical);
-								}
-							}
-						}
-					},
-					summary: {
-						check: () => {},
-						scopes: ({ params }) => [makeSourceScope(principal.tenantId, 'items', params)],
-						snapshot: () => {
-							const sourceScope = makeSourceScope(principal.tenantId, 'items', { board: 'b1' });
-							return {
-								at: log.head(principal.tenantId),
-								items: [...rows.values()].map(({ id, title }) => ({
-									key: id,
-									rev: 0,
-									sourceScope,
-									row: { id, title }
-								})),
-								range: {},
-								next: 'end'
-							};
-						}
-					}
-				},
-				{ log, authenticate: () => principal }
-			);
+			const { c, boardRows, server } = makePickLensServer({ canonicalize: true });
 			const receiptHeld = gate();
 			const releaseReceipt = gate();
 			const app = connect(c, {
@@ -3508,7 +3540,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 				// Subsequent authoritative update ('second') ALSO appears immediately on both source and lens BEFORE receipt!
 				const second: Row = { id: 'r1', score: 1, title: 'second' };
-				rows.set('r1', second);
+				boardRows.get('b1')!.set('r1', second);
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
 					emit.upsert(second);
 				});
@@ -3528,78 +3560,12 @@ describe('v3.4.0 performance and protocol fixes', () => {
 		});
 
 		it('R3 #8 (P2): unrelated pick lens does not retain completed mutations for another scope', async () => {
-			const inputCodec = defineCodec<{ readonly id: string; readonly title: string }>({
-				decode: (v) => v,
-				encode: (v) => v
+			const { c, boardRows, server } = makePickLensServer({
+				boards: {
+					A: [{ id: 'ra1', score: 1, title: 'a-0' }],
+					B: [{ id: 'rb1', score: 1, title: 'b-0' }]
+				}
 			});
-			const items = collection('items', {
-				params: paramsCodec,
-				item: rowCodec,
-				key: (r) => r.id,
-				sort: (r) => [r.score, r.id],
-				actions: (action) => ({
-					rename: action({
-						input: inputCodec,
-						apply: (tx, input) => tx.patch(input.id, { title: input.title })
-					})
-				})
-			});
-			const summary = lens('summary', {
-				from: items,
-				params: paramsCodec,
-				pick: ['id', 'title'],
-				globallyUniqueKeys: true
-			});
-			const c = contract({ items, summary });
-			const log = txLog();
-			const boardRows = new Map<string, Map<string, Row>>([
-				['A', new Map([['ra1', { id: 'ra1', score: 1, title: 'a-0' }]])],
-				['B', new Map([['rb1', { id: 'rb1', score: 1, title: 'b-0' }]])]
-			]);
-			const server = serve(
-				c,
-				{
-					items: {
-						check: () => {},
-						snapshot: ({ params }) => ({
-							at: log.head(principal.tenantId),
-							items: [...(boardRows.get(params.board)?.values() ?? [])],
-							range: {},
-							next: 'end'
-						}),
-						actions: {
-							rename: {
-								check: () => {},
-								commit: ({ params, input, emit }) => {
-									const map = boardRows.get(params.board)!;
-									const updated = { ...map.get(input.id)!, title: input.title };
-									map.set(input.id, updated);
-									emit.upsert(updated);
-								}
-							}
-						}
-					},
-					summary: {
-						check: () => {},
-						scopes: ({ params }) => [makeSourceScope(principal.tenantId, 'items', params)],
-						snapshot: ({ params }) => {
-							const sourceScope = makeSourceScope(principal.tenantId, 'items', params);
-							return {
-								at: log.head(principal.tenantId),
-								items: [...(boardRows.get(params.board)?.values() ?? [])].map(({ id, title }) => ({
-									key: id,
-									rev: 0,
-									sourceScope,
-									row: { id, title }
-								})),
-								range: {},
-								next: 'end'
-							};
-						}
-					}
-				},
-				{ log, authenticate: () => principal }
-			);
 			const app = connect(c, {
 				multiTab: false,
 				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
@@ -3716,7 +3682,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 		});
 
-		it('R3 #10 (P2): repeated removal and recreation of one row keeps tombstone map and heap bounded', () => {
+		it('R3 #10 & R4 #10 (P2): tombstone heap stays bounded under both hot-key replacement and mixed pruning workloads', () => {
 			const replica = new ReplicaStore();
 			replica.openWindow({
 				subId: 'live',
@@ -3738,6 +3704,16 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			replica.applySnapshot('lagging', 1, { epoch: 'e1', at: 1, items: [], range: {}, next: 'end' });
 
 			let seq = 1;
+			// 4,000 distinct removals followed by 4,000 hot-row removals (mixed workload from R4 #10).
+			for (let i = 0; i < 4000; i++) {
+				replica.applyDelta('live', 1, {
+					epoch: 'e1',
+					fromExclusive: seq,
+					throughInclusive: ++seq,
+					ops: [{ op: 'remove', key: `d-${i}`, rev: seq }]
+				});
+			}
+			const distinctEnd = seq;
 			for (let i = 0; i < 4000; i++) {
 				replica.applyDelta('live', 1, {
 					epoch: 'e1',
@@ -3754,19 +3730,34 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 
 			const scope = replica.replicas.get('scope-1')!;
-			expect(scope.tombstones.size).toBe(1);
+			expect(scope.tombstones.size).toBe(4001);
 			expect(scope.tombstones.get('hot')?.at).toBe(seq);
 
-			// Advancing lagging just shy of the final removal retains the single live tombstone cleanly.
+			// Sibling catches up through all 4,000 distinct removals: only 'hot' remains AND heap must be compacted.
 			replica.applyDelta('lagging', 1, {
 				epoch: 'e1',
 				fromExclusive: 1,
-				throughInclusive: seq - 1,
+				throughInclusive: distinctEnd,
 				ops: []
 			});
 			expect(scope.tombstones.size).toBe(1);
 
-			// Advancing lagging to seq retires the single tombstone and advances prunedThrough.
+			// Advancing lagging from distinctEnd to seq - 1 must pop ZERO obsolete heap positions (would pop ~3,999 uncompacted).
+			const popSpy = vi.spyOn(Array.prototype, 'pop');
+			try {
+				replica.applyDelta('lagging', 1, {
+					epoch: 'e1',
+					fromExclusive: distinctEnd,
+					throughInclusive: seq - 1,
+					ops: []
+				});
+				expect(popSpy).toHaveBeenCalledTimes(0);
+			} finally {
+				popSpy.mockRestore();
+			}
+			expect(scope.tombstones.size).toBe(1);
+
+			// Advancing lagging to seq retires the final tombstone and advances prunedThrough.
 			replica.applyDelta('lagging', 1, {
 				epoch: 'e1',
 				fromExclusive: seq - 1,
@@ -3775,6 +3766,617 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			});
 			expect(scope.tombstones.size).toBe(0);
 			expect(scope.prunedThrough).toBe(seq);
+		});
+	});
+
+	describe('Round 4 Astra 6.3 regression fixes', () => {
+		it('R4 #1 (P1): two back-to-back awaited refreshes with delayed registration keep window live and receiving commits', async () => {
+			const { c, server, publish } = makeSimpleServer({ maxFrameBytes: 1024, attachedCount: 25 });
+			const app = connect(c, {
+				multiTab: false,
+				transport: recordingHttpTransport(server, {
+					async onRequest(_req, decoded) {
+						if (decoded?.some((f) => f.t === 'sub' && (f.add?.length ?? 0) > 0)) {
+							await new Promise((resolve) => setTimeout(resolve, 40));
+						}
+					}
+				})
+			});
+			const win = app.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => win.status()).toBe('live');
+
+				// Two consecutive explicit refreshes completed before delayed registration replies arrive.
+				await win.refresh();
+				await win.refresh();
+
+				await expect.poll(() => win.status()).toBe('live');
+				expect(win.error()).toBeUndefined();
+
+				await publish({ id: 'r2', score: 2, title: 'after-double-refresh' });
+				await expect.poll(() => win.row('r2')?.title).toBe('after-double-refresh');
+			} finally {
+				win.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #2 (P1): silent follower heartbeat expiry re-establishes session and subscriptions on recovery', async () => {
+			const { c, server, publish } = makeSimpleServer();
+			const bus = createMemoryMultiTabBus();
+			const rawFollowerPort = bus.createTabPort('follower');
+			let suppressOutgoing = false;
+			const followerPort = {
+				send(message: string) {
+					if (!suppressOutgoing) {
+						rawFollowerPort.send(message);
+					}
+				},
+				onMessage: (listener: (message: string) => void) => rawFollowerPort.onMessage(listener),
+				dispose: () => rawFollowerPort.dispose()
+			};
+			const leader = connect(c, {
+				tabId: 'leader',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				multiTab: {
+					port: bus.createTabPort('leader'),
+					locks: bus.locks,
+					staleLeaderTimeoutMs: 120
+				}
+			});
+			const follower = connect(c, {
+				tabId: 'follower',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				multiTab: {
+					port: followerPort,
+					locks: bus.locks,
+					staleLeaderTimeoutMs: 120
+				}
+			});
+			const fw = follower.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => leader.$client.role()).toBe('leader');
+				await expect.poll(() => fw.status()).toBe('live');
+				expect(server.stats().router.subscriptions).toBe(1);
+				const initialTerm = leader.$client.term();
+
+				// Silently stall follower outgoing messages without any pagehide event until leader expires it.
+				suppressOutgoing = true;
+				await expect.poll(() => server.stats().router.subscriptions).toBe(0);
+
+				// Commit while follower is silently expired.
+				await publish({ id: 'r2', score: 2, title: 'missed-while-silent' });
+
+				// Restore follower heartbeats: leader term is unchanged, yet follower must reset & re-register.
+				suppressOutgoing = false;
+				await expect.poll(() => server.stats().router.subscriptions).toBe(1);
+				expect(leader.$client.term()).toBe(initialTerm);
+				await expect.poll(() => fw.row('r2')?.title).toBe('missed-while-silent');
+
+				await publish({ id: 'r3', score: 3, title: 'after-recovery' });
+				await expect.poll(() => fw.row('r3')?.title).toBe('after-recovery');
+			} finally {
+				fw.dispose();
+				follower.$client.dispose();
+				leader.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #3 (P1): cache handoff deduplicates running writes on close/abdicate, skips late-joiner duplicates, and recovers on failure/rejection', async () => {
+			// (a) & (b): Running owner write during window close and abdication writes checkpoint 1 ONCE.
+			for (const mode of ['close', 'abdicate'] as const) {
+				const { c, server, publish } = makeSimpleServer();
+				const bus = createMemoryMultiTabBus();
+				const sharedStore = memoryCacheAdapter();
+				const writeGate = gate();
+				const writeStarted = gate();
+				const leaderCache = countingCache(sharedStore, {
+					async beforeSave(_key, record) {
+						if (record.checkpoint === 1) {
+							writeStarted.resolve();
+							await writeGate.promise;
+						}
+					}
+				});
+				const followerCache = countingCache(sharedStore);
+				const leader = connect(c, {
+					tabId: 'leader',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: leaderCache.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				const follower = connect(c, {
+					tabId: 'follower',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: followerCache.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+				});
+				const lw = leader.items({ board: 'b1' }).window();
+				const fw = follower.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => lw.status() === 'live' && fw.status() === 'live').toBe(true);
+					await expect.poll(() => leaderCache.checkpoints()).toEqual([0]);
+
+					await publish({ id: 'r1', score: 1, title: `running-${mode}` });
+					await expect.poll(() => fw.row('r1')?.title).toBe(`running-${mode}`);
+					await writeStarted.promise;
+
+					if (mode === 'close') {
+						lw.dispose();
+					} else {
+						leader.$client.abdicate();
+						await expect.poll(() => follower.$client.role()).toBe('leader');
+					}
+
+					// Let the running write complete and settle; follower must NOT duplicate checkpoint 1.
+					writeGate.resolve();
+					await expect.poll(() => leaderCache.checkpoints()).toEqual([0, 1]);
+					await new Promise((resolve) => setTimeout(resolve, 60));
+					expect(followerCache.checkpoints()).toEqual([]);
+				} finally {
+					writeGate.resolve();
+					lw.dispose();
+					fw.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// (c): Late follower joining after initial save does not duplicate checkpoint 0 on handoff.
+			{
+				const { c, server } = makeSimpleServer();
+				const bus = createMemoryMultiTabBus();
+				const sharedStore = memoryCacheAdapter();
+				const leaderCache = countingCache(sharedStore);
+				const followerCache = countingCache(sharedStore);
+				const leader = connect(c, {
+					tabId: 'leader',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: leaderCache.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				const lw = leader.items({ board: 'b1' }).window();
+				let follower: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let fw: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+				try {
+					await expect.poll(() => lw.status()).toBe('live');
+					await expect.poll(() => leaderCache.checkpoints()).toEqual([0]);
+
+					follower = connect(c, {
+						tabId: 'follower',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: followerCache.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+					fw = follower.items({ board: 'b1' }).window();
+					await expect.poll(() => fw!.status()).toBe('live');
+
+					leader.$client.abdicate();
+					await expect.poll(() => follower!.$client.role()).toBe('leader');
+					await new Promise((resolve) => setTimeout(resolve, 60));
+					expect(leaderCache.checkpoints()).toEqual([0]);
+					expect(followerCache.checkpoints()).toEqual([]);
+				} finally {
+					lw.dispose();
+					fw?.dispose();
+					leader.$client.dispose();
+					follower?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// (d): Captured owner save throws OR returns false -> successor persists checkpoint 1 cleanly.
+			for (const failure of ['throw', 'false'] as const) {
+				const { c, server, publish } = makeSimpleServer();
+				const bus = createMemoryMultiTabBus();
+				const sharedStore = memoryCacheAdapter();
+				const failingLeaderCache: CacheAdapter = {
+					load: (k) => sharedStore.load(k),
+					delete: (k) => sharedStore.delete(k),
+					clearAll: () => sharedStore.clearAll(),
+					async saveAtomic(key, record, expectedVersion) {
+						if (record.checkpoint === 1) {
+							if (failure === 'throw') {
+								throw new Error('simulated storage write failure');
+							}
+							return false;
+						}
+						return sharedStore.saveAtomic(key, record, expectedVersion);
+					}
+				};
+				const followerCache = countingCache(sharedStore);
+				const leader = connect(c, {
+					tabId: 'leader',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: failingLeaderCache,
+					cacheSaveDebounceMs: 5000,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				const follower = connect(c, {
+					tabId: 'follower',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: followerCache.cache,
+					cacheSaveDebounceMs: 20,
+					multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+				});
+				const lw = leader.items({ board: 'b1' }).window();
+				const fw = follower.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => lw.status() === 'live' && fw.status() === 'live').toBe(true);
+					await publish({ id: 'r1', score: 1, title: `saved-by-successor-${failure}` });
+					await expect.poll(() => fw.row('r1')?.title).toBe(`saved-by-successor-${failure}`);
+
+					leader.$client.dispose();
+					await expect.poll(() => follower.$client.role()).toBe('leader');
+					await expect.poll(() => followerCache.checkpoints()).toEqual([1]);
+					const key = followerCache.keys()[0]!;
+					expect((await sharedStore.load(key))?.checkpoint).toBe(1);
+					expect(readRowTitle((await sharedStore.load(key))?.rows['r1']?.row)).toBe(
+						`saved-by-successor-${failure}`
+					);
+				} finally {
+					lw.dispose();
+					fw.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
+
+		it('R4 #4 (P1): re-subscribing inside a row listener does not repeat notification within the same change', async () => {
+			const { c, server, publish } = makeSimpleServer();
+			const app = connect(c, {
+				multiTab: false,
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+			});
+			const win = app.items({ board: 'b1' }).window();
+			let invocations = 0;
+			let unsubscribe: (() => void) | undefined;
+			const keeper = win.subscribeRow('r1', () => {});
+			const onRow = () => {
+				invocations++;
+				if (invocations < 10) {
+					unsubscribe?.();
+					unsubscribe = win.subscribeRow('r1', onRow);
+				}
+			};
+			try {
+				await expect.poll(() => win.status()).toBe('live');
+				unsubscribe = win.subscribeRow('r1', onRow);
+				invocations = 0;
+
+				await publish({ id: 'r1', score: 1, title: 'single-update' });
+				await expect.poll(() => win.row('r1')?.title).toBe('single-update');
+				expect(invocations).toBe(1);
+			} finally {
+				keeper();
+				unsubscribe?.();
+				win.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #5 (P1): row key "__proto__" with caching enabled allows clean window and client disposal', async () => {
+			const { c, server, publish } = makeSimpleServer();
+			const cache = countingCache(memoryCacheAdapter());
+			const app = connect(c, {
+				multiTab: false,
+				cache: cache.cache,
+				cacheSaveDebounceMs: 5000,
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+			});
+			const win = app.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => win.status()).toBe('live');
+				await publish({ id: '__proto__', score: 2, title: 'proto-safe' });
+				await expect.poll(() => win.row('__proto__')?.title).toBe('proto-safe');
+
+				expect(() => win.dispose()).not.toThrow();
+				await expect.poll(() => server.stats().router.subscriptions).toBe(0);
+				expect(() => app.$client.dispose()).not.toThrow();
+				await expect.poll(() => cache.checkpoints()).toEqual([0, 1]);
+				const saved = await cache.inner.load(cache.keys()[0]!);
+				expect(saved && Object.hasOwn(saved.rows, '__proto__')).toBe(true);
+			} finally {
+				win.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #6 (P2): cancelled follower refresh on replay: false feed does not leave a reusable grant', async () => {
+			const { c, server, publish } = makeSimpleServer({ replay: false });
+			const bus = createMemoryMultiTabBus();
+			let snapshotCalls = 0;
+			let interceptNextRefresh = false;
+			const refreshAbort = new AbortController();
+			const followerTarget = new EventTarget();
+			const leader = connect(c, {
+				tabId: 'leader',
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+			});
+			let follower!: ReturnType<typeof connect<typeof c.feeds>>;
+			{
+				using _add = stubGlobal('addEventListener', followerTarget.addEventListener.bind(followerTarget));
+				using _rem = stubGlobal('removeEventListener', followerTarget.removeEventListener.bind(followerTarget));
+				follower = connect(c, {
+					tabId: 'follower',
+					transport: recordingHttpTransport(server, {
+						async onRequest(req) {
+							if (new URL(req.url).pathname.endsWith('/items') && req.method === 'POST') {
+								snapshotCalls++;
+								if (interceptNextRefresh) {
+									interceptNextRefresh = false;
+									// Server finishes finalizing & granting the snapshot BEFORE client cancels.
+									const response = await server.fetch(req);
+									refreshAbort.abort();
+									return response;
+								}
+							}
+							return undefined;
+						}
+					}),
+					multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+				});
+			}
+			const fw = follower.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => leader.$client.role()).toBe('leader');
+				await expect.poll(() => fw.status()).toBe('live');
+				expect(snapshotCalls).toBe(1);
+
+				interceptNextRefresh = true;
+				await expect(fw.refresh(refreshAbort.signal)).rejects.toMatchObject({ _tag: 'Cancelled' });
+				expect(snapshotCalls).toBe(2);
+
+				// Suspend follower, commit offline edit, resume on same leader connection: must fetch full snapshot #3.
+				followerTarget.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+				await expect.poll(() => follower.$client.isConnected()).toBe(false);
+
+				await publish({ id: 'r2', score: 2, title: 'offline-after-cancel' });
+
+				followerTarget.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+				await expect.poll(() => fw.row('r2')?.title).toBe('offline-after-cancel');
+				await expect.poll(() => fw.status()).toBe('live');
+				expect(snapshotCalls).toBe(3);
+			} finally {
+				fw.dispose();
+				follower.$client.dispose();
+				leader.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #7 (P2): repairing pick lens keeps optimistic overlay until replacement snapshot covers the mutation', async () => {
+			const commitGate = gate();
+			const lensRepairGate = gate();
+			const lensRepairStarted = gate();
+			const { c, server } = makePickLensServer({
+				boards: { b1: [{ id: 'r1', score: 1, title: 'start' }] },
+				canonicalize: true,
+				beforeCommit: () => commitGate.promise,
+				async beforeLensSnapshot(callCount) {
+					if (callCount === 2) {
+						lensRepairStarted.resolve();
+						await lensRepairGate.promise;
+					}
+				}
+			});
+			const app = connect(c, {
+				multiTab: false,
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+			});
+			const sourceWin = app.items({ board: 'b1' }).window();
+			const lensWin = app.summary({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => sourceWin.status() === 'live' && lensWin.status() === 'live').toBe(true);
+				expect(lensWin.row('r1')?.title).toBe('start');
+
+				const actPromise = app.items({ board: 'b1' }).act.rename({ id: 'r1', title: 'fresh' });
+				await expect.poll(() => sourceWin.row('r1')?.title).toBe('fresh');
+				expect(lensWin.row('r1')?.title).toBe('fresh');
+
+				// Reset ONLY the lens and hold its replacement snapshot while source settles.
+				server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'b1' } });
+				await lensRepairStarted.promise;
+				expect(lensWin.status()).toBe('repairing');
+				expect(lensWin.row('r1')?.title).toBe('fresh');
+
+				commitGate.resolve();
+				await actPromise;
+				await expect.poll(() => sourceWin.row('r1')?.title).toBe('FRESH');
+				// Repairing lens must keep its optimistic 'fresh' overlay (NOT drop back to 'start').
+				expect(lensWin.row('r1')?.title).toBe('fresh');
+
+				lensRepairGate.resolve();
+				await expect.poll(() => lensWin.status()).toBe('live');
+				expect(lensWin.row('r1')?.title).toBe('FRESH');
+			} finally {
+				commitGate.resolve();
+				lensRepairGate.resolve();
+				sourceWin.dispose();
+				lensWin.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #8 (P2): pick lens changing source scope from board A to board B releases completed board A mutations (0/300 retained)', async () => {
+			v8.setFlagsFromString('--expose_gc');
+			const runGc = vm.runInNewContext('gc') as () => void;
+			const encodedInputs: WeakRef<object>[] = [];
+			let activeBoard = 'board-a';
+			const { c, server } = makePickLensServer({
+				boards: {
+					'board-a': [{ id: 'a1', score: 1, title: 'a-init' }],
+					'board-b': [{ id: 'b1', score: 1, title: 'b-init' }]
+				},
+				encodeInput: (v) => {
+					const boxed = { ...v, marker: { label: v.title } };
+					encodedInputs.push(new WeakRef(boxed));
+					return boxed;
+				},
+				resolveLensBoard: () => activeBoard
+			});
+			const app = connect(c, {
+				multiTab: false,
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+			});
+			const sourceA = app.items({ board: 'board-a' }).window();
+			const lensWin = app.summary({ board: 'shared' }).window();
+			try {
+				await expect.poll(() => sourceA.status() === 'live' && lensWin.status() === 'live').toBe(true);
+				expect(lensWin.ids()).toEqual(['a1']);
+
+				// Switch lens from board A to board B via reset.
+				activeBoard = 'board-b';
+				server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'shared' } });
+				await expect.poll(() => lensWin.status() === 'live' && lensWin.ids().join(',')).toBe('b1');
+
+				for (let i = 0; i < 300; i++) {
+					await app.items({ board: 'board-a' }).act.rename({ id: 'a1', title: `edit-${i}` });
+				}
+				await expect.poll(() => sourceA.row('a1')?.title).toBe('edit-299');
+				expect(app.$client.stats().pendingActions).toBe(0);
+
+				// Force GC while lensWin is STILL OPEN: 0/300 board-A mutations may be retained.
+				for (let pass = 0; pass < 3; pass++) {
+					runGc();
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				const retained = encodedInputs.filter((ref) => ref.deref() !== undefined).length;
+				expect(retained).toBe(0);
+			} finally {
+				sourceA.dispose();
+				lensWin.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+		});
+
+		it('R4 #9 (P2): cache preserves undefined vs null meta, re-persists after clearAll + reopen, and retires closed-window fingerprints', async () => {
+			// (a) & (b): meta omitted -> null at the same checkpoint, and clearAll + reopen persists again.
+			const log = txLog();
+			const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
+			const items = collection('items', {
+				params: paramsCodec,
+				item: rowCodec,
+				key: (r) => r.id,
+				sort: (r) => [r.score, r.id],
+				meta: metaCodec
+			});
+			const c = contract({ items });
+			let currentMeta: JsonValue | undefined = undefined;
+			const server = serve(
+				c,
+				{
+					items: {
+						check: () => {},
+						snapshot: () => ({
+							at: log.head(principal.tenantId),
+							items: [{ id: 'r1', score: 1, title: 'm1' }],
+							meta: currentMeta,
+							range: {},
+							next: 'end'
+						})
+					}
+				},
+				{ log, authenticate: () => principal }
+			);
+			const sharedStore = memoryCacheAdapter();
+			const cache = countingCache(sharedStore);
+			const app = connect(c, {
+				multiTab: false,
+				cache: cache.cache,
+				cacheSaveDebounceMs: 10,
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+			});
+			const w1 = app.items({ board: 'b1' }).window();
+			let w2: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+			try {
+				await expect.poll(() => w1.status()).toBe('live');
+				await expect.poll(() => cache.writes()).toBe(1);
+				const key = cache.keys()[0]!;
+				expect((await sharedStore.load(key))?.meta).toBeUndefined();
+
+				// Change meta from omitted (undefined) to explicit null at the SAME checkpoint 0.
+				currentMeta = null;
+				await w1.refresh();
+				await expect.poll(() => cache.writes()).toBe(2);
+				expect((await sharedStore.load(key))?.meta).toBeNull();
+
+				// clearAll() + reopen must persist again instead of being suppressed by stale in-memory fingerprint.
+				w1.dispose();
+				await sharedStore.clearAll();
+				expect(await sharedStore.load(key)).toBeUndefined();
+
+				w2 = app.items({ board: 'b1' }).window();
+				await expect.poll(() => w2!.status()).toBe('live');
+				await expect.poll(() => cache.writes()).toBe(3);
+				expect((await sharedStore.load(key))?.meta).toBeNull();
+			} finally {
+				w1.dispose();
+				w2?.dispose();
+				app.$client.dispose();
+				server.dispose();
+			}
+
+			// (c): Opening and closing 120 distinct windows leaves no stale fingerprint preventing re-persistence on either tab.
+			const { c: c2, server: server2 } = makeSimpleServer();
+			const bus = createMemoryMultiTabBus();
+			const store2 = memoryCacheAdapter();
+			const leaderCache = countingCache(store2);
+			const followerCache = countingCache(store2);
+			const leader = connect(c2, {
+				tabId: 'leader',
+				transport: httpSseTransport(base, { fetch: (i, init) => server2.fetch(new Request(i, init)) }),
+				cache: leaderCache.cache,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+			});
+			const follower = connect(c2, {
+				tabId: 'follower',
+				transport: httpSseTransport(base, { fetch: (i, init) => server2.fetch(new Request(i, init)) }),
+				cache: followerCache.cache,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+			});
+			try {
+				await expect.poll(() => leader.$client.role()).toBe('leader');
+				for (let batchStart = 0; batchStart < 120; batchStart += 20) {
+					const handles = Array.from({ length: 20 }, (_, offset) =>
+						leader.items({ board: `b-${batchStart + offset}` }).window()
+					);
+					await expect.poll(() => handles.every((h) => h.status() === 'live')).toBe(true);
+					for (const h of handles) {
+						h.dispose();
+					}
+				}
+				await expect.poll(() => leaderCache.writes()).toBe(120);
+				// Clear store and open b-0 on the previously idle follower: must persist cleanly without stale fingerprint.
+				await store2.clearAll();
+				const fw = follower.items({ board: 'b-0' }).window();
+				try {
+					await expect.poll(() => fw.status()).toBe('live');
+					await expect.poll(() => followerCache.writes()).toBe(1);
+				} finally {
+					fw.dispose();
+				}
+			} finally {
+				leader.$client.dispose();
+				follower.$client.dispose();
+				server2.dispose();
+			}
 		});
 	});
 });

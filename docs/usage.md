@@ -269,13 +269,14 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache
   identity is not server authorization. If eviction fails, that client will not restore cached data for the affected
-  scope until a full-scope eviction succeeds. Snapshot writes are queued immediately; live deltas debounce via
-  `cacheSaveDebounceMs` (default `250` ms). `visibilitychange` (`hidden`), `pagehide`, `abdicate()`, window `dispose()`,
-  and client `dispose()` request an immediate flush; durable completion depends on the underlying cache transaction
-  completing. Under `multiTab: true`, the leader coordinates per-key cache ownership so the leader persists shared or
-  leader-held windows and one assigned cache-capable follower persists follower-only windows; tabs also share
-  last-persisted record fingerprints across ownership handoffs so a successor skips writing an identical record while
-  still persisting distinct records at the same checkpoint.
+  scope until a full-scope eviction succeeds. Snapshot writes are queued immediately; live deltas coalesce on a fixed
+  `cacheSaveDebounceMs` interval (default `250` ms) from the first dirty delta until a write runs. `visibilitychange`
+  (`hidden`), `pagehide`, `abdicate()`, window `dispose()`, and client `dispose()` request an immediate flush; durable
+  completion depends on the underlying cache transaction completing. Under `multiTab: true`, the leader coordinates
+  per-key cache ownership so the leader persists shared or leader-held windows and one assigned cache-capable follower
+  persists follower-only windows; tabs share pending, accepted, and failed persistence signals for open keys so an
+  ownership handoff waits for an in-flight write, skips writing an identical accepted record, persists distinct records
+  at the same checkpoint, and falls back to the successor if a predecessor write fails or is rejected.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable

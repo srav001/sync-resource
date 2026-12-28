@@ -264,6 +264,13 @@ export function projectPickRow(
 					})
 				: []
 		);
+	const mergePicked = (current: JsonValue | undefined, fields: JsonValue): JsonValue | undefined => {
+		if (!isJsonObject(current)) {
+			return current;
+		}
+		const selected = pick(fields);
+		return Object.keys(selected).length ? { ...current, ...selected } : current;
+	};
 	for (const op of patchOps) {
 		if (op.key !== key) {
 			continue;
@@ -272,20 +279,11 @@ export function projectPickRow(
 			row = pick(op.row);
 		} else if (op.kind === 'remove') {
 			row = undefined;
-		} else if (isJsonObject(row)) {
-			const selected = pick(op.fields);
-			if (Object.keys(selected).length) {
-				row = { ...row, ...selected };
-			}
+		} else {
+			row = mergePicked(row, op.fields);
 		}
 	}
-	if (missingFields && isJsonObject(row)) {
-		const selected = pick(missingFields);
-		if (Object.keys(selected).length) {
-			row = { ...row, ...selected };
-		}
-	}
-	return row;
+	return missingFields ? mergePicked(row, missingFields) : row;
 }
 
 export class PendingLedger {

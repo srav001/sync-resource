@@ -119,8 +119,10 @@ function definedJson(fields: Readonly<Record<string, JsonValue | undefined>>): J
 	);
 }
 
-export function success(reqId: string, data: JsonValue, at?: number, epoch?: string): ResOkFrame {
-	return { t: 'res', reqId, ok: true, data, at, epoch };
+export function success(reqId: string, data: JsonValue, at?: number, epoch?: string, cutGrant?: string): ResOkFrame {
+	return cutGrant === undefined
+		? { t: 'res', reqId, ok: true, data, at, epoch }
+		: { t: 'res', reqId, ok: true, data, at, epoch, cutGrant };
 }
 
 export function mutationResult(
@@ -377,6 +379,18 @@ export function* snapshotReplyPlan<Query>(
 			? feed
 			: undefined;
 	const match = collection?.match;
+	const grant: Kernel.SnapshotGrantScope | false =
+		frame.op === 'snapshot'
+			? {
+					principalId: principal.principalId,
+					actorId: principal.actorId,
+					authSession: principal.authSession,
+					clientNamespace: namespace,
+					browserGroup: principal.browserGroup,
+					subId: frame.subId,
+					gen: frame.gen
+				}
+			: false;
 	const replay = kernel.snapshotReplayPlan(
 		principal.tenantId,
 		feed.name,
@@ -386,18 +400,7 @@ export function* snapshotReplyPlan<Query>(
 		{
 			actorId: principal.actorId,
 			principalId: principal.principalId,
-			grant:
-				frame.op === 'snapshot'
-					? {
-							principalId: principal.principalId,
-							actorId: principal.actorId,
-							authSession: principal.authSession,
-							clientNamespace: namespace,
-							browserGroup: principal.browserGroup,
-							subId: frame.subId,
-							gen: frame.gen
-						}
-					: false,
+			grant,
 			sourceScopes,
 			query: frame.query
 		},
@@ -418,7 +421,7 @@ export function* snapshotReplyPlan<Query>(
 	}
 	const snapshot = step.value;
 	const rows = (items: readonly SnapshotRow[]) => items.map((item) => definedJson({ ...item }));
-	const { items, range, attached, ...rest } = snapshot;
+	const { items, range, attached, cutGrant, ...rest } = snapshot;
 	return success(
 		frame.reqId,
 		definedJson({
@@ -429,7 +432,8 @@ export function* snapshotReplyPlan<Query>(
 				attached && Object.fromEntries(Object.entries(attached).map(([kind, values]) => [kind, rows(values)]))
 		}),
 		snapshot.at,
-		snapshot.epoch
+		snapshot.epoch,
+		cutGrant
 	);
 }
 

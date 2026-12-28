@@ -32,7 +32,6 @@ import {
 } from '../../src/server/index.ts';
 import type { TxLogStorageAdapter } from '../../src/server/index.ts';
 import {
-	decodeClientFrame,
 	decodeDeltaBody,
 	decodeServerFrame,
 	encodeWireFrame,
@@ -97,10 +96,7 @@ async function observeTaskDeltas(
 	await send({ t: 'sub', add: [{ subId: 'tasks', gen: 1, feed: 'tasks', params, epoch, at: 0 }] });
 }
 
-class TenantClock extends Context.Service<
-	TenantClock,
-	{ now: DateTime.Utc; caller?: number; parallelFeeds?: ReadonlySet<string> }
->()('TenantClock') {}
+class TenantClock extends Context.Service<TenantClock, { now: DateTime.Utc; caller?: number }>()('TenantClock') {}
 
 class QuotaExceeded extends Schema.TaggedError<QuotaExceeded>()('QuotaExceeded', { limit: Schema.Number }) {}
 
@@ -127,29 +123,17 @@ const requestTime = DateTime.makeUnsafe('2026-01-02T00:00:00Z');
 const due = DateTime.makeUnsafe('2026-01-03T00:00:00Z');
 
 function effectFixture(log = txLog()) {
-	const calls: {
-		step: string;
-		fiber: number;
-		caller: number | undefined;
-		now: DateTime.Utc;
-		parallel: boolean;
-	}[] = [];
-	const clock = (step: string, subFeed?: string) =>
+	const calls: { step: string; fiber: number; caller: number | undefined; now: DateTime.Utc }[] = [];
+	const clock = (step: string) =>
 		Effect.gen(function* () {
-			const { now, caller, parallelFeeds } = yield* TenantClock;
-			calls.push({
-				step,
-				fiber: yield* Effect.fiberId,
-				caller,
-				now,
-				parallel: subFeed !== undefined && (parallelFeeds?.has(subFeed) ?? false)
-			});
+			const { now, caller } = yield* TenantClock;
+			calls.push({ step, fiber: yield* Effect.fiberId, caller, now });
 			return now;
 		});
 	const rows = new Map([['r1', { id: 'r1', due: startupTime }]]);
 	const impl = {
 		tasks: {
-			check: () => Effect.asVoid(clock('check', 'tasks')),
+			check: () => Effect.asVoid(clock('check')),
 			snapshot: () =>
 				Effect.map(clock('snapshot'), () => ({
 					at: log.head(principal.tenantId),
@@ -174,9 +158,8 @@ function effectFixture(log = txLog()) {
 			}
 		},
 		agenda: {
-			check: () => Effect.asVoid(clock('lensCheck', 'agenda')),
-			scopes: () =>
-				Effect.map(clock('scopes', 'agenda'), () => [makeSourceScope(principal.tenantId, 'tasks', params)]),
+			check: () => Effect.asVoid(clock('lensCheck')),
+			scopes: () => Effect.map(clock('scopes'), () => [makeSourceScope(principal.tenantId, 'tasks', params)]),
 			snapshot: () => Effect.succeed({ at: log.head(principal.tenantId), items: [], range: {}, next: 'end' })
 		},
 		notices: { check: () => Effect.void }
@@ -189,28 +172,13 @@ function effectClient(server: { handleRequestEffect(request: Request): Effect.Ef
 	return connectEffect(effectContract, {
 		multiTab: false,
 		transport: httpSseTransport(base, {
-			async fetch(input, init) {
+			fetch(input, init) {
 				const request = new Request(input, init);
-				const parallelFeeds = new Set<string>();
-				if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/control')) {
-					const parsed: unknown = JSON.parse(await request.clone().text());
-					if (Array.isArray(parsed)) {
-						for (const item of parsed) {
-							const decoded = decodeClientFrame(JSON.stringify(item));
-							if (decoded.ok && decoded.value.t === 'sub' && (decoded.value.add?.length ?? 0) > 1) {
-								for (const spec of decoded.value.add ?? []) {
-									parallelFeeds.add(spec.feed);
-								}
-							}
-						}
-					}
-				}
 				return Effect.runPromise(
 					Effect.flatMap(Effect.fiberId, (caller) =>
 						Effect.provideService(server.handleRequestEffect(request), TenantClock, {
 							now: requestTime,
-							caller,
-							parallelFeeds
+							caller
 						})
 					),
 					{ signal: request.signal }
@@ -232,8 +200,9 @@ describe('native Effect server and client', () => {
 					yield* scoped(() => app.$client);
 					const bound = app.tasks(params);
 					const window = yield* scoped(() => bound.window({ limit: 2 }));
-					yield* scoped(() => app.agenda(params).window());
 					yield* Effect.promise(() => expect.poll(() => window.row('r1')?.due).toEqual(startupTime));
+					const agendaWindow = yield* scoped(() => app.agenda(params).window());
+					yield* Effect.promise(() => expect.poll(() => agendaWindow.status()).toBe('live'));
 
 					const job = yield* bound.act.schedule({ id: 'r2', due });
 					expect(job.output).toEqual(requestTime);
@@ -255,13 +224,10 @@ describe('native Effect server and client', () => {
 		);
 		expect(window.status()).toBe('idle');
 		expect(calls.map(({ step }) => step)).toEqual(
-			expect.arrayContaining(['check', 'snapshot', 'scopes', 'actionCheck', 'commit', 'status'])
+			expect.arrayContaining(['check', 'snapshot', 'lensCheck', 'scopes', 'actionCheck', 'commit', 'status'])
 		);
-		expect(calls.some((call) => call.step === 'check' && !call.parallel)).toBe(true);
-		for (const { fiber, caller, now, parallel } of calls) {
-			if (!parallel) {
-				expect(fiber).toBe(caller);
-			}
+		for (const { fiber, caller, now } of calls) {
+			expect(fiber).toBe(caller);
 			expect(now).toEqual(requestTime);
 		}
 		expect((await Effect.runPromise(server.handleRequestEffect(post('/tasks', { params })))).status).toBe(503);
