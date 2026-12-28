@@ -5683,5 +5683,244 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				server.dispose();
 			}
 		});
+
+		it('R5.3 (P1): causal Lamport clock preserves newer same-checkpoint metadata across follower->leader blocked disposal (both directions) and unblocked ownership transfer', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
+			const makeMetaServer = (initialMeta: JsonValue | undefined) => {
+				let currentMeta = initialMeta;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'one' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				return {
+					c,
+					server,
+					setMeta: (next: JsonValue | undefined) => {
+						currentMeta = next;
+					}
+				};
+			};
+			const makeBus = (asyncTransport: boolean) => {
+				const baseBus = createMemoryMultiTabBus();
+				if (!asyncTransport) {
+					return baseBus;
+				}
+				return {
+					createTabPort(tabId: string) {
+						const raw = baseBus.createTabPort(tabId);
+						return {
+							send: (msg: string) => {
+								setTimeout(() => raw.send(msg), 0);
+							},
+							onMessage: (listener: (msg: string) => void) => raw.onMessage(listener),
+							dispose: () => raw.dispose()
+						};
+					},
+					locks: {
+						request(
+							name: string,
+							options: {
+								readonly steal?: boolean;
+								readonly ifAvailable?: boolean;
+								readonly signal?: AbortSignal;
+							},
+							callback: (acquired: boolean) => Promise<void>
+						) {
+							return baseBus.locks.request(name, options, async (acquired) => {
+								await new Promise((resolve) => setTimeout(resolve, 0));
+								await callback(acquired);
+							});
+						}
+					}
+				};
+			};
+
+			// Scenarios 1 & 2 (both in-memory and async Web Locks / BroadcastChannel, both null -> undefined and undefined -> null):
+			// Follower owns key and blocks its save -> leader opens same window, takes ownership, refreshes to nextMeta, and disposes BEFORE follower releases.
+			for (const asyncTransport of [false, true]) {
+				for (const [initialMeta, nextMeta] of [
+					[null, undefined],
+					[undefined, null]
+				] as const) {
+					const { c, server, setMeta } = makeMetaServer(initialMeta);
+					const bus = makeBus(asyncTransport);
+					const store = memoryCacheAdapter();
+					const followerBlocked = gate();
+					const followerRelease = gate();
+					let savedKey = '';
+					let blockedOnce = false;
+					const followerCache: CacheAdapter = {
+						...store,
+						async saveAtomic(key, record, expected, permit) {
+							savedKey = key;
+							if (!blockedOnce && record.meta === initialMeta) {
+								blockedOnce = true;
+								followerBlocked.resolve();
+								await followerRelease.promise;
+							}
+							return store.saveAtomic(key, record, expected, permit);
+						}
+					};
+					const leader = connect(c, {
+						tabId: 'leader',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+					});
+					const follower = connect(c, {
+						tabId: 'follower',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: followerCache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+					let wLeader: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+					let wFollower: ReturnType<ReturnType<typeof follower.items>['window']> | undefined;
+					let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wReopen: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+					try {
+						await expect
+							.poll(() => leader.$client.role() === 'leader' && follower.$client.role() === 'follower')
+							.toBe(true);
+						// Follower opens window first and owns key; its initialMeta save blocks on the per-key lock.
+						wFollower = follower.items({ board: 'b1' }).window();
+						await expect.poll(() => wFollower!.status()).toBe('live');
+						await followerBlocked.promise;
+
+						// Leader opens the same window (taking ownership), refreshes to nextMeta, and disposes BEFORE follower's save releases.
+						wLeader = leader.items({ board: 'b1' }).window();
+						await expect.poll(() => wLeader!.status()).toBe('live');
+						setMeta(nextMeta);
+						await wLeader.refresh();
+						expect(wLeader.meta()).toBe(nextMeta);
+						wLeader.dispose();
+						leader.$client.dispose();
+
+						// Release follower's blocked save: leader's causally newer nextMeta save MUST win!
+						followerRelease.resolve();
+						await expect
+							.poll(async () => {
+								const rec = await store.load(savedKey);
+								return rec !== undefined && rec.meta === nextMeta;
+							})
+							.toBe(true);
+						await new Promise((resolve) => setTimeout(resolve, 25));
+						expect((await store.load(savedKey))?.meta).toBe(nextMeta);
+
+						// Reopen from cache: must hydrate nextMeta (never rolled back to initialMeta).
+						reopened = connect(c, {
+							multiTab: false,
+							transport: httpSseTransport(base, {
+								fetch: (i, init) => server.fetch(new Request(i, init))
+							}),
+							cache: store
+						});
+						wReopen = reopened.items({ board: 'b1' }).window();
+						await expect.poll(() => wReopen!.status()).toBe('live');
+						expect(wReopen.meta()).toBe(nextMeta);
+					} finally {
+						followerRelease.resolve();
+						wReopen?.dispose();
+						reopened?.$client.dispose();
+						wLeader?.dispose();
+						wFollower?.dispose();
+						leader.$client.dispose();
+						follower.$client.dispose();
+						server.dispose();
+					}
+				}
+			}
+
+			// Scenario 3: unblocked ownership transfer after refresh (both null -> undefined and undefined -> null) never rolls persisted meta back.
+			for (const [initialMeta, nextMeta] of [
+				[null, undefined],
+				[undefined, null]
+			] as const) {
+				const { c, server, setMeta } = makeMetaServer(initialMeta);
+				const bus = makeBus(false);
+				const store = memoryCacheAdapter();
+				let savedKey = '';
+				const persistedMetas: Array<JsonValue | undefined> = [];
+				const tracked: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, expected, permit) {
+						savedKey = key;
+						const ok = await store.saveAtomic(key, record, expected, permit);
+						if (ok) {
+							persistedMetas.push(record.meta);
+						}
+						return ok;
+					}
+				};
+				const leader = connect(c, {
+					tabId: 'leader',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: tracked,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				const follower = connect(c, {
+					tabId: 'follower',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: tracked,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+				});
+				const wLeader = leader.items({ board: 'b1' }).window();
+				const wFollower = follower.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live').toBe(true);
+					await expect.poll(() => persistedMetas).toEqual([initialMeta]);
+
+					// Leader refreshes to nextMeta (persisting nextMeta while follower still holds stale initialMeta).
+					setMeta(nextMeta);
+					await wLeader.refresh();
+					await expect.poll(() => persistedMetas).toEqual([initialMeta, nextMeta]);
+
+					// Transfer ownership (close leader window, then dispose leader so follower becomes leader).
+					wLeader.dispose();
+					await new Promise((resolve) => setTimeout(resolve, 25));
+					expect((await store.load(savedKey))?.meta).toBe(nextMeta);
+					expect(persistedMetas).toEqual([initialMeta, nextMeta]);
+
+					leader.$client.dispose();
+					await expect.poll(() => follower.$client.role()).toBe('leader');
+					await expect.poll(() => wFollower.status()).toBe('live');
+					await new Promise((resolve) => setTimeout(resolve, 35));
+
+					// Persisted metadata must remain nextMeta (never rolling back initialMeta -> nextMeta -> initialMeta).
+					expect((await store.load(savedKey))?.meta).toBe(nextMeta);
+					expect(persistedMetas).toEqual([initialMeta, nextMeta]);
+				} finally {
+					wLeader.dispose();
+					wFollower.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
 	});
 });

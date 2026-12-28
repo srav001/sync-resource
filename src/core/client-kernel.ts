@@ -48,6 +48,7 @@ export interface CachedWindowRecord {
 	readonly epoch: string;
 	readonly checkpoint: number;
 	readonly accessGen?: number;
+	readonly savedAt?: number;
 	readonly ids: readonly string[];
 	readonly rows: Readonly<Record<string, CachedRow>>;
 	readonly range: SortRange;

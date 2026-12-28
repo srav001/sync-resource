@@ -638,12 +638,7 @@ interface CapturedSave {
 
 type QueuedSavePayload =
 	| { readonly mode: 'lazy' }
-	| {
-			readonly mode: 'captured';
-			readonly capture: CapturedSave;
-			readonly fingerprint: string;
-			readonly handoff: boolean;
-	  };
+	| { readonly mode: 'captured'; readonly capture: CapturedSave; readonly fingerprint: string };
 
 type QueuedCacheEntry = {
 	readonly state: 'queued';
@@ -668,9 +663,7 @@ function isSupersededByExisting(
 	existing: CachedWindowRecord,
 	existingFp: string | undefined,
 	record: CachedWindowRecord,
-	fingerprint: string,
-	handoff: boolean,
-	lastWrittenBySelf: string | undefined
+	fingerprint: string
 ): boolean {
 	if (existingFp === fingerprint) {
 		return true;
@@ -686,16 +679,16 @@ function isSupersededByExisting(
 	if (existing.checkpoint > record.checkpoint) {
 		return true;
 	}
-	if (existing.checkpoint === record.checkpoint) {
-		if (existing.ids.length > record.ids.length) {
-			return true;
-		}
-		if (record.ids.length > existing.ids.length) {
-			return false;
-		}
-		return handoff && existingFp !== lastWrittenBySelf;
+	if (existing.checkpoint < record.checkpoint) {
+		return false;
 	}
-	return false;
+	if (existing.ids.length > record.ids.length) {
+		return true;
+	}
+	if (record.ids.length > existing.ids.length) {
+		return false;
+	}
+	return (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
 }
 
 interface CacheSchedulerDeps {
@@ -705,7 +698,7 @@ interface CacheSchedulerDeps {
 	readonly version: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
-	readonly hasOtherOwner: (key: string) => boolean;
+	readonly observeClock: (savedAt?: number) => void;
 	readonly isCurrent: (command: SaveCommand) => boolean;
 	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
 	readonly onError: (cause: unknown) => void;
@@ -715,7 +708,6 @@ class CacheSaveScheduler {
 	readonly #entries = new Map<string, CacheSaveEntry>();
 	readonly #tracked = new Map<string, number>();
 	readonly #persisted = new Map<string, string>();
-	readonly #writtenBySelf = new Map<string, string>();
 	readonly #activeWrites = new Map<string, number>();
 	readonly #deps: CacheSchedulerDeps;
 
@@ -726,13 +718,13 @@ class CacheSaveScheduler {
 	trackKey(key: string, loaded?: CachedWindowRecord): void {
 		this.#tracked.set(key, (this.#tracked.get(key) ?? 0) + 1);
 		if (loaded !== undefined) {
+			this.#deps.observeClock(loaded.savedAt);
 			const fingerprint = this.#safeFingerprint(loaded);
 			if (fingerprint !== undefined) {
 				this.#persisted.set(key, fingerprint);
 			}
 		} else if (!this.#activeWrites.has(key)) {
 			this.#persisted.delete(key);
-			this.#writtenBySelf.delete(key);
 		}
 	}
 
@@ -800,7 +792,7 @@ class CacheSaveScheduler {
 		}
 	}
 
-	captureKey(key: string, subId: string, handoff = false): void {
+	captureKey(key: string, subId: string): void {
 		const entry = this.#entries.get(key);
 		if (!entry || entry.command.subId !== subId) {
 			return;
@@ -808,14 +800,14 @@ class CacheSaveScheduler {
 		if (entry.state === 'dirty') {
 			this.#entries.delete(key);
 		} else {
-			this.#flushEntry(key, entry, true, handoff);
+			this.#flushEntry(key, entry, true);
 		}
 	}
 
-	flushAll(captureNow: boolean, handoff?: (key: string) => boolean): void {
+	flushAll(captureNow: boolean): void {
 		for (const [key, entry] of this.#entries) {
 			if (entry.state !== 'dirty') {
-				this.#flushEntry(key, entry, captureNow, handoff?.(key) ?? false);
+				this.#flushEntry(key, entry, captureNow);
 			}
 		}
 	}
@@ -828,7 +820,6 @@ class CacheSaveScheduler {
 	): void {
 		for (const key of keys) {
 			this.#persisted.delete(key);
-			this.#writtenBySelf.delete(key);
 		}
 		for (const [key, entry] of this.#entries) {
 			if (
@@ -840,7 +831,7 @@ class CacheSaveScheduler {
 				this.#entries.delete(key);
 				this.#cleanupIfUntracked(key);
 			} else if (entry.state === 'scheduled') {
-				this.#flushEntry(key, entry, false, false);
+				this.#flushEntry(key, entry, false);
 			}
 		}
 	}
@@ -857,7 +848,6 @@ class CacheSaveScheduler {
 	#cleanupIfUntracked(key: string): void {
 		if (!this.#tracked.has(key) && !this.#activeWrites.has(key) && !this.#entries.has(key)) {
 			this.#persisted.delete(key);
-			this.#writtenBySelf.delete(key);
 		}
 	}
 
@@ -883,12 +873,7 @@ class CacheSaveScheduler {
 		return true;
 	}
 
-	#flushEntry(
-		key: string,
-		entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>,
-		captureNow: boolean,
-		handoff: boolean
-	): void {
+	#flushEntry(key: string, entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>, captureNow: boolean): void {
 		if (entry.state === 'scheduled') {
 			clearTimeout(entry.timer);
 		}
@@ -914,7 +899,7 @@ class CacheSaveScheduler {
 			this.#cleanupIfUntracked(key);
 			return;
 		}
-		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint, handoff };
+		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint };
 		if (entry.state === 'queued') {
 			entry.payload = payload;
 		} else {
@@ -958,19 +943,9 @@ class CacheSaveScheduler {
 			if (this.#deps.locks) {
 				const stored = await this.#deps.cache.load(key);
 				if (stored) {
+					this.#deps.observeClock(stored.savedAt);
 					const storedFp = this.#safeFingerprint(stored);
-					const handoff =
-						queued.payload.mode === 'captured' && (queued.payload.handoff || this.#deps.hasOtherOwner(key));
-					if (
-						isSupersededByExisting(
-							stored,
-							storedFp,
-							resolved.record,
-							fingerprint,
-							handoff,
-							this.#writtenBySelf.get(key)
-						)
-					) {
+					if (isSupersededByExisting(stored, storedFp, resolved.record, fingerprint)) {
 						if (storedFp !== undefined) {
 							this.#persisted.set(key, storedFp);
 						}
@@ -988,7 +963,6 @@ class CacheSaveScheduler {
 			);
 			if (accepted) {
 				this.#persisted.set(key, fingerprint);
-				this.#writtenBySelf.set(key, fingerprint);
 			}
 		};
 		this.#deps.work
@@ -1089,7 +1063,9 @@ class Client {
 	>();
 	readonly #keyMembers = new Map<string, Set<string>>();
 	readonly #publishedOwners = new Map<string, string>();
-	readonly #cacheOwners = new Map<string, string>();
+	readonly #ownedCacheKeys = new Set<string>();
+	readonly #windowFreshness = new Map<string, number>();
+	#clock = 0;
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
@@ -1172,7 +1148,7 @@ class Client {
 				version: this.#version,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
 				isOwner: (key) => this.#isCacheOwner(key),
-				hasOtherOwner: (key) => this.#hasOtherCacheOwner(key),
+				observeClock: (savedAt) => this.#observeClock(savedAt),
 				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
 				capture: (command) => {
 					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
@@ -1180,7 +1156,9 @@ class Client {
 						return undefined;
 					}
 					const permit = this.#windows.get(command.subId)?.cachePermit;
-					return { record: positionCacheRecord(record, permit), permit };
+					const positioned = positionCacheRecord(record, permit);
+					const savedAt = this.#windowFreshness.get(command.subId);
+					return { record: savedAt === undefined ? positioned : { ...positioned, savedAt }, permit };
 				},
 				onError: (cause) => this.report(cause)
 			});
@@ -1200,12 +1178,13 @@ class Client {
 				}
 			});
 			this.#leader.onCacheOwner((key, owner) => {
-				if (owner !== undefined) {
-					this.#cacheOwners.set(key, owner);
+				const owned = owner === this.#tabId;
+				if (owned) {
+					this.#ownedCacheKeys.add(key);
 				} else {
-					this.#cacheOwners.delete(key);
+					this.#ownedCacheKeys.delete(key);
 				}
-				this.#cacheSaves?.setOwned(key, owner === this.#tabId);
+				this.#cacheSaves?.setOwned(key, owned);
 			});
 			this.#leader.onSubFailed((subId, gen, wireError) => {
 				const error = fromWireError(wireError);
@@ -1253,11 +1232,11 @@ class Client {
 				activeRole = next;
 				this.#term = term;
 				if ((suspended || termChanged || (wasLeader && !isLeader)) && !this.#disposed) {
-					this.#cacheSaves?.flushAll(true, () => true);
+					this.#cacheSaves?.flushAll(true);
 					this.#flushOutbox();
 				}
 				if (suspended || termChanged || wasLeader || isLeader) {
-					this.#cacheOwners.clear();
+					this.#ownedCacheKeys.clear();
 				}
 				if (suspended || termChanged || (!isLeader && this.#connection)) {
 					this.#disconnect(suspended);
@@ -1285,7 +1264,7 @@ class Client {
 		if (this.#leader && !event.persisted) {
 			return this.dispose();
 		}
-		this.#cacheSaves?.flushAll(true, () => true);
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 	};
 
@@ -1303,7 +1282,7 @@ class Client {
 		globalThis.removeEventListener?.('focus', this.notifyFocus);
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		globalThis.document?.removeEventListener('visibilitychange', this.#visibilityChange);
-		this.#cacheSaves?.flushAll(true, (key) => this.#hasOtherCachePeer(key));
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 		this.#disconnect();
 		this.#readLifetime.abort();
@@ -1319,7 +1298,8 @@ class Client {
 		}
 		this.#actions.clear();
 		this.#cacheKeys.clear();
-		this.#cacheOwners.clear();
+		this.#ownedCacheKeys.clear();
+		this.#windowFreshness.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -1342,7 +1322,7 @@ class Client {
 			this.#leader.abdicate();
 			return;
 		}
-		this.#cacheSaves?.flushAll(true, () => true);
+		this.#cacheSaves?.flushAll(true);
 		this.#flushOutbox();
 		this.#disconnect(true);
 	};
@@ -1694,36 +1674,21 @@ class Client {
 			const published = this.#publishedOwners.get(key);
 			return published === undefined || published === this.#tabId;
 		}
-		return this.#cacheOwners.get(key) === this.#tabId;
+		return this.#ownedCacheKeys.has(key);
 	}
 
-	#hasOtherCacheOwner(key: string): boolean {
-		if (this.#disposed) {
-			return false;
-		}
-		const owner = this.role() === 'leader' ? this.#publishedOwners.get(key) : this.#cacheOwners.get(key);
-		return owner !== undefined && owner !== this.#tabId;
+	#tickClock(): number {
+		return this.#leader ? this.#leader.tickClock() : ++this.#clock;
 	}
 
-	#hasOtherCachePeer(key: string): boolean {
-		if (!this.#leader) {
-			return false;
-		}
-		if (this.role() === 'leader') {
-			const published = this.#publishedOwners.get(key);
-			if (published !== undefined && published !== this.#tabId) {
-				return true;
+	#observeClock(value?: number): void {
+		if (value !== undefined && Number.isSafeInteger(value)) {
+			if (this.#leader) {
+				this.#leader.observeClock(value);
+			} else if (value > this.#clock) {
+				this.#clock = value;
 			}
-			for (const subId of this.#keyMembers.get(key) ?? []) {
-				const tab = tabOf(subId);
-				if (tab !== this.#tabId && this.#leader.isCacheTab(tab)) {
-					return true;
-				}
-			}
-			return false;
 		}
-		const owner = this.#cacheOwners.get(key);
-		return owner !== undefined && owner !== this.#tabId;
 	}
 
 	#physicalSend(frame: ClientWireFrame): void {
@@ -2035,6 +2000,7 @@ class Client {
 		}
 		this.#kernel.transaction(() => {
 			if (record) {
+				this.#windowFreshness.set(state.subId, record.savedAt ?? 0);
 				this.#kernel.hydrateFromCache(state.subId, record);
 			}
 			owner.install(state);
@@ -2057,9 +2023,10 @@ class Client {
 
 	closeWindow(owner: ClientWindow, state: WindowState): void {
 		if (owner.cacheKey) {
-			this.#cacheSaves?.captureKey(owner.cacheKey, state.subId, this.#hasOtherCachePeer(owner.cacheKey));
+			this.#cacheSaves?.captureKey(owner.cacheKey, state.subId);
 			this.#cacheSaves?.untrackKey(owner.cacheKey);
 		}
+		this.#windowFreshness.delete(state.subId);
 		this.#windows.delete(state.subId);
 		this.#kernel.transaction(() => {
 			this.#kernel.closeWindow(state.subId);
@@ -2122,6 +2089,12 @@ class Client {
 						attempt.fromRepair,
 						okFrame.cutGrant
 					);
+			if (ok && !extend) {
+				this.#windowFreshness.set(subId, this.#tickClock());
+				if (this.role() === 'leader') {
+					this.#leader?.broadcastClock();
+				}
+			}
 			this.drain();
 			return ok;
 		});

@@ -34,7 +34,7 @@ export interface LeaderOptions {
 
 type RelayFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'req' | 'ack' | 'credit' }>;
 type Control =
-	| { readonly type: 'pong' | 'become_leader' | 'abdicate' | 'close' }
+	| { readonly type: 'pong' | 'become_leader' | 'abdicate' | 'close' | 'clock' }
 	| { readonly type: 'reset_session'; readonly target: string }
 	| { readonly type: 'present'; readonly eventId: string; readonly winner: string }
 	| { readonly type: 'focus'; readonly at: number }
@@ -167,6 +167,7 @@ export class TransportLeader {
 	#term = 0;
 	#welcome?: string;
 	#focusedAt?: number;
+	#clock = 0;
 
 	readonly options: LeaderOptions;
 
@@ -261,6 +262,22 @@ export class TransportLeader {
 	publishCacheOwner(key: string, owner?: string): void {
 		if (this.#state === 'leader') {
 			this.#sendControl({ type: 'cache_owner', key, owner });
+		}
+	}
+
+	tickClock(): number {
+		return ++this.#clock;
+	}
+
+	observeClock(remote: number): void {
+		if (Number.isSafeInteger(remote) && remote > this.#clock) {
+			this.#clock = remote;
+		}
+	}
+
+	broadcastClock(): void {
+		if (this.#locks && this.#state === 'leader' && this.#tabs.size > 0) {
+			this.#sendControl({ type: 'clock' });
 		}
 	}
 
@@ -516,7 +533,9 @@ export class TransportLeader {
 	}
 
 	#sendControl(control: Control): void {
-		this.options.port.send('C	' + JSON.stringify({ ...control, term: this.#term, tab: this.options.tabId }));
+		this.options.port.send(
+			'C	' + JSON.stringify({ ...control, term: this.#term, tab: this.options.tabId, c: ++this.#clock })
+		);
 	}
 
 	#forward(tab: string, raw: string): void {
@@ -569,6 +588,12 @@ export class TransportLeader {
 			return;
 		}
 		const { tab, term, type } = value;
+		if (isFiniteNumber(value.c)) {
+			this.observeClock(value.c);
+		}
+		if (type === 'clock') {
+			return;
+		}
 		if (type === 'close') {
 			this.#removeTab(tab, false);
 			return;
