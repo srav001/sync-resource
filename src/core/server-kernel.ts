@@ -462,6 +462,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #acceptedWrites = new Map<string, Set<string>>();
 	readonly #projectLens: LensProjection;
 	readonly #initialEpoch: string;
+	#snapshotSeq = 0;
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
 	readonly #snapshotGrants = new Map<string, number>();
 	readonly #connGrants = new WeakMap<
@@ -495,6 +496,10 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			}
 		}
 		return matched;
+	}
+
+	nextSnapshotSeq(): number {
+		return ++this.#snapshotSeq;
 	}
 
 	retireSnapshotGrant(conn: ConnectionSlot, subId: string, cutGrant?: string): void {

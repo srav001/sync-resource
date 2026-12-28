@@ -119,10 +119,24 @@ function definedJson(fields: Readonly<Record<string, JsonValue | undefined>>): J
 	);
 }
 
-export function success(reqId: string, data: JsonValue, at?: number, epoch?: string, cutGrant?: string): ResOkFrame {
-	return cutGrant === undefined
-		? { t: 'res', reqId, ok: true, data, at, epoch }
-		: { t: 'res', reqId, ok: true, data, at, epoch, cutGrant };
+export function success(
+	reqId: string,
+	data: JsonValue,
+	at?: number,
+	epoch?: string,
+	cutGrant?: string,
+	snapshotSeq?: number
+): ResOkFrame {
+	return {
+		t: 'res',
+		reqId,
+		ok: true,
+		data,
+		at,
+		epoch,
+		cutGrant,
+		snapshotSeq
+	};
 }
 
 export function mutationResult(
@@ -269,6 +283,7 @@ export function snapshotRequestPlan<Read>(
 	if (!read || feed._kind === 'events') {
 		throw syncError('NotFound', 'Feed has no snapshot');
 	}
+	const snapshotSeq = kernel.nextSnapshotSeq();
 	return {
 		read,
 		querySchema: feed._kind === 'collection' ? feed.query : undefined,
@@ -277,7 +292,7 @@ export function snapshotRequestPlan<Read>(
 		cut: () => kernel.log.head(principal.tenantId),
 		encode: (data: RuntimeSnapshot, at: number) => snapshotPlan(feed, data, at),
 		reply: <Query>(page: Kernel.PositionedSnapshot, scopes: readonly string[] | undefined, query: Query) =>
-			snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, scopes, query)
+			snapshotReplyPlan(kernel, feed, frame, principal, page, namespace, scopes, query, snapshotSeq)
 	};
 }
 
@@ -372,7 +387,8 @@ export function* snapshotReplyPlan<Query>(
 	page: Kernel.PositionedSnapshot,
 	namespace: string | undefined,
 	sourceScopes: readonly string[] | undefined,
-	query: Query
+	query: Query,
+	snapshotSeq?: number
 ): Generator<{ readonly schema: AnyActionSpec['input']; readonly wire: JsonValue }, ResOkFrame, unknown> {
 	const collection =
 		feed._kind === 'collection' && feed.match && (feed.query !== undefined || frame.query !== undefined)
@@ -434,7 +450,8 @@ export function* snapshotReplyPlan<Query>(
 		}),
 		snapshot.at,
 		snapshot.epoch,
-		cutGrant
+		cutGrant,
+		snapshotSeq
 	);
 }
 

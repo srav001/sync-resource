@@ -640,16 +640,18 @@ type QueuedSavePayload =
 	| { readonly mode: 'lazy' }
 	| { readonly mode: 'captured'; readonly capture: CapturedSave; readonly fingerprint: string };
 
+type ScheduledSaveCommand = SaveCommand & { readonly fromSnapshot?: boolean };
+
 type QueuedCacheEntry = {
 	readonly state: 'queued';
 	readonly barrier: Promise<void>;
-	command: SaveCommand;
+	command: ScheduledSaveCommand;
 	payload: QueuedSavePayload;
 };
 
 type CacheSaveEntry =
-	| { readonly state: 'dirty'; command: SaveCommand }
-	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
+	| { readonly state: 'dirty'; command: ScheduledSaveCommand }
+	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: ScheduledSaveCommand }
 	| QueuedCacheEntry;
 
 function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit): CachedWindowRecord {
@@ -663,10 +665,11 @@ function isSupersededByExisting(
 	existing: CachedWindowRecord,
 	existingFp: string | undefined,
 	record: CachedWindowRecord,
-	fingerprint: string
+	fingerprint: string,
+	fromSnapshot: boolean
 ): boolean {
 	if (existingFp === fingerprint) {
-		return true;
+		return !fromSnapshot || (existing.savedAt ?? 0) >= (record.savedAt ?? 0);
 	}
 	const existingGen = existing.accessGen ?? 0;
 	const recordGen = record.accessGen ?? 0;
@@ -738,7 +741,7 @@ class CacheSaveScheduler {
 		this.#cleanupIfUntracked(key);
 	}
 
-	schedule(key: string, command: SaveCommand): void {
+	schedule(key: string, command: ScheduledSaveCommand): void {
 		const existing = this.#entries.get(key);
 		if (!this.#deps.isOwner(key)) {
 			if (!existing || existing.state !== 'queued' || existing.payload.mode !== 'captured') {
@@ -782,7 +785,7 @@ class CacheSaveScheduler {
 		}
 		if (owned) {
 			if (existing.state === 'dirty') {
-				this.schedule(key, { ...existing.command, immediate: true });
+				this.schedule(key, { ...existing.command, immediate: true, fromSnapshot: false });
 			}
 		} else if (
 			existing.state === 'scheduled' ||
@@ -857,14 +860,14 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#demote(key: string, entry: CacheSaveEntry | undefined, command: SaveCommand): void {
+	#demote(key: string, entry: CacheSaveEntry | undefined, command: ScheduledSaveCommand): void {
 		if (entry) {
 			this.#clearTimer(entry);
 		}
 		this.#entries.set(key, { state: 'dirty', command });
 	}
 
-	#replaceQueued(entry: QueuedCacheEntry, command: SaveCommand, payload: QueuedSavePayload): boolean {
+	#replaceQueued(entry: QueuedCacheEntry, command: ScheduledSaveCommand, payload: QueuedSavePayload): boolean {
 		if (entry.barrier !== this.#deps.work.barrier) {
 			return false;
 		}
@@ -894,7 +897,12 @@ class CacheSaveScheduler {
 			return;
 		}
 		const otherWrites = (this.#activeWrites.get(key) ?? 0) - (entry.state === 'queued' ? 1 : 0);
-		if (!this.#deps.locks && otherWrites === 0 && this.#persisted.get(key) === fingerprint) {
+		if (
+			!this.#deps.locks &&
+			otherWrites === 0 &&
+			!entry.command.fromSnapshot &&
+			this.#persisted.get(key) === fingerprint
+		) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
@@ -907,7 +915,7 @@ class CacheSaveScheduler {
 		}
 	}
 
-	#enqueue(key: string, command: SaveCommand, payload: QueuedSavePayload): void {
+	#enqueue(key: string, command: ScheduledSaveCommand, payload: QueuedSavePayload): void {
 		const existing = this.#entries.get(key);
 		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, payload)) {
 			return;
@@ -945,14 +953,22 @@ class CacheSaveScheduler {
 				if (stored) {
 					this.#deps.observeClock(stored.savedAt);
 					const storedFp = this.#safeFingerprint(stored);
-					if (isSupersededByExisting(stored, storedFp, resolved.record, fingerprint)) {
+					if (
+						isSupersededByExisting(
+							stored,
+							storedFp,
+							resolved.record,
+							fingerprint,
+							latest.fromSnapshot === true
+						)
+					) {
 						if (storedFp !== undefined) {
 							this.#persisted.set(key, storedFp);
 						}
 						return;
 					}
 				}
-			} else if (this.#persisted.get(key) === fingerprint) {
+			} else if (!latest.fromSnapshot && this.#persisted.get(key) === fingerprint) {
 				return;
 			}
 			const accepted = await this.#deps.cache.saveAtomic(
@@ -1065,6 +1081,7 @@ class Client {
 	readonly #publishedOwners = new Map<string, string>();
 	readonly #ownedCacheKeys = new Set<string>();
 	readonly #windowFreshness = new Map<string, number>();
+	readonly #snapshotDirty = new Set<string>();
 	#clock = 0;
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
@@ -1300,6 +1317,7 @@ class Client {
 		this.#cacheKeys.clear();
 		this.#ownedCacheKeys.clear();
 		this.#windowFreshness.clear();
+		this.#snapshotDirty.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -1870,8 +1888,9 @@ class Client {
 							break;
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
+							const fromSnapshot = this.#snapshotDirty.delete(command.subId);
 							if (key) {
-								this.#cacheSaves?.schedule(key, command);
+								this.#cacheSaves?.schedule(key, fromSnapshot ? { ...command, fromSnapshot } : command);
 							}
 							break;
 						}
@@ -2027,6 +2046,7 @@ class Client {
 			this.#cacheSaves?.untrackKey(owner.cacheKey);
 		}
 		this.#windowFreshness.delete(state.subId);
+		this.#snapshotDirty.delete(state.subId);
 		this.#windows.delete(state.subId);
 		this.#kernel.transaction(() => {
 			this.#kernel.closeWindow(state.subId);
@@ -2040,6 +2060,7 @@ class Client {
 		if (signal.aborted) {
 			throw syncError('Cancelled', 'Snapshot cancelled.');
 		}
+		const requestSeq = this.#tickClock();
 		const request: SnapshotReqFrame & { readonly clientNamespace: string } = {
 			t: 'req',
 			op: extend ? 'extend' : 'snapshot',
@@ -2089,8 +2110,11 @@ class Client {
 						attempt.fromRepair,
 						okFrame.cutGrant
 					);
-			if (ok && !extend) {
-				this.#windowFreshness.set(subId, this.#tickClock());
+			if (ok) {
+				const freshness = okFrame.snapshotSeq ?? requestSeq;
+				this.#observeClock(freshness);
+				this.#windowFreshness.set(subId, freshness);
+				this.#snapshotDirty.add(subId);
 				if (this.role() === 'leader') {
 					this.#leader?.broadcastClock();
 				}

@@ -4528,7 +4528,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 								setTimeout(() => raw.send(msg), 0);
 							},
 							onMessage: (listener: (msg: string) => void) => raw.onMessage(listener),
-							dispose: () => raw.dispose()
+							dispose: () => {
+								setTimeout(() => raw.dispose(), 0);
+							}
 						};
 					},
 					locks: {
@@ -5734,7 +5736,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 								setTimeout(() => raw.send(msg), 0);
 							},
 							onMessage: (listener: (msg: string) => void) => raw.onMessage(listener),
-							dispose: () => raw.dispose()
+							dispose: () => {
+								setTimeout(() => raw.dispose(), 0);
+							}
 						};
 					},
 					locks: {
@@ -5918,6 +5922,362 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					wFollower.dispose();
 					leader.$client.dispose();
 					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
+
+		it('R5.4 (P1): server snapshotSeq orders delayed snapshots, preserves refresh freshness across identical fingerprints, and persists empty final extend()', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
+			const makeAsyncBus = (asyncTransport: boolean) => {
+				const baseBus = createMemoryMultiTabBus();
+				if (!asyncTransport) {
+					return baseBus;
+				}
+				return {
+					createTabPort(tabId: string) {
+						const raw = baseBus.createTabPort(tabId);
+						return {
+							send: (msg: string) => {
+								setTimeout(() => raw.send(msg), 0);
+							},
+							onMessage: (listener: (msg: string) => void) => raw.onMessage(listener),
+							dispose: () => {
+								setTimeout(() => raw.dispose(), 0);
+							}
+						};
+					},
+					locks: {
+						request(
+							name: string,
+							options: {
+								readonly steal?: boolean;
+								readonly ifAvailable?: boolean;
+								readonly signal?: AbortSignal;
+							},
+							callback: (acquired: boolean) => Promise<void>
+						) {
+							return baseBus.locks.request(name, options, async (acquired) => {
+								await new Promise((resolve) => setTimeout(resolve, 0));
+								await callback(acquired);
+							});
+						}
+					}
+				};
+			};
+
+			// Case 1: Delayed follower snapshot response arrives AFTER leader persisted newer metadata (both directions, in-memory + async bus).
+			for (const asyncTransport of [false, true]) {
+				for (const [staleMeta, freshMeta] of [
+					[null, undefined],
+					[undefined, null]
+				] as const) {
+					let currentMeta: JsonValue | undefined = staleMeta;
+					const items = collection('items', {
+						params: paramsCodec,
+						item: rowCodec,
+						key: (r) => r.id,
+						sort: (r) => [r.score, r.id],
+						meta: metaCodec
+					});
+					const c = contract({ items });
+					const log = txLog();
+					const followerSnapStarted = gate();
+					const followerSnapRelease = gate();
+					let delayFollowerSnap = false;
+					const server = serve(
+						c,
+						{
+							items: {
+								check: () => {},
+								snapshot: async () => {
+									const capturedMeta = currentMeta;
+									if (delayFollowerSnap) {
+										delayFollowerSnap = false;
+										followerSnapStarted.resolve();
+										await followerSnapRelease.promise;
+									}
+									return {
+										at: log.head(principal.tenantId),
+										items: [{ id: '1', score: 1, title: 'one' }],
+										range: {},
+										next: 'end',
+										meta: capturedMeta
+									};
+								}
+							}
+						},
+						{ log, authenticate: () => principal }
+					);
+					const bus = makeAsyncBus(asyncTransport);
+					const store = memoryCacheAdapter();
+					let savedKey = '';
+					const tracked: CacheAdapter = {
+						...store,
+						async saveAtomic(key, record, expected, permit) {
+							savedKey = key;
+							return store.saveAtomic(key, record, expected, permit);
+						}
+					};
+					const leader = connect(c, {
+						tabId: 'leader',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: tracked,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+					});
+					const follower = connect(c, {
+						tabId: 'follower',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: tracked,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+					});
+					const wLeader = leader.items({ board: 'b1' }).window();
+					const wFollower = follower.items({ board: 'b1' }).window();
+					let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wReopen: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+					try {
+						await expect
+							.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live')
+							.toBe(true);
+						await expect.poll(() => savedKey.length > 0).toBe(true);
+
+						// Follower starts an older snapshot reading staleMeta, delayed before returning.
+						delayFollowerSnap = true;
+						const delayedFollowerRefresh = wFollower.refresh();
+						await followerSnapStarted.promise;
+
+						// Server advances to freshMeta; leader refreshes and persists freshMeta FIRST.
+						currentMeta = freshMeta;
+						await wLeader.refresh();
+						await expect.poll(async () => (await store.load(savedKey))?.meta).toBe(freshMeta);
+
+						// Delayed follower snapshot (staleMeta) now finishes AFTER leader persisted freshMeta.
+						followerSnapRelease.resolve();
+						await delayedFollowerRefresh;
+						expect(wFollower.meta()).toBe(staleMeta);
+
+						// Transfer ownership (close leader window + dispose leader -> follower becomes leader): storage MUST keep freshMeta!
+						wLeader.dispose();
+						leader.$client.dispose();
+						await expect.poll(() => follower.$client.role()).toBe('leader');
+						await expect.poll(() => wFollower.status()).toBe('live');
+						await new Promise((resolve) => setTimeout(resolve, 35));
+						expect((await store.load(savedKey))?.meta).toBe(freshMeta);
+
+						reopened = connect(c, {
+							multiTab: false,
+							transport: httpSseTransport(base, {
+								fetch: (i, init) => server.fetch(new Request(i, init))
+							}),
+							cache: store
+						});
+						wReopen = reopened.items({ board: 'b1' }).window();
+						await expect.poll(() => wReopen!.status()).toBe('live');
+						expect(wReopen.meta()).toBe(freshMeta);
+					} finally {
+						followerSnapRelease.resolve();
+						wReopen?.dispose();
+						reopened?.$client.dispose();
+						wLeader.dispose();
+						wFollower.dispose();
+						leader.$client.dispose();
+						follower.$client.dispose();
+						server.dispose();
+					}
+				}
+			}
+
+			// Case 2: Identical-fingerprint refresh preserves newer freshness (null -> follower omitted -> leader null -> transfer keeps null).
+			for (const asyncTransport of [false, true]) {
+				let currentMeta: JsonValue | undefined = null;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'one' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const bus = makeAsyncBus(asyncTransport);
+				const store = memoryCacheAdapter();
+				let savedKey = '';
+				const tracked: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, expected, permit) {
+						savedKey = key;
+						return store.saveAtomic(key, record, expected, permit);
+					}
+				};
+				const leader = connect(c, {
+					tabId: 'leader',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: tracked,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+				});
+				const follower = connect(c, {
+					tabId: 'follower',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: tracked,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+				});
+				const wLeader = leader.items({ board: 'b1' }).window();
+				const wFollower = follower.items({ board: 'b1' }).window();
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
+				try {
+					await expect.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live').toBe(true);
+					await expect.poll(async () => (savedKey ? (await store.load(savedKey))?.meta : 'unset')).toBeNull();
+					const initialSavedAt = (await store.load(savedKey))?.savedAt ?? 0;
+
+					// Follower refreshes to omitted metadata (older than leader's upcoming refresh back to null).
+					currentMeta = undefined;
+					await wFollower.refresh();
+					expect(wFollower.meta()).toBeUndefined();
+
+					// Leader refreshes BACK to null: identical content fingerprint, but MUST advance stored savedAt!
+					currentMeta = null;
+					await wLeader.refresh();
+					await expect
+						.poll(async () => (await store.load(savedKey))?.savedAt ?? 0)
+						.toBeGreaterThan(initialSavedAt);
+					expect((await store.load(savedKey))?.meta).toBeNull();
+
+					// Ownership transfers to follower (still holding stale omitted): storage MUST stay null!
+					wLeader.dispose();
+					leader.$client.dispose();
+					await expect.poll(() => follower.$client.role()).toBe('leader');
+					await expect.poll(() => wFollower.status()).toBe('live');
+					await new Promise((resolve) => setTimeout(resolve, 35));
+					expect((await store.load(savedKey))?.meta).toBeNull();
+
+					reopened = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store
+					});
+					wReopen = reopened.items({ board: 'b1' }).window();
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.meta()).toBeNull();
+				} finally {
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wLeader.dispose();
+					wFollower.dispose();
+					leader.$client.dispose();
+					follower.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Case 3: Empty final extend() returning 0 additional rows, meta: null, and next: 'end' persists cleanly.
+			for (const multiTab of [false, true]) {
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ after }) =>
+								after
+									? {
+											at: log.head(principal.tenantId),
+											items: [],
+											range: {},
+											next: 'end',
+											meta: null
+										}
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: 'one' }],
+											range: { to: [1, '1'] },
+											next: 'cursor-1'
+										}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const bus = createMemoryMultiTabBus();
+				const store = memoryCacheAdapter();
+				let savedKey = '';
+				const tracked: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, expected, permit) {
+						savedKey = key;
+						return store.saveAtomic(key, record, expected, permit);
+					}
+				};
+				const app = connect(c, {
+					tabId: 'tab-a',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: tracked,
+					cacheSaveDebounceMs: 10,
+					multiTab: multiTab ? { port: bus.createTabPort('tab-a'), locks: bus.locks } : false
+				});
+				const win = app.items({ board: 'b1' }).window({ limit: 1 });
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+				try {
+					await expect.poll(() => win.status()).toBe('live');
+					await expect
+						.poll(async () => (savedKey ? (await store.load(savedKey))?.next : undefined))
+						.toBe('cursor-1');
+					expect(win.hasMore()).toBe(true);
+					expect(win.meta()).toBeUndefined();
+
+					await win.extend();
+					expect(win.ids()).toEqual(['1']);
+					expect(win.hasMore()).toBe(false);
+					expect(win.meta()).toBeNull();
+
+					await expect.poll(async () => (await store.load(savedKey))?.next).toBe('end');
+					expect((await store.load(savedKey))?.meta).toBeNull();
+
+					// Reopen from cache: must hydrate meta === null and hasMore() === false!
+					win.dispose();
+					app.$client.dispose();
+					reopened = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store
+					});
+					wReopen = reopened.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.meta()).toBeNull();
+					expect(wReopen.hasMore()).toBe(false);
+				} finally {
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					win.dispose();
+					app.$client.dispose();
 					server.dispose();
 				}
 			}

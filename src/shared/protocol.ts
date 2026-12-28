@@ -140,6 +140,7 @@ export interface ResOkFrame extends ResponseFrame {
 	readonly epoch?: string;
 	readonly cutOffered?: boolean;
 	readonly cutGrant?: string;
+	readonly snapshotSeq?: number;
 	readonly chunkId?: number;
 	readonly done?: boolean;
 }
@@ -414,6 +415,7 @@ function isRes(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 			optional(value.epoch, isString) &&
 			optional(value.cutOffered, isBoolean) &&
 			optional(value.cutGrant, isString) &&
+			optional(value.snapshotSeq, isPosInt) &&
 			optional(value.chunkId, isNonNegInt) &&
 			(value.done === undefined || (isBoolean(value.done) && isNonNegInt(value.chunkId)))
 		);
