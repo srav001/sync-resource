@@ -34,7 +34,7 @@ import type {
 	TextRope,
 	WelcomeFrame
 } from '../shared/index.ts';
-import { MAX_SAFE_LOG_SEQ } from './log.ts';
+import { allocateSnapshotSeq, MAX_SAFE_LOG_SEQ } from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
@@ -462,7 +462,6 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #acceptedWrites = new Map<string, Set<string>>();
 	readonly #projectLens: LensProjection;
 	readonly #initialEpoch: string;
-	#snapshotSeq = 0;
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
 	readonly #snapshotGrants = new Map<string, number>();
 	readonly #connGrants = new WeakMap<
@@ -499,11 +498,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	}
 
 	nextSnapshotSeq(): number {
-		if (this.log.nextSnapshotSeq) {
-			return this.log.nextSnapshotSeq();
-		}
-		this.#snapshotSeq = Math.max(this.#snapshotSeq + 1, Date.now() * 1024);
-		return this.#snapshotSeq;
+		return allocateSnapshotSeq(this.log);
 	}
 
 	retireSnapshotGrant(conn: ConnectionSlot, subId: string, cutGrant?: string): void {

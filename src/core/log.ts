@@ -745,23 +745,42 @@ export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStora
 	return adapter;
 }
 
+const SNAPSHOT_SEQ = Symbol.for('sync-resource.snapshotSeq');
+const fallbackSnapshotSeqs = new WeakMap<object, number>();
+
+export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?: () => number }): number {
+	if (source.nextSnapshotSeq) {
+		return source.nextSnapshotSeq();
+	}
+	const tagged = source as { [SNAPSHOT_SEQ]?: number };
+	const prev = tagged[SNAPSHOT_SEQ] ?? fallbackSnapshotSeqs.get(source) ?? 0;
+	const next = Math.max(prev + 1, Date.now() * 1024);
+	if (SNAPSHOT_SEQ in source) {
+		tagged[SNAPSHOT_SEQ] = next;
+	} else if (Object.isExtensible(source)) {
+		Object.defineProperty(source, SNAPSHOT_SEQ, {
+			value: next,
+			writable: true,
+			configurable: true,
+			enumerable: false
+		});
+	} else {
+		fallbackSnapshotSeqs.set(source, next);
+	}
+	return next;
+}
+
 export function txLog(adapter: TxLogStorageAdapter = createMemoryTxLogAdapter()): TxLog {
 	const owned = ownedTxAdapters.has(adapter);
 	const prepare = (input: AppendLogInput) => commitRevisions(input, nextLogSequence(adapter.head(input.tenantId)));
 	const applyWake = adapter.applyWake?.bind(adapter);
-	let snapshotSeq = 0;
 	return {
 		_tier: 'transactional',
 		get epoch() {
 			return adapter.epoch;
 		},
 		head: adapter.head.bind(adapter),
-		nextSnapshotSeq: adapter.nextSnapshotSeq
-			? adapter.nextSnapshotSeq.bind(adapter)
-			: () => {
-					snapshotSeq = Math.max(snapshotSeq + 1, Date.now() * 1024);
-					return snapshotSeq;
-				},
+		nextSnapshotSeq: () => allocateSnapshotSeq(adapter),
 		expire: adapter.expire?.bind(adapter),
 		append(input) {
 			return owned ? adapter.append(input) : adapter.append(prepare(input));

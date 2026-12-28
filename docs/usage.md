@@ -165,7 +165,10 @@ await server.resetScope('articles', { tenantId, params: { board: 'main' }, actor
 - `txLog(storageAdapter)` wraps a `TxLogStorageAdapter`. `txLog()` alone defaults to an in-memory adapter, not durable
   storage. For durable writes, supply persistent storage and a `withTransaction` implementation that coordinates
   domain writes with journal entries, mutation receipts, and job records. Use the commit context's `transaction`
-  for work that must participate. Do not publish external side effects from a transaction that can retry.
+  for work that must participate. Do not publish external side effects from a transaction that can retry. Persistent
+  cross-process `SyncLog` / `TxLogStorageAdapter` implementations that preserve a journal epoch across restarts can
+  also implement optional `nextSnapshotSeq?(): number` so snapshot sequence numbers remain strictly monotonic across
+  restarts without advancing the journal change checkpoint.
 - An action with an `outcome` schema requires a transactional log. The handler returns `{ output, jobId }` and
   implements `status({ jobId, params, principal, ... })` returning `{ status: 'pending' }`,
   `{ status: 'done', outcome }`, or `{ status: 'failed', error }`. The app runs the job and persists progress; Sync
@@ -273,10 +276,11 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   `cacheSaveDebounceMs` interval (default `250` ms) from the first dirty delta until a write runs. `visibilitychange`
   (`hidden`), `pagehide`, `abdicate()`, window `dispose()`, and client `dispose()` request an immediate flush; durable
   completion depends on the underlying cache transaction completing. Under `multiTab: true`, the leader coordinates
-  per-key cache ownership so the leader persists shared or leader-held windows and one assigned cache-capable follower
-  persists follower-only windows; tabs serialize persistence per cache key through the multi-tab lock adapter and
-  compare against storage before writing, so ownership handoffs, late joiners, and failed or abandoned predecessor
-  writes avoid duplicate writes and prevent older teardown saves from overwriting newer persisted records.
+  per-key cache ownership by default (leader-first for shared or leader-held windows, and one assigned cache-capable
+  follower for follower-only windows), while any tab persisting a newer snapshot can claim preferred ownership for that
+  key; tabs serialize persistence per cache key through the multi-tab lock adapter and compare against storage before
+  writing, so ownership handoffs, late joiners, and failed or abandoned predecessor writes avoid duplicate writes and
+  prevent older teardown saves from overwriting newer persisted records.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable

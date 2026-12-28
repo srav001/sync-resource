@@ -24,6 +24,7 @@ import { ReplicaStore } from '../../src/core/replica.ts';
 import { serveEffect } from '../../src/server/effect.ts';
 import type { ServerImplEffect } from '../../src/server/effect.ts';
 import {
+	createMemoryTxLogAdapter,
 	makeScopeKey,
 	makeSourceScope,
 	memoryLog,
@@ -32,7 +33,13 @@ import {
 	ServerKernel,
 	txLog
 } from '../../src/server/index.ts';
-import type { PrincipalContext, SyncServer, WebSocketSession } from '../../src/server/index.ts';
+import type {
+	PrincipalContext,
+	SyncLog,
+	SyncServer,
+	TxLogStorageAdapter,
+	WebSocketSession
+} from '../../src/server/index.ts';
 import {
 	byteLengthUtf8,
 	decodeClientFrame,
@@ -6607,7 +6614,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						const bus = createMemoryMultiTabBus();
 						const app = connect(c, {
 							tabId: 'single-client',
-							transport: transportFor(server, 'sse'),
+							transport: httpSseTransport(base, {
+								fetch: (i, init) => server.fetch(new Request(i, init))
+							}),
 							cache: counted.cache,
 							cacheSaveDebounceMs: 10,
 							multiTab: multiTab ? { port: bus.createTabPort('single-client'), locks: bus.locks } : false
@@ -6649,7 +6658,9 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 							reopened = connect(c, {
 								multiTab: false,
-								transport: transportFor(server, 'sse'),
+								transport: httpSseTransport(base, {
+									fetch: (i, init) => server.fetch(new Request(i, init))
+								}),
 								cache: store
 							});
 							wReopen = reopened.items({ board: 'b1' }).window();
@@ -6681,7 +6692,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				const counted = countingCache(store);
 				const app1 = connect(c, {
 					multiTab: false,
-					transport: transportFor(server, 'sse'),
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
 					cache: counted.cache,
 					cacheSaveDebounceMs: 10
 				});
@@ -7394,6 +7405,829 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						app.$client.dispose();
 						server1.dispose();
 						server2?.dispose();
+					}
+				}
+			} finally {
+				nowSpy.mockRestore();
+			}
+		});
+
+		it('R5.6 #1 (P1): delta after handoff never regresses newer snapshot metadata, pagination, competing handles, or terminal ordering', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+
+			// Part A: 3-tab metadata A:null(1) -> C:omitted(2) -> B:null(3), handoff A->B->C & A->C (B closed first), then delta on C.
+			for (const handoff of ['A->B->C', 'A->C'] as const) {
+				let currentMeta: JsonValue | undefined = null;
+				let rowTitle = 'init';
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: rowTitle }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window();
+				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let tabC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let wC: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await expect.poll(() => wA.status()).toBe('live');
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+
+					tabB = connect(c, {
+						tabId: 'tab-b',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+					});
+					wB = tabB.items({ board: 'b1' }).window();
+					await expect.poll(() => wB!.status()).toBe('live');
+
+					tabC = connect(c, {
+						tabId: 'tab-c',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-c'), locks: bus.locks }
+					});
+					wC = tabC.items({ board: 'b1' }).window();
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					currentMeta = undefined;
+					await wC.refresh();
+					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+					currentMeta = null;
+					await wB.refresh();
+					await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+					const savedBeforeHandoff = (await store.load(key))?.savedAt ?? 0;
+
+					if (handoff === 'A->B->C') {
+						wA.dispose();
+						tabA.$client.dispose();
+						await expect.poll(() => tabB!.$client.role()).toBe('leader');
+						wB.dispose();
+						tabB.$client.dispose();
+					} else {
+						wB.dispose();
+						tabB.$client.dispose();
+						wA.dispose();
+						tabA.$client.dispose();
+					}
+					await expect.poll(() => tabC!.$client.role()).toBe('leader');
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					// Post-handoff live delta on stale snapshot window C MUST NOT regress meta or savedAt.
+					rowTitle = 'post-handoff';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'post-handoff' });
+					});
+					await expect.poll(() => wC!.row('1')?.title).toBe('post-handoff');
+
+					const wBarrier = tabC.items({ board: 'barrier' }).window();
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					const stored = await store.load(key);
+					expect(stored?.meta).toBeNull();
+					expect(stored?.savedAt).toBe(savedBeforeHandoff);
+
+					reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
+					wReopen = reopened.items({ board: 'b1' }).window();
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.meta()).toBeNull();
+					expect(wReopen.row('1')?.title).toBe('post-handoff');
+				} finally {
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wA.dispose();
+					wB?.dispose();
+					wC?.dispose();
+					tabA.$client.dispose();
+					tabB?.$client.dispose();
+					tabC?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part B: 3-tab non-meta pagination A:end -> C:cursor-1 -> B:end, handoff A->B->C & A->C, then delta on C.
+			for (const handoff of ['A->B->C', 'A->C'] as const) {
+				let rowTitle = 'one';
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id]
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ after }) =>
+								after
+									? { at: log.head(principal.tenantId), items: [], range: {}, next: 'end' }
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: rowTitle }],
+											range: { to: [1, '1'] },
+											next: 'cursor-1'
+										}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let tabC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let wC: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await expect.poll(() => wA.status()).toBe('live');
+					await wA.extend();
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+
+					tabB = connect(c, {
+						tabId: 'tab-b',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+					});
+					wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wB!.status()).toBe('live');
+
+					tabC = connect(c, {
+						tabId: 'tab-c',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-c'), locks: bus.locks }
+					});
+					wC = tabC.items({ board: 'b1' }).window({ limit: 1 });
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					await wC.refresh();
+					await wB.refresh();
+					await wB.extend();
+					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+
+					if (handoff === 'A->B->C') {
+						wA.dispose();
+						tabA.$client.dispose();
+						await expect.poll(() => tabB!.$client.role()).toBe('leader');
+						wB.dispose();
+						tabB.$client.dispose();
+					} else {
+						wB.dispose();
+						tabB.$client.dispose();
+						wA.dispose();
+						tabA.$client.dispose();
+					}
+					await expect.poll(() => tabC!.$client.role()).toBe('leader');
+					await expect.poll(() => wC!.status()).toBe('live');
+
+					rowTitle = 'two';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'two' });
+					});
+					await expect.poll(() => wC!.row('1')?.title).toBe('two');
+
+					const wBarrier = tabC.items({ board: 'barrier' }).window({ limit: 1 });
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					expect((await store.load(key))?.next).toBe('end');
+				} finally {
+					wA.dispose();
+					wB?.dispose();
+					wC?.dispose();
+					tabA.$client.dispose();
+					tabB?.$client.dispose();
+					tabC?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part C: Competing handles in one client (multiTab false & true) + older terminal vs newer refresh + post-handoff delta.
+			for (const multiTab of [false, true]) {
+				let currentMeta: JsonValue | undefined = null;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'one' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const bus = createMemoryMultiTabBus();
+				const app = connect(c, {
+					tabId: 'single',
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: multiTab ? { port: bus.createTabPort('single'), locks: bus.locks } : false
+				});
+				const h1 = app.items({ board: 'b1' }).window();
+				const h2 = app.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => h1.status() === 'live' && h2.status() === 'live').toBe(true);
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+					currentMeta = undefined;
+					await h2.refresh();
+					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+					h2.dispose();
+
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'delta' });
+					});
+					await expect.poll(() => h1.row('1')?.title).toBe('delta');
+					const wBarrier = app.items({ board: 'barrier' }).window();
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					expect((await store.load(key))?.meta).toBeUndefined();
+				} finally {
+					h1.dispose();
+					h2.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part D: Older terminal empty-extend() (B: next:'end', null) vs newer refresh (A: next:'cursor-1', omitted) + delta after A->B handoff.
+			{
+				let page1Meta: JsonValue | undefined = null;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ after }) =>
+								after
+									? {
+											at: log.head(principal.tenantId),
+											items: [],
+											range: {},
+											next: 'end',
+											meta: null
+										}
+									: {
+											at: log.head(principal.tenantId),
+											items: [{ id: '1', score: 1, title: 'one' }],
+											range: { to: [1, '1'] },
+											next: 'cursor-1',
+											meta: page1Meta
+										}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const tabB = connect(c, {
+					tabId: 'tab-b',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window({ limit: 1 });
+				const wB = tabB.items({ board: 'b1' }).window({ limit: 1 });
+				try {
+					await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+
+					await wB.extend();
+					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+					page1Meta = undefined;
+					await wA.refresh();
+					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+
+					wA.dispose();
+					tabA.$client.dispose();
+					await expect.poll(() => tabB.$client.role()).toBe('leader');
+
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'after-handoff' });
+					});
+					await expect.poll(() => wB.row('1')?.title).toBe('after-handoff');
+					const wBarrier = tabB.items({ board: 'barrier' }).window({ limit: 1 });
+					await expect.poll(() => wBarrier.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrier.dispose();
+
+					const finalRecord = await store.load(key);
+					expect(finalRecord?.meta).toBeUndefined();
+					expect(finalRecord?.next).toBe('cursor-1');
+				} finally {
+					wA.dispose();
+					wB.dispose();
+					tabA.$client.dispose();
+					tabB.$client.dispose();
+					server.dispose();
+				}
+			}
+		}, 15_000);
+
+		it('R5.6 #2 (P1): identical-content joiner deduplication preserves confirmed freshness against slow speculative refresh after joiner closes', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+			for (const [initialMeta, staleMeta] of [
+				[null, undefined],
+				[undefined, null]
+			] as const) {
+				let currentMeta: JsonValue | undefined = initialMeta;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				let delayCheck = false;
+				const checkEntered = gate();
+				const checkRelease = gate();
+				const server = serve(
+					c,
+					{
+						items: {
+							speculativeRead: true,
+							check: async () => {
+								if (delayCheck) {
+									delayCheck = false;
+									checkEntered.resolve();
+									await checkRelease.promise;
+								}
+							},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'one' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				const bus = createAsyncMultiTabBus();
+				const store = memoryCacheAdapter();
+				const saveStarted = gate();
+				const saveRelease = gate();
+				let blockInitial = true;
+				const counted = countingCache(store, {
+					async beforeSave() {
+						if (blockInitial) {
+							blockInitial = false;
+							saveStarted.resolve();
+							await saveRelease.promise;
+						}
+					}
+				});
+				const tabA = connect(c, {
+					tabId: 'tab-a',
+					transport: makeTransport(),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10,
+					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
+				});
+				const wA = tabA.items({ board: 'b1' }).window();
+				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+				try {
+					await saveStarted.promise;
+
+					// A starts a slow speculative refresh reading staleMeta (snapshotSeq = 2).
+					currentMeta = staleMeta;
+					delayCheck = true;
+					const staleRefresh = wA.refresh();
+					await checkEntered.promise;
+
+					// B joins and reads initialMeta (snapshotSeq = 3), identical content to A's blocked initial write (1).
+					currentMeta = initialMeta;
+					tabB = connect(c, {
+						tabId: 'tab-b',
+						transport: makeTransport(),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+					});
+					wB = tabB.items({ board: 'b1' }).window();
+					await expect.poll(() => wB!.status()).toBe('live');
+
+					// Release A's initial write (1); B deduplicates (0 extra writes for key) and broadcasts cache_confirm(1 -> 3).
+					saveRelease.resolve();
+					await expect.poll(() => counted.writes()).toBe(1);
+					const key = counted.keys()[0]!;
+
+					// Flush barrier on B so B's deduplication & cache_confirm settle before B closes.
+					const wBarrierB = tabB.items({ board: 'barrier-b' }).window();
+					await expect.poll(() => wBarrierB.status()).toBe('live');
+					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+					wBarrierB.dispose();
+					expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
+
+					// Close B, then release A's slow speculative refresh (2) — must be rejected by confirmed freshness (3)!
+					wB.dispose();
+					tabB.$client.dispose();
+					checkRelease.resolve();
+					await staleRefresh;
+
+					const wBarrierA = tabA.items({ board: 'barrier-a' }).window();
+					await expect.poll(() => wBarrierA.status()).toBe('live');
+					await expect.poll(() => counted.keys().filter((k) => k !== key).length).toBeGreaterThanOrEqual(2);
+					wBarrierA.dispose();
+
+					expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
+					expect((await store.load(key))?.meta).toBe(initialMeta);
+
+					reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
+					wReopen = reopened.items({ board: 'b1' }).window();
+					await expect.poll(() => wReopen!.status()).toBe('live');
+					expect(wReopen.meta()).toBe(initialMeta);
+				} finally {
+					saveRelease.resolve();
+					checkRelease.resolve();
+					wReopen?.dispose();
+					reopened?.$client.dispose();
+					wB?.dispose();
+					wA.dispose();
+					tabB?.$client.dispose();
+					tabA.$client.dispose();
+					server.dispose();
+				}
+			}
+		});
+
+		it('R5.6 #3 (P1): delayed readForOpen hydration never resets newer persisted freshness in multiTab false or true', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+			for (const multiTab of [false, true]) {
+				for (const delayedUndefined of [false, true]) {
+					let currentMeta: JsonValue | undefined = null;
+					const items = collection('items', {
+						params: paramsCodec,
+						item: rowCodec,
+						key: (r) => r.id,
+						sort: (r) => [r.score, r.id],
+						meta: metaCodec
+					});
+					const c = contract({ items });
+					const log = txLog();
+					let delayCheck = false;
+					const checkEntered = gate();
+					const checkRelease = gate();
+					const server = serve(
+						c,
+						{
+							items: {
+								speculativeRead: true,
+								check: async () => {
+									if (delayCheck) {
+										delayCheck = false;
+										checkEntered.resolve();
+										await checkRelease.promise;
+									}
+								},
+								snapshot: () => ({
+									at: log.head(principal.tenantId),
+									items: [{ id: '1', score: 1, title: 'one' }],
+									range: {},
+									next: 'end',
+									meta: currentMeta
+								})
+							}
+						},
+						{ log, authenticate: () => principal }
+					);
+					const store = memoryCacheAdapter();
+					let pauseNextRead = false;
+					const readPaused = gate();
+					const readRelease = gate();
+					const delayedCache: CacheAdapter = {
+						...store,
+						async readForOpen(key, identity) {
+							const result = store.readForOpen
+								? await store.readForOpen(key, identity)
+								: { record: await store.load(key), permit: { scopeToken: 't' } };
+							if (pauseNextRead) {
+								pauseNextRead = false;
+								readPaused.resolve();
+								await readRelease.promise;
+								return delayedUndefined ? { record: undefined, permit: result.permit } : result;
+							}
+							return result;
+						}
+					};
+					const counted = countingCache(delayedCache);
+					const bus = createMemoryMultiTabBus();
+					const app = connect(c, {
+						tabId: 'single',
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 10,
+						multiTab: multiTab ? { port: bus.createTabPort('single'), locks: bus.locks } : false
+					});
+					const h1 = app.items({ board: 'b1' }).window();
+					let h2: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+					let h3: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
+					try {
+						await expect.poll(() => h1.status()).toBe('live');
+						await expect.poll(() => counted.keys().length > 0).toBe(true);
+						const key = counted.keys()[0]!;
+						await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+
+						// Start h2 whose readForOpen captures the older record (or undefined) and pauses.
+						pauseNextRead = true;
+						h2 = app.items({ board: 'b1' }).window();
+						await readPaused.promise;
+
+						// Start slow older speculative refresh on h1 (stale null), then complete newer refresh on h3 (omitted).
+						delayCheck = true;
+						const olderRefresh = h1.refresh();
+						await checkEntered.promise;
+
+						currentMeta = undefined;
+						h3 = app.items({ board: 'b1' }).window();
+						await expect.poll(() => h3!.status()).toBe('live');
+						await h3.refresh();
+						await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+
+						// Release h2's delayed readForOpen (older record / undefined) — must NOT clobber #persisted!
+						readRelease.resolve();
+						await expect.poll(() => h2!.status()).toBe('live');
+
+						// Now release older speculative refresh — must still be rejected!
+						checkRelease.resolve();
+						await olderRefresh;
+						const wBarrier = app.items({ board: 'barrier' }).window();
+						await expect.poll(() => wBarrier.status()).toBe('live');
+						await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
+						wBarrier.dispose();
+
+						expect((await store.load(key))?.meta).toBeUndefined();
+					} finally {
+						readRelease.resolve();
+						checkRelease.resolve();
+						h1.dispose();
+						h2?.dispose();
+						h3?.dispose();
+						app.$client.dispose();
+						server.dispose();
+					}
+				}
+			}
+		});
+
+		it('R5.6 #4 (P1): custom SyncLog and custom TxLogStorageAdapter without nextSnapshotSeq stay strictly monotonic across fresh ESM imports and frozen clocks', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
+			try {
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+
+				// Custom SyncLog omitting nextSnapshotSeq entirely.
+				const baseMem = memoryLog({ epoch: 'e-custom-log' });
+				const customSyncLog: SyncLog = {
+					_tier: 'memory',
+					get epoch() {
+						return baseMem.epoch;
+					},
+					head: (t) => baseMem.head(t),
+					append: (input) => baseMem.append(input),
+					replay: (...args) => baseMem.replay(...args),
+					replaySources: baseMem.replaySources ? (...args) => baseMem.replaySources!(...args) : undefined,
+					getReceipt: (...args) => baseMem.getReceipt(...args),
+					beginReceipt: (...args) => baseMem.beginReceipt(...args),
+					finishReceipt: (...args) => baseMem.finishReceipt(...args),
+					isNamespaceRetired: (...args) => baseMem.isNamespaceRetired(...args),
+					retireNamespace: (...args) => baseMem.retireNamespace(...args),
+					stats: () => baseMem.stats()
+				};
+
+				// Custom TxLogStorageAdapter omitting nextSnapshotSeq entirely, freshly wrapped in txLog(adapter) on each restart.
+				const baseTx = createMemoryTxLogAdapter({ epoch: 'e-custom-tx' });
+				const customTxAdapter: TxLogStorageAdapter = {
+					get epoch() {
+						return baseTx.epoch;
+					},
+					head: (t) => baseTx.head(t),
+					append: (input) => baseTx.append(input),
+					replay: (...args) => baseTx.replay(...args),
+					replaySources: baseTx.replaySources ? (...args) => baseTx.replaySources!(...args) : undefined,
+					getReceipt: (...args) => baseTx.getReceipt(...args),
+					beginReceipt: (...args) => baseTx.beginReceipt(...args),
+					finishReceipt: (...args) => baseTx.finishReceipt(...args),
+					isNamespaceRetired: (...args) => baseTx.isNamespaceRetired(...args),
+					retireNamespace: (...args) => baseTx.retireNamespace(...args),
+					putJob: (record) => baseTx.putJob(record),
+					getJob: (t, id) => baseTx.getJob(t, id),
+					stats: () => baseTx.stats()
+				};
+
+				// Part A: Independently imported fresh ESM modules under frozen Date.now stay strictly monotonic with 0 head advance.
+				const freshUrl = (rel: string, tag: string) => new URL(`${rel}?fresh=${tag}`, import.meta.url).href;
+				const skMod1 = (await import(freshUrl('../../src/core/server-kernel.ts', 'r56-1'))) as {
+					ServerKernel: typeof ServerKernel;
+				};
+				const skMod2 = (await import(freshUrl('../../src/core/server-kernel.ts', 'r56-2'))) as {
+					ServerKernel: typeof ServerKernel;
+				};
+				const logMod1 = (await import(freshUrl('../../src/core/log.ts', 'r56-1'))) as { txLog: typeof txLog };
+				const logMod2 = (await import(freshUrl('../../src/core/log.ts', 'r56-2'))) as { txLog: typeof txLog };
+
+				const kLog1 = new skMod1.ServerKernel(c, customSyncLog);
+				const kLog2 = new skMod2.ServerKernel(c, customSyncLog);
+				const sLog1 = kLog1.nextSnapshotSeq();
+				const sLog2 = kLog2.nextSnapshotSeq();
+				expect(sLog2).toBeGreaterThan(sLog1);
+				expect(customSyncLog.head(principal.tenantId)).toBe(0);
+
+				const kTx1 = new skMod1.ServerKernel(c, logMod1.txLog(customTxAdapter));
+				const kTx2 = new skMod2.ServerKernel(c, logMod2.txLog(customTxAdapter));
+				const sTx1 = kTx1.nextSnapshotSeq();
+				const sTx2 = kTx2.nextSnapshotSeq();
+				expect(sTx2).toBeGreaterThan(sTx1);
+				expect(customTxAdapter.head(principal.tenantId)).toBe(0);
+
+				// Part B: End-to-end serve() restart across both custom SyncLog and fresh txLog(customTxAdapter) in multiTab false & true.
+				for (const kind of ['customLog', 'customTx'] as const) {
+					for (const multiTab of [false, true]) {
+						let page1Meta: JsonValue | undefined = undefined;
+						const makeLog = (): SyncLog => (kind === 'customLog' ? customSyncLog : txLog(customTxAdapter));
+						const makeHandlers = (log: SyncLog) => ({
+							items: {
+								check: () => {},
+								snapshot: ({ after }: { readonly after?: string }) =>
+									after
+										? {
+												at: log.head(principal.tenantId),
+												items: [],
+												range: {},
+												next: 'end' as const,
+												meta: null
+											}
+										: {
+												at: log.head(principal.tenantId),
+												items: [{ id: '1', score: 1, title: 'one' }],
+												range: { to: [1, '1'] as const },
+												next: 'cursor-1',
+												meta: page1Meta
+											}
+							}
+						});
+						const log1 = makeLog();
+						const server1 = serve(c, makeHandlers(log1), { log: log1, authenticate: () => principal });
+						let server2: ReturnType<typeof serve<typeof c.feeds>> | undefined;
+						let activeServer = server1;
+						const store = memoryCacheAdapter();
+						const counted = countingCache(store);
+						const bus = createMemoryMultiTabBus();
+						const app = connect(c, {
+							tabId: `tab-${kind}-${String(multiTab)}`,
+							transport: httpSseTransport(base, {
+								fetch: (i, init) => activeServer.fetch(new Request(i, init))
+							}),
+							cache: counted.cache,
+							cacheSaveDebounceMs: 10,
+							multiTab: multiTab
+								? { port: bus.createTabPort(`tab-${kind}-${String(multiTab)}`), locks: bus.locks }
+								: false
+						});
+						const win = app.items({ board: 'b1' }).window({ limit: 1 });
+						try {
+							await expect.poll(() => win.status()).toBe('live');
+							await expect.poll(() => counted.keys().length > 0).toBe(true);
+							const key = counted.keys()[0]!;
+							const seq1 = (await store.load(key))?.savedAt ?? 0;
+
+							const log2 = makeLog();
+							server2 = serve(c, makeHandlers(log2), { log: log2, authenticate: () => principal });
+							activeServer = server2;
+							server1.dispose();
+
+							await win.extend();
+							await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+							const afterExtend = await store.load(key);
+							expect(afterExtend?.meta).toBeNull();
+							expect(afterExtend?.savedAt ?? 0).toBeGreaterThan(seq1);
+
+							page1Meta = undefined;
+							await win.refresh();
+							await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+							const afterRefresh = await store.load(key);
+							expect(afterRefresh?.savedAt ?? 0).toBeGreaterThan(afterExtend?.savedAt ?? 0);
+						} finally {
+							win.dispose();
+							app.$client.dispose();
+							server1.dispose();
+							server2?.dispose();
+						}
 					}
 				}
 			} finally {

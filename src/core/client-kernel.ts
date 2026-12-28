@@ -728,6 +728,31 @@ export class ClientKernel {
 		return { accepted: true };
 	}
 
+	#cacheWindow(subId: string, expected?: CacheCheckpoint, principalKey?: string) {
+		const window = this.replica.windowsBySubId.get(subId);
+		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {
+			return undefined;
+		}
+		const replica = this.replica.replicas.get(window.scopeKey);
+		const accessGen = this.scopeAccessGen(window.scopeKey);
+		if (
+			!replica ||
+			replica.epoch !== window.epoch ||
+			replica.at > window.at ||
+			(principalKey !== undefined &&
+				this.options.principalKey !== undefined &&
+				principalKey !== this.options.principalKey) ||
+			(expected &&
+				(expected.subId !== subId ||
+					expected.gen !== window.gen ||
+					expected.epoch !== window.epoch ||
+					expected.accessGen !== accessGen))
+		) {
+			return undefined;
+		}
+		return { window, replica, epoch: window.epoch, accessGen };
+	}
+
 	windowCachePosition(
 		subId: string,
 		expected?: CacheCheckpoint
@@ -739,51 +764,25 @@ export class ClientKernel {
 				readonly rowCount: number;
 		  }
 		| undefined {
-		const window = this.replica.windowsBySubId.get(subId);
-		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {
+		const resolved = this.#cacheWindow(subId, expected);
+		if (!resolved) {
 			return undefined;
 		}
-		const replica = this.replica.replicas.get(window.scopeKey);
-		const accessGen = this.scopeAccessGen(window.scopeKey);
-		if (
-			!replica ||
-			replica.epoch !== window.epoch ||
-			replica.at > window.at ||
-			(expected &&
-				(expected.subId !== subId ||
-					expected.gen !== window.gen ||
-					expected.epoch !== window.epoch ||
-					expected.accessGen !== accessGen))
-		) {
-			return undefined;
-		}
+		const { window, replica, epoch, accessGen } = resolved;
 		return {
 			accessGen,
-			epoch: window.epoch,
+			epoch,
 			checkpoint: window.at,
 			rowCount: window.isValue ? (replica.valueRow ? 1 : 0) : window.ids.length
 		};
 	}
 
 	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
-		const window = this.replica.windowsBySubId.get(subId);
-		if (!this.options.hasCache || window?.status !== 'live' || window.epoch === undefined) {
+		const resolved = this.#cacheWindow(subId, expected, principalKey);
+		if (!resolved) {
 			return undefined;
 		}
-		const replica = this.replica.replicas.get(window.scopeKey)!;
-		const accessGen = this.scopeAccessGen(window.scopeKey);
-		if (
-			replica.epoch !== window.epoch ||
-			replica.at > window.at ||
-			(this.options.principalKey !== undefined && principalKey !== this.options.principalKey) ||
-			(expected &&
-				(expected.subId !== subId ||
-					expected.gen !== window.gen ||
-					expected.epoch !== window.epoch ||
-					expected.accessGen !== accessGen))
-		) {
-			return undefined;
-		}
+		const { window, replica, epoch, accessGen } = resolved;
 		const ids = window.isValue ? (replica.valueRow ? [VALUE_KEY] : []) : [...window.ids];
 		const rows = new Map<string, CachedRow>();
 		for (const key of ids) {
@@ -810,7 +809,7 @@ export class ClientKernel {
 			feedName: window.feedName,
 			scopeKey: window.scopeKey,
 			queryKey: window.queryKey,
-			epoch: window.epoch,
+			epoch,
 			checkpoint: window.at,
 			accessGen,
 			ids,
