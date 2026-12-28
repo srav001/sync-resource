@@ -52,9 +52,7 @@ import {
 	orderedSubscriptions,
 	queryFields,
 	readBody,
-	readHello,
 	readLimit,
-	readUpgradeHello,
 	requestError,
 	requestId,
 	responseJson,
@@ -74,7 +72,7 @@ import type {
 	WebSocketSessionOptions
 } from './index.ts';
 
-export { readHello, readUpgradeHello };
+export { readHello, readUpgradeHello } from './http.ts';
 import type { NodeSseResponseLike } from './node-sse.ts';
 import {
 	commitPlan,
@@ -469,12 +467,9 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		revoked: readonly string[] = []
 	) {
 		const plan = subscriptionPlan(kernel, lifecycle.ensureOpen, subscriptions, connId, frame);
-		const resolved =
-			plan.add.length <= 1
-				? plan.add.length === 1
-					? [yield* resolution(principal, plan.add[0]!, revoked)]
-					: []
-				: yield* Effect.forEach(plan.add, (sub) => resolution(principal, sub, revoked), { concurrency: 16 });
+		const resolved = yield* Effect.forEach(plan.add, (sub) => resolution(principal, sub, revoked), {
+			concurrency: plan.add.length <= 1 ? 1 : 16
+		});
 		return plan.apply(resolved);
 	});
 

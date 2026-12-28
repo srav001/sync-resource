@@ -169,7 +169,13 @@ describe('client kernel windows', () => {
 		const repairing = () => expect(a).toMatchObject({ debt: true, status: 'repairing', at: 1 });
 		repairing();
 		expect(kernel.drainCommands()).toEqual([
-			{ type: 'needSnapshot', subId: a.subId, gen: a.gen, repairGen: a.repairGen }
+			{
+				type: 'needSnapshot',
+				subId: a.subId,
+				gen: a.gen,
+				repairGen: a.repairGen,
+				continuation: { kind: 'register' }
+			}
 		]);
 		delta(kernel, a, 2, [{ op: 'upsert', ...task('t1', 9, 2) }]);
 		repairing();
@@ -656,7 +662,13 @@ describe('streaming append', () => {
 		expect(window).toMatchObject({ status: 'repairing', debt: true, at: 1 });
 		expect(kernel.replica.readRow(scopeKey, 'r1')).toEqual({ text: 'a' });
 		expect(kernel.drainCommands()).toEqual([
-			{ type: 'needSnapshot', subId: window.subId, gen: window.gen, repairGen: window.repairGen }
+			{
+				type: 'needSnapshot',
+				subId: window.subId,
+				gen: window.gen,
+				repairGen: window.repairGen,
+				continuation: { kind: 'register' }
+			}
 		]);
 	});
 });
@@ -726,7 +738,15 @@ describe('cached windows', () => {
 		});
 		expect(target.status).toBe('live');
 		expect(reloaded.drainCommands()).toEqual([
-			{ type: 'saveCache', subId: target.subId, gen: target.gen, epoch, accessGen: 0 }
+			{
+				type: 'saveCache',
+				subId: target.subId,
+				gen: target.gen,
+				scopeKey,
+				epoch,
+				accessGen: 0,
+				immediate: false
+			}
 		]);
 		expect(reloaded.exportCacheRecord(target.subId, 'reader')).toEqual({
 			...cached,
@@ -1204,8 +1224,22 @@ describe('replay and repair', () => {
 		expect(kernel.replica.readAttached(scopeKey, 'turnHeads', 'head')).toBeUndefined();
 		expect(kernel.drainCommands()).toEqual([
 			expect.objectContaining({ type: 'evictCache', scopeKey, retiredEpoch: epoch, accessGen: 1 }),
-			{ type: 'needSnapshot', subId: b.subId, gen: b.gen, repairGen: b.repairGen },
-			{ type: 'saveCache', subId: a.subId, gen: a.gen, epoch: 'new-epoch', accessGen: 1 }
+			{
+				type: 'needSnapshot',
+				subId: b.subId,
+				gen: b.gen,
+				repairGen: b.repairGen,
+				continuation: { kind: 'register' }
+			},
+			{
+				type: 'saveCache',
+				subId: a.subId,
+				gen: a.gen,
+				scopeKey,
+				epoch: 'new-epoch',
+				accessGen: 1,
+				immediate: true
+			}
 		]);
 		expect(kernel.applySnapshot(b.subId, b.gen, { epoch, at: 2, items: [row] })).toBe(false);
 		snapshot(kernel, b, [task('new')], { epoch: 'new-epoch', at: 0 });
@@ -1279,7 +1313,13 @@ describe('replay and repair', () => {
 		});
 		expect(window).toMatchObject({ at: 1, status: 'repairing', debt: true });
 		expect(kernel.drainCommands()).toEqual([
-			{ type: 'needSnapshot', subId: window.subId, gen: window.gen, repairGen: window.repairGen }
+			{
+				type: 'needSnapshot',
+				subId: window.subId,
+				gen: window.gen,
+				repairGen: window.repairGen,
+				continuation: { kind: 'register' }
+			}
 		]);
 	});
 });

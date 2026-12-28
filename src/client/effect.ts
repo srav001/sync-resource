@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Fiber, Queue, Schema, SchemaIssue, Stream } from 'effect';
+import { Cause, Effect, Exit, Fiber, Queue, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 
 import { standardCodecAdapter } from '../contract/index.ts';
@@ -56,21 +56,20 @@ export type {
 	WsOptions
 } from './core.ts';
 
-function toValidationError(cause: unknown) {
-	return normalizeSyncError(SchemaIssue.isIssue(cause) ? new Schema.SchemaError(cause) : cause, 'Validation');
-}
-
-function fromExit<A>(exit: Exit.Exit<A, Schema.SchemaError>): A | Promise<A> {
+function unwrapExit<A>(exit: Exit.Exit<A, Schema.SchemaError>): A {
 	if (Exit.isSuccess(exit)) {
 		return exit.value;
 	}
-	const squashed = Cause.squash(exit.cause);
-	if (Cause.isAsyncFiberError(squashed)) {
-		return Effect.runPromise(Fiber.join(squashed.fiber as Fiber.Fiber<A, SchemaIssue.Issue>)).catch((cause) => {
-			throw toValidationError(cause);
-		});
+	throw normalizeSyncError(Cause.squash(exit.cause), 'Validation');
+}
+
+function runSchema<A>(effect: Effect.Effect<A, Schema.SchemaError>): A | Promise<A> {
+	const fiber = Effect.runFork(effect);
+	const polled = fiber.pollUnsafe();
+	if (polled) {
+		return unwrapExit(polled);
 	}
-	throw toValidationError(squashed);
+	return Effect.runPromiseExit(Fiber.join(fiber)).then(unwrapExit);
 }
 
 export const effectClientCodecAdapter: CodecAdapter = {
@@ -79,11 +78,11 @@ export const effectClientCodecAdapter: CodecAdapter = {
 			return standardCodecAdapter.compile(schema);
 		}
 		const codec = Schema.toCodecJson(schema as Schema.Codec<Val<S>, Wire<S>>);
-		const decodeExit = Schema.decodeUnknownExit(codec);
-		const encodeExit = Schema.encodeExit(codec);
+		const decode = Schema.decodeUnknownEffect(codec);
+		const encode = Schema.encodeEffect(codec);
 		return {
-			decode: (wire) => fromExit(decodeExit(wire)),
-			encode: (value) => fromExit(encodeExit(value))
+			decode: (wire) => runSchema(decode(wire)),
+			encode: (value) => runSchema(encode(value))
 		} as RuntimeCodec<Wire<S>, Val<S>>;
 	}
 };

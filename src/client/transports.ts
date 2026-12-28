@@ -138,6 +138,48 @@ function httpStatusError(status: number, raw: string) {
 	}
 }
 
+function helloParams(hello: HelloFrame): URLSearchParams {
+	const params = new URLSearchParams();
+	for (const [key, value] of Object.entries(hello)) {
+		if (key !== 't' && value !== undefined) {
+			params.set(key, String(value));
+		}
+	}
+	return params;
+}
+
+function appendUpgradeHello(baseUrl: string, hello: HelloFrame): { readonly url: string; readonly upgraded: boolean } {
+	const hashIndex = baseUrl.indexOf('#');
+	const beforeHash = hashIndex === -1 ? baseUrl : baseUrl.slice(0, hashIndex);
+	const hash = hashIndex === -1 ? '' : baseUrl.slice(hashIndex);
+	const queryIndex = beforeHash.indexOf('?');
+	const existingQuery = queryIndex === -1 ? '' : beforeHash.slice(queryIndex + 1);
+	const existingKeys = new Set<string>();
+	if (existingQuery) {
+		for (const part of existingQuery.split('&')) {
+			if (!part) {
+				continue;
+			}
+			const eq = part.indexOf('=');
+			const rawKey = eq === -1 ? part : part.slice(0, eq);
+			try {
+				existingKeys.add(decodeURIComponent(rawKey.replace(/\+/gu, ' ')));
+			} catch {
+				existingKeys.add(rawKey);
+			}
+		}
+	}
+	const params = helloParams(hello);
+	for (const key of params.keys()) {
+		if (existingKeys.has(key)) {
+			return { url: baseUrl, upgraded: false };
+		}
+	}
+	const encoded = params.toString();
+	const separator = queryIndex === -1 ? '?' : existingQuery.length === 0 || existingQuery.endsWith('&') ? '' : '&';
+	return { url: `${beforeHash}${separator}${encoded}${hash}`, upgraded: true };
+}
+
 export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
 	const base = baseUrl.replace(/\/+$/u, '');
 	const fetcher = options?.fetch ?? globalThis.fetch.bind(globalThis);
@@ -201,12 +243,7 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 					welcome ? Math.max(1000, welcome.heartbeatMs * 3) : 15000
 				);
 			};
-			const query = new URLSearchParams();
-			for (const [key, value] of Object.entries(hello)) {
-				if (key !== 't' && value !== undefined) {
-					query.set(key, String(value));
-				}
-			}
+			const query = helloParams(hello);
 			async function read(): Promise<void> {
 				const result = await request(`stream?${query}`, {
 					headers: { accept: 'text/event-stream' },
@@ -316,28 +353,11 @@ export interface WsOptions extends ResponseLimits {
 	readonly upgradeHello?: boolean;
 }
 
-function wsUpgradeUrl(baseUrl: string, hello: HelloFrame): { readonly url: string; readonly upgraded: boolean } {
-	const apply = (target: URL) => {
-		for (const [key, value] of Object.entries(hello)) {
-			if (key !== 't' && value !== undefined) {
-				target.searchParams.set(key, String(value));
-			}
-		}
-	};
-	try {
-		const target = new URL(baseUrl);
-		apply(target);
-		return { url: target.toString(), upgraded: true };
-	} catch {
-		try {
-			const target = new URL(baseUrl, 'http://sync.invalid');
-			apply(target);
-			return { url: `${target.pathname}${target.search}${target.hash}`, upgraded: true };
-		} catch {
-			return { url: baseUrl, upgraded: false };
-		}
-	}
-}
+type WsHandshakeState =
+	| { readonly kind: 'awaiting_open'; readonly sendHelloOnOpen: boolean }
+	| { readonly kind: 'awaiting_welcome' }
+	| { readonly kind: 'established' }
+	| { readonly kind: 'closed' };
 
 function itemCount(data: JsonValue): number {
 	if (!isJsonObject(data)) {
@@ -540,23 +560,22 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 		jobStatus: sendRequest,
 		connectStream(hello, handlers) {
 			current?.close();
-			const target = wsUpgradeUrl(url, hello);
+			const target = options?.upgradeHello ? appendUpgradeHello(url, hello) : { url, upgraded: false };
 			const socket = create(target.url);
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
-			let welcomed = false;
-			let closed = false;
+			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: !target.upgraded };
 			let ready!: () => void;
 			const handshake = new Promise<void>((resolve) => {
 				ready = resolve;
 			});
 			const handshakeTimer = setTimeout(() => end('WebSocket welcome timed out.'), timeout);
 			function end(reason: string, notify = true): void {
-				if (closed) {
+				if (state.kind === 'closed') {
 					return;
 				}
-				closed = true;
+				state = { kind: 'closed' };
 				clearTimeout(handshakeTimer);
 				ready();
 				socket.removeEventListener('open', opened);
@@ -576,9 +595,16 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 				}
 			}
 			const opened = () => {
+				if (state.kind === 'closed') {
+					return;
+				}
 				try {
-					if (!welcomed && !(options?.upgradeHello && target.upgraded)) {
-						socket.send(encodeWireFrame(hello));
+					if (state.kind === 'awaiting_open') {
+						const sendHello = state.sendHelloOnOpen;
+						state = { kind: 'awaiting_welcome' };
+						if (sendHello) {
+							socket.send(encodeWireFrame(hello));
+						}
 					}
 					handlers.onOpen();
 				} catch (cause) {
@@ -594,15 +620,20 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 					end('Invalid or oversized WebSocket message.');
 					return;
 				}
+				const awaitingWelcome = state.kind === 'awaiting_open' || state.kind === 'awaiting_welcome';
 				const header = /^\s*\{\s*"t"\s*:\s*"([^"]+)"/u.exec(raw)?.[1];
-				if (!welcomed || header === 'res' || (pending.size && !header && raw.trimStart().startsWith('{'))) {
+				if (
+					awaitingWelcome ||
+					header === 'res' ||
+					(pending.size && !header && raw.trimStart().startsWith('{'))
+				) {
 					try {
 						const frame = decodeFrame(raw, limit);
-						if (!welcomed) {
+						if (awaitingWelcome) {
 							if (frame.t !== 'welcome') {
 								throw syncError('Protocol', 'Expected WebSocket welcome.');
 							}
-							welcomed = true;
+							state = { kind: 'established' };
 							limit = Math.min(limit, frame.maxFrameBytes);
 							clearTimeout(handshakeTimer);
 							ready();
@@ -630,24 +661,17 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			socket.addEventListener('error', failed);
 			socket.addEventListener('close', disconnected);
 			return {
-				sendControl(frames) {
-					const flush = () => {
-						if (closed) {
-							throw syncError('Transport', 'WebSocket is not connected.');
-						}
-						for (const frame of frames) {
-							sendFrame(frame);
-						}
-						return [] as readonly ServerWireFrame[];
-					};
-					if (welcomed) {
-						try {
-							return Promise.resolve(flush());
-						} catch (cause) {
-							return Promise.reject(cause);
-						}
+				async sendControl(frames) {
+					if (state.kind !== 'established' && state.kind !== 'closed') {
+						await handshake;
 					}
-					return handshake.then(flush);
+					if (state.kind === 'closed') {
+						throw syncError('Transport', 'WebSocket is not connected.');
+					}
+					for (const frame of frames) {
+						sendFrame(frame);
+					}
+					return [];
 				},
 				close
 			};

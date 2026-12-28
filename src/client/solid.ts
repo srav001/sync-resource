@@ -19,8 +19,17 @@ type Subscribe = (listener: () => void) => () => void;
 
 function observe<T>(read: () => T, subscribe: Subscribe): Accessor<T> {
 	const [get, set] = createSignal(read());
-	onCleanup(subscribe(() => set(() => read())));
+	onCleanup(subscribe(() => set(read)));
 	return get;
+}
+
+function openHandle<H extends EventsHandle>(open: () => H, configureBatch = true): H {
+	const handle = open();
+	if (configureBatch) {
+		setHandleBatch(handle, batch);
+	}
+	onCleanup(() => handle.dispose());
+	return handle;
 }
 
 function observeOwned<T>(read: () => T, subscribe: Subscribe): Accessor<T> {
@@ -52,10 +61,8 @@ export function useWindow<Item>(open: () => LensWindowHandle<Item>): SolidLensWi
 export function useWindow<Item, Meta, Att extends Attachments>(
 	open: () => LensWindowHandle<Item> | WindowHandle<Item, Meta, Att>
 ) {
-	const handle = open();
-	setHandleBatch(handle, batch);
+	const handle = openHandle(open);
 	const collection = 'meta' in handle ? handle : undefined;
-	onCleanup(() => handle.dispose());
 	const view = observe(
 		() => ({
 			ids: handle.ids(),
@@ -97,9 +104,7 @@ export function useWindow<Item, Meta, Att extends Attachments>(
 }
 
 export function useValue<Item>(open: () => ValueHandle<Item>) {
-	const handle = open();
-	setHandleBatch(handle, batch);
-	onCleanup(() => handle.dispose());
+	const handle = openHandle(open);
 	const view = observe(
 		() => ({
 			value: handle.value(),
@@ -119,7 +124,5 @@ export function useValue<Item>(open: () => ValueHandle<Item>) {
 }
 
 export function useEvents(open: () => EventsHandle): EventsHandle {
-	const handle = open();
-	onCleanup(() => handle.dispose());
-	return handle;
+	return openHandle(open, false);
 }

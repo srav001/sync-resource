@@ -32,6 +32,7 @@ import {
 } from '../../src/server/index.ts';
 import type { TxLogStorageAdapter } from '../../src/server/index.ts';
 import {
+	decodeClientFrame,
 	decodeDeltaBody,
 	decodeServerFrame,
 	encodeWireFrame,
@@ -96,7 +97,9 @@ async function observeTaskDeltas(
 	await send({ t: 'sub', add: [{ subId: 'tasks', gen: 1, feed: 'tasks', params, epoch, at: 0 }] });
 }
 
-class TenantClock extends Context.Service<TenantClock, { now: DateTime.Utc; caller?: number }>()('TenantClock') {}
+class TenantClock extends Context.Service<TenantClock, { now: DateTime.Utc; caller?: number; parallelSub?: boolean }>()(
+	'TenantClock'
+) {}
 
 class QuotaExceeded extends Schema.TaggedError<QuotaExceeded>()('QuotaExceeded', { limit: Schema.Number }) {}
 
@@ -123,11 +126,17 @@ const requestTime = DateTime.makeUnsafe('2026-01-02T00:00:00Z');
 const due = DateTime.makeUnsafe('2026-01-03T00:00:00Z');
 
 function effectFixture(log = txLog()) {
-	const calls: { step: string; fiber: number; caller: number | undefined; now: DateTime.Utc }[] = [];
+	const calls: {
+		step: string;
+		fiber: number;
+		caller: number | undefined;
+		now: DateTime.Utc;
+		parallelSub: boolean;
+	}[] = [];
 	const clock = (step: string) =>
 		Effect.gen(function* () {
-			const { now, caller } = yield* TenantClock;
-			calls.push({ step, fiber: yield* Effect.fiberId, caller, now });
+			const { now, caller, parallelSub } = yield* TenantClock;
+			calls.push({ step, fiber: yield* Effect.fiberId, caller, now, parallelSub: parallelSub ?? false });
 			return now;
 		});
 	const rows = new Map([['r1', { id: 'r1', due: startupTime }]]);
@@ -172,13 +181,26 @@ function effectClient(server: { handleRequestEffect(request: Request): Effect.Ef
 	return connectEffect(effectContract, {
 		multiTab: false,
 		transport: httpSseTransport(base, {
-			fetch(input, init) {
+			async fetch(input, init) {
 				const request = new Request(input, init);
+				let parallelSub = false;
+				if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/control')) {
+					const parsed: unknown = JSON.parse(await request.clone().text());
+					if (Array.isArray(parsed)) {
+						for (const item of parsed) {
+							const decoded = decodeClientFrame(JSON.stringify(item));
+							if (decoded.ok && decoded.value.t === 'sub' && (decoded.value.add?.length ?? 0) > 1) {
+								parallelSub = true;
+							}
+						}
+					}
+				}
 				return Effect.runPromise(
 					Effect.flatMap(Effect.fiberId, (caller) =>
 						Effect.provideService(server.handleRequestEffect(request), TenantClock, {
 							now: requestTime,
-							caller
+							caller,
+							parallelSub
 						})
 					),
 					{ signal: request.signal }
@@ -225,8 +247,9 @@ describe('native Effect server and client', () => {
 		expect(calls.map(({ step }) => step)).toEqual(
 			expect.arrayContaining(['check', 'snapshot', 'scopes', 'actionCheck', 'commit', 'status'])
 		);
-		for (const { step, fiber, caller, now } of calls) {
-			if (step !== 'check' && step !== 'lensCheck' && step !== 'scopes') {
+		expect(calls.some((call) => call.step === 'check' && !call.parallelSub)).toBe(true);
+		for (const { fiber, caller, now, parallelSub } of calls) {
+			if (!parallelSub) {
 				expect(fiber).toBe(caller);
 			}
 			expect(now).toEqual(requestTime);

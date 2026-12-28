@@ -195,11 +195,13 @@ job status mounted at the same prefix.
 
 **WebSocket:** Upgrade and authenticate with your host, then call `server.attachWebSocket(socket, principal, options?)`.
 Forward incoming text to `session.onMessage(raw)` and close/error cleanup to `session.onClose()`.
-Use `wsTransport(url, options?)` on the client. To enable 0-RTT `welcome` on upgrade, pass
-`{ hello: readUpgradeHello(req.url, req.headers) }` to `attachWebSocket` (and optionally `upgradeHello: true` to
-`wsTransport` once the server supports it). One transport multiplexes logical subscriptions; do not open a
-connection per feed. Bound frames and queued bytes separately (`maxConcurrentWsReads` defaults to `32`); a connected
-socket is not a guarantee of delivery.
+Use `wsTransport(url, options?)` on the client. By default `wsTransport` preserves the supplied URL unchanged and sends
+`hello` after open. To enable 0-RTT `welcome` on upgrade, pass `{ hello: readUpgradeHello(req.url, req.headers) }` to
+`attachWebSocket` and opt in with `upgradeHello: true` on `wsTransport` (which appends hello parameters without
+overwriting existing query parameters or altering relative URLs). One transport multiplexes logical subscriptions; do
+not open a connection per feed. Concurrent WebSocket reads are bounded separately (`maxConcurrentWsReads`, default
+`32`) from frame-size (`maxFrameBytes`) and queued-byte (`maxPendingBytesPerConn`) limits; a connected socket is not a
+guarantee of delivery.
 
 ## 4. Open client handles
 
@@ -264,16 +266,19 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache
   identity is not server authorization. If eviction fails, that client will not restore cached data for the affected
-  scope until a full-scope eviction succeeds. Snapshots save immediately; live deltas debounce via
-  `cacheSaveDebounceMs` (default `250` ms) and flush immediately on `visibilitychange` (`hidden`), `pagehide`,
-  `abdicate()`, and `dispose()`. Under `multiTab: true`, only the leader tab writes cache checkpoints.
+  scope until a full-scope eviction succeeds. Snapshot writes are queued immediately; live deltas debounce via
+  `cacheSaveDebounceMs` (default `250` ms). `visibilitychange` (`hidden`), `pagehide`, `abdicate()`, window `dispose()`,
+  and client `dispose()` request an immediate flush; durable completion depends on the underlying cache transaction
+  completing. Under `multiTab: true`, the leader coordinates per-key cache ownership so the leader persists shared or
+  leader-held windows and one assigned follower persists eligible follower-only windows without duplicate writes.
 - `multiTab: true` opts into leader coordination using Web Locks and BroadcastChannel when available. Group compatible
   clients only: keep contract version, principal key, and any explicit namespace or channel aligned. The leader owns the
   physical connection, followers relay through it, and a replacement leader reconnects when needed. Without suitable
   browser primitives the client can run independently. Events can opt into delivery to all tabs with
   `on(listener, { tabs: 'all' })`.
-- `batch` on `connect(...)` wraps each incoming delta or snapshot notification batch in one scheduler batch (the
-  [Solid](./solid.md) adapter configures `Solid.batch` automatically).
+- `batch` on `connect(...)` groups notifications for each logical transition (including delta, snapshot, and optimistic
+  lens updates). A custom `batch` scheduler must execute its callback synchronously. The [Solid](./solid.md) adapter
+  configures `Solid.batch` automatically.
 - Dispose each handle with its consumer and `app.$client` at app teardown. See [Solid](./solid.md) for owner-based
   cleanup and separate row subscriptions.
 

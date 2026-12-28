@@ -15,6 +15,7 @@ import {
 } from '../shared/index.ts';
 import type {
 	AckFrame,
+	AckItem,
 	ClientWireFrame,
 	CreditItem,
 	HelloFrame,
@@ -25,7 +26,9 @@ import type {
 	ResOkFrame,
 	ServerWireFrame,
 	SubAddSpec,
-	SubFrame
+	SubFrame,
+	SubResultEntry,
+	SubResultFrame
 } from '../shared/index.ts';
 import { isControlFrame } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
@@ -205,13 +208,24 @@ export function parseClientFrame(raw: string, maxBytes: number): ClientWireFrame
 	return decoded.value;
 }
 
-export function readHello(url: URL, headers: Headers): HelloFrame {
+function parseHello(url: URL, headers: Headers, allowAbsent: boolean): HelloFrame | undefined {
 	const get = (key: string, header: string) => url.searchParams.get(key) ?? headers.get(header) ?? undefined;
 	const clientId = get('clientId', 'x-sync-client-id');
 	const contractVersion = get('contractVersion', 'x-sync-contract-version');
-	const term = Number(get('term', 'x-sync-term') ?? NaN);
+	const termRaw = get('term', 'x-sync-term');
 	const session = get('sessionGen', 'x-sync-session-gen');
 	const frameBytes = get('maxFrameBytes', 'x-sync-max-frame-bytes');
+	if (
+		allowAbsent &&
+		clientId === undefined &&
+		contractVersion === undefined &&
+		termRaw === undefined &&
+		session === undefined &&
+		frameBytes === undefined
+	) {
+		return undefined;
+	}
+	const term = Number(termRaw ?? NaN);
 	const sessionGen = session === undefined ? undefined : Number(session);
 	const maxFrameBytes = frameBytes === undefined ? undefined : Number(frameBytes);
 	if (
@@ -227,12 +241,13 @@ export function readHello(url: URL, headers: Headers): HelloFrame {
 	return { t: 'hello', v: PROTOCOL_VERSION, clientId, contractVersion, term, sessionGen, maxFrameBytes };
 }
 
+export function readHello(url: URL, headers: Headers): HelloFrame {
+	return parseHello(url, headers, false)!;
+}
+
 type NodeHeaders = Headers | Readonly<Record<string, string | readonly string[] | undefined>>;
 
-function toHeaders(headers?: NodeHeaders): Headers {
-	if (!headers) {
-		return new Headers();
-	}
+function toHeaders(headers: NodeHeaders = {}): Headers {
 	if (headers instanceof Headers) {
 		return headers;
 	}
@@ -245,15 +260,7 @@ function toHeaders(headers?: NodeHeaders): Headers {
 
 export function readUpgradeHello(reqUrl: string | URL, headers?: NodeHeaders): HelloFrame | undefined {
 	const url = reqUrl instanceof URL ? reqUrl : new URL(reqUrl, 'http://localhost');
-	const resolved = toHeaders(headers);
-	const hasParams =
-		url.searchParams.has('clientId') ||
-		url.searchParams.has('contractVersion') ||
-		url.searchParams.has('term') ||
-		resolved.has('x-sync-client-id') ||
-		resolved.has('x-sync-contract-version') ||
-		resolved.has('x-sync-term');
-	return hasParams ? readHello(url, resolved) : undefined;
+	return parseHello(url, toHeaders(headers), true);
 }
 
 function sameHello(left: HelloFrame, right: HelloFrame): boolean {
@@ -329,6 +336,7 @@ function queryFields(params: URLSearchParams): Readonly<Record<string, JsonValue
 	const gen = params.get('gen');
 	return Object.fromEntries(
 		Object.entries({
+			op: params.get('op') ?? undefined,
 			params: json('params') ?? null,
 			query: json('query'),
 			limit: limit === null ? undefined : Number(limit),
@@ -443,13 +451,23 @@ export function httpRequest(
 	const namespace = isString(client) && client.length > 0 ? client : undefined;
 	switch (route.route) {
 		case 'snapshot':
-			if (windowFields(body) && optional(body.subId, subId) && optional(body.gen, (gen) => integer(gen, 1))) {
+			if (
+				optional(body.op, (op) => op === 'snapshot' || op === 'extend') &&
+				windowFields(body) &&
+				optional(body.subId, subId) &&
+				optional(body.gen, (gen) => integer(gen, 1))
+			) {
 				const { limit, after, query, subId: id, gen } = body;
 				return {
 					namespace,
 					frame: {
 						...base,
-						op: body.op === 'extend' || after !== undefined ? 'extend' : 'snapshot',
+						op:
+							body.op === 'snapshot' || body.op === 'extend'
+								? body.op
+								: after !== undefined
+									? 'extend'
+									: 'snapshot',
 						query,
 						limit: isFiniteNumber(limit) ? limit : undefined,
 						after: isString(after) ? after : undefined,
@@ -549,12 +567,41 @@ function writeQueuedFrame(conn: ConnectionSlot, raw: string, active?: () => bool
 	);
 }
 
+const SUB_RESULT_ENVELOPE_BYTES = byteLengthUtf8(encodeWireFrame({ t: 'subResult', results: [] }));
+
 function sendFrame(kernel: SyncHttpDriver['kernel'], connId: string, frame: ServerWireFrame): void {
 	const conn = kernel.validateTerm(connId);
 	const raw = encodeWireFrame(frame);
 	if (byteLengthUtf8(raw) > (conn.maxFrameBytes ?? kernel.limits.maxFrameBytes) || !writeQueuedFrame(conn, raw)) {
 		conn.sink.close('slow_reader');
 		throw syncError('Transport', 'Could not send frame');
+	}
+}
+
+function sendSubResult(kernel: SyncHttpDriver['kernel'], connId: string, frame: SubResultFrame): void {
+	const { results } = frame;
+	if (results.length <= 1) {
+		sendFrame(kernel, connId, frame);
+		return;
+	}
+	const conn = kernel.validateTerm(connId);
+	const maxBytes = conn.maxFrameBytes ?? kernel.limits.maxFrameBytes;
+	let batch: SubResultEntry[] = [];
+	let bytes = SUB_RESULT_ENVELOPE_BYTES;
+	for (const entry of results) {
+		const entryBytes = byteLengthUtf8(JSON.stringify(entry));
+		const nextBytes = bytes + entryBytes + Number(batch.length > 0);
+		if (batch.length > 0 && nextBytes > maxBytes) {
+			sendFrame(kernel, connId, { t: 'subResult', results: batch });
+			batch = [entry];
+			bytes = SUB_RESULT_ENVELOPE_BYTES + entryBytes;
+		} else {
+			batch.push(entry);
+			bytes = nextBytes;
+		}
+	}
+	if (batch.length > 0) {
+		sendFrame(kernel, connId, { t: 'subResult', results: batch });
 	}
 }
 
@@ -777,21 +824,38 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 					if (!slot || slot.gen !== gen || !integer(seq, 0)) {
 						return false;
 					}
-					return seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0) || cuts.get(slot)?.at === seq;
+					return (
+						slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0)
+					);
 				})
 			};
 		},
 		confirm(connId: string, frame: AckFrame) {
 			const { subs } = kernel.validateTerm(connId);
-			for (const { subId, gen, seq } of frame.items) {
+			const accepted: AckItem[] = [];
+			for (const item of frame.items) {
+				const { subId, gen, seq } = item;
 				const sub = subs.get(subId);
-				const cut = sub && cuts.get(sub);
-				if (sub && cut?.at === seq && sub.gen === gen) {
+				if (!sub || sub.gen !== gen || !integer(seq, 0)) {
+					continue;
+				}
+				if (sub.state === 'awaiting_snapshot') {
+					const cut = cuts.get(sub);
 					cuts.delete(sub);
-					kernel.confirmSnapshotCut(connId, subId, gen, cut.epoch, seq);
+					if (!cut || cut.at !== seq || !kernel.confirmSnapshotCut(connId, subId, gen, cut.epoch, seq)) {
+						if (subs.get(subId) === sub && sub.state === 'awaiting_snapshot') {
+							kernel.router.resetSub(sub, 'gap');
+						}
+						continue;
+					}
+					accepted.push(item);
+				} else if (seq <= Math.max(sub.lastSeq, sub.coveredThrough ?? 0)) {
+					accepted.push(item);
 				}
 			}
-			kernel.handleAck(connId, frame);
+			if (accepted.length) {
+				kernel.handleAck(connId, { t: 'ack', items: accepted });
+			}
 		},
 		stage(connId: string, result: SubApplication): SubApplication {
 			const conn = kernel.validateTerm(connId);
@@ -817,11 +881,17 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 		release,
 		reply(connId: string, result: SubApplication) {
 			// SAFETY: HTTP and SSE have no shared delivery order; acceptance and replay go on the same stream.
-			sendFrame(kernel, connId, result.frame);
+			sendSubResult(kernel, connId, result.frame);
 			release(connId, result);
 		}
 	};
 }
+
+type WsServerState =
+	| { readonly kind: 'awaiting_hello'; readonly helloTask?: Promise<void> }
+	| { readonly kind: 'upgraded'; readonly echo: HelloFrame }
+	| { readonly kind: 'established' }
+	| { readonly kind: 'closed' };
 
 export function websocketDriver(
 	kernel: ServerKernel,
@@ -842,11 +912,11 @@ export function websocketDriver(
 		const lifetime = new AbortController();
 		const pending = new Map<string, AbortController>();
 		let controls = Promise.resolve();
-		let helloTask: Promise<void> | undefined;
-		let pendingUpgradeHello = session?.hello;
+		let wsState: WsServerState = { kind: 'awaiting_hello' };
 		let backlog = 0;
 		let reads = 0;
 		function onClose() {
+			wsState = { kind: 'closed' };
 			lifecycle.sockets.delete(close);
 			if (router.connections.get(connId)?.sink === sink) {
 				router.removeConnection(connId);
@@ -861,9 +931,28 @@ export function websocketDriver(
 		const close = () => sink.close();
 		lifecycle.sockets.add(close);
 		const send = (frame: ServerWireFrame) => sendFrame(kernel, connId, frame);
-		if (pendingUpgradeHello) {
+		function initSession(hello: HelloFrame, mode: 'send_welcome' | 'restore', upgraded = false): void {
+			if (wsState.kind !== 'awaiting_hello') {
+				throw protocol('Duplicate hello');
+			}
+			const welcome = kernel.handleHello(connId, principal, hello, sink);
+			wsState = upgraded ? { kind: 'upgraded', echo: hello } : { kind: 'established' };
+			if (mode === 'send_welcome') {
+				send(welcome);
+			}
+		}
+		function admit<T>(run: () => Promise<T>): Promise<T> {
+			if (backlog >= 64) {
+				throw syncError('RateLimited', 'Too many pending WebSocket messages');
+			}
+			backlog++;
+			return run().finally(() => {
+				backlog--;
+			});
+		}
+		if (session?.hello) {
 			try {
-				send(kernel.handleHello(connId, principal, pendingUpgradeHello, sink));
+				initSession(session.hello, 'send_welcome', true);
 			} catch (cause) {
 				sink.close();
 				throw cause;
@@ -957,7 +1046,7 @@ export function websocketDriver(
 					}
 				}
 			} else {
-				send(result.frame);
+				sendSubResult(kernel, connId, result.frame);
 			}
 			subscriptions.release(connId, result);
 		}
@@ -968,10 +1057,7 @@ export function websocketDriver(
 			}
 			lifecycle.ensureOpen();
 			if (frame.t === 'hello') {
-				if (router.connections.has(connId)) {
-					throw protocol('Duplicate hello');
-				}
-				send(kernel.handleHello(connId, principal, frame, sink));
+				initSession(frame, 'send_welcome');
 				return;
 			}
 			kernel.validateTerm(connId);
@@ -1010,24 +1096,17 @@ export function websocketDriver(
 						raw,
 						router.connections.get(connId)?.maxFrameBytes ?? kernel.limits.maxFrameBytes
 					);
-					if (pendingUpgradeHello) {
-						const echoed = frame.t === 'hello' && sameHello(pendingUpgradeHello, frame);
-						pendingUpgradeHello = undefined;
+					if (wsState.kind === 'upgraded') {
+						const echoed = frame.t === 'hello' && sameHello(wsState.echo, frame);
+						wsState = { kind: 'established' };
 						if (echoed) {
 							return;
 						}
 					}
 					if (frame.t === 'req') {
-						if (helloTask) {
-							if (backlog >= 64) {
-								throw syncError('RateLimited', 'Too many pending WebSocket messages');
-							}
-							backlog++;
-							try {
-								await helloTask;
-							} finally {
-								backlog--;
-							}
+						const pendingHello = wsState.kind === 'awaiting_hello' ? wsState.helloTask : undefined;
+						if (pendingHello) {
+							await admit(() => pendingHello);
 						}
 						if (lifetime.signal.aborted) {
 							return;
@@ -1039,24 +1118,15 @@ export function websocketDriver(
 						}
 						await dispatch(frame);
 					} else {
-						if (backlog >= 64) {
-							throw syncError('RateLimited', 'Too many pending WebSocket messages');
-						}
-						backlog++;
-						const task = controls
-							.then(() => control(frame))
-							.finally(() => {
-								backlog--;
-							});
-						const settled = task.catch(() => undefined);
-						controls = settled;
-						if (frame.t === 'hello') {
-							const tracked = settled.finally(() => {
-								if (helloTask === tracked) {
-									helloTask = undefined;
+						const task = admit(() => controls.then(() => control(frame)));
+						controls = task.catch(() => undefined);
+						if (frame.t === 'hello' && wsState.kind === 'awaiting_hello') {
+							const tracked = controls.finally(() => {
+								if (wsState.kind === 'awaiting_hello' && wsState.helloTask === tracked) {
+									wsState = { kind: 'awaiting_hello' };
 								}
 							});
-							helloTask = tracked;
+							wsState = { kind: 'awaiting_hello', helloTask: tracked };
 						}
 						await task;
 					}
@@ -1070,8 +1140,8 @@ export function websocketDriver(
 			async restore(hello, subs, revokedScopes) {
 				lifecycle.ensureOpen();
 				lifetime.signal.throwIfAborted();
-				kernel.handleHello(connId, principal, hello, sink);
 				try {
+					initSession(hello, 'restore');
 					await apply({ t: 'sub', add: subs }, revokedScopes, true);
 				} catch (cause) {
 					sink.close();

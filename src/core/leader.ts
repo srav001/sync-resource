@@ -36,6 +36,7 @@ type Control =
 	| { readonly type: 'present'; readonly eventId: string; readonly winner: string }
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean }
+	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string }
 	| { readonly type: RelayFrame['t']; readonly raw: string };
 
 export interface ServerLineRoute {
@@ -138,6 +139,7 @@ export class TransportLeader {
 	readonly #rawRelays = new Set<(line: string) => void>();
 	readonly #roles = new Set<(role: LeaderRole, term: number) => void>();
 	readonly #closedTabs = new Set<(tabId: string) => void>();
+	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
 	readonly #tabs = new Map<string, number>();
 	readonly #winners = new Map<string, string>();
 	readonly #removePortListener: () => void;
@@ -214,6 +216,17 @@ export class TransportLeader {
 	onTabClose(listener: (tabId: string) => void): () => void {
 		this.#closedTabs.add(listener);
 		return () => this.#closedTabs.delete(listener);
+	}
+
+	onCacheOwner(listener: (key: string, owner?: string) => void): () => void {
+		this.#cacheOwners.add(listener);
+		return () => this.#cacheOwners.delete(listener);
+	}
+
+	publishCacheOwner(key: string, owner?: string): void {
+		if (this.#state === 'leader') {
+			this.#sendControl({ type: 'cache_owner', key, owner });
+		}
 	}
 
 	send(frame: RelayFrame): void {
@@ -516,6 +529,15 @@ export class TransportLeader {
 		} else if (term === this.#term) {
 			if (type === 'present' && isString(value.eventId) && isString(value.winner) && this.#state !== 'leader') {
 				remember(this.#winners, Math.max(1, this.#presenter.capacity), value.eventId, value.winner);
+			} else if (
+				type === 'cache_owner' &&
+				isString(value.key) &&
+				(value.owner === undefined || isString(value.owner)) &&
+				this.#state !== 'leader'
+			) {
+				for (const listener of this.#cacheOwners) {
+					listener(value.key, value.owner);
+				}
 			} else if (
 				(type === 'sub' || type === 'unsub' || type === 'req' || type === 'ack' || type === 'credit') &&
 				isString(value.raw) &&

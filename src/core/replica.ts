@@ -269,6 +269,7 @@ export class ReplicaStore {
 	readonly replicas = new Map<string, ScopeReplica>();
 	readonly windowsBySubId = new Map<string, WindowState>();
 	readonly #sortKeys = new WeakMap<NonNullable<ReplicaFeedConfig['sort']>, WeakMap<RowRecord, SortKey>>();
+	readonly #pruneState = new WeakMap<ScopeReplica, { lastOldest: number; minAt: number }>();
 
 	getOrCreateReplica(feedName: string, scopeKey: string, isValue: boolean): ScopeReplica {
 		let replica = this.replicas.get(scopeKey);
@@ -399,6 +400,7 @@ export class ReplicaStore {
 			replica.rowRevisions.clear();
 			replica.valueRow = undefined;
 			replica.tombstones.clear();
+			this.#pruneState.delete(replica);
 			for (const sibling of replica.windows.values()) {
 				this.#replaceAttached(replica, sibling, undefined, false, c);
 				if (sibling !== window && sibling.status !== 'revoked') {
@@ -448,7 +450,7 @@ export class ReplicaStore {
 		} else {
 			markLive(window);
 		}
-		this.#pruneTombstones(replica);
+		this.#pruneTombstones(replica, undefined, undefined, !extend);
 		c.changedWindows.add(subId);
 		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
 	}
@@ -483,6 +485,7 @@ export class ReplicaStore {
 		const tombstones = replica.tombstones;
 		const staged = new Map<string, RowRecord | null>();
 		const removals = new Map<string, number>();
+		const candidates = new Set<string>();
 		const attachments: Extract<DeltaOp, { op: 'attachUpsert' | 'attachRemove' }>[] = [];
 		let ids: Set<string> | undefined;
 		let checkOrder = false;
@@ -508,10 +511,12 @@ export class ReplicaStore {
 					(ids ?? windowMembers(window.ids)).has(key)
 				) {
 					(ids ??= new Set(window.ids)).delete(key);
+					candidates.add(key);
 				}
 				if (op.rev > tombstone && op.rev >= (current?.rev ?? -Infinity)) {
 					staged.set(key, null);
 					removals.set(key, op.rev);
+					candidates.add(key);
 				}
 			} else if (op.rev <= tombstone) {
 				continue;
@@ -529,6 +534,7 @@ export class ReplicaStore {
 							ids.add(key);
 						} else {
 							ids.delete(key);
+							candidates.add(key);
 						}
 					}
 				}
@@ -549,8 +555,12 @@ export class ReplicaStore {
 				staged.set(key, row);
 			}
 		}
+		const pruneState = this.#pruneState.get(replica);
 		for (const [key, rev] of removals) {
 			tombstones.set(key, { rev, at: delta.throughInclusive });
+			if (pruneState && delta.throughInclusive < pruneState.minAt) {
+				pruneState.minAt = delta.throughInclusive;
+			}
 		}
 		const removed = new Set<string>();
 		for (const [key, row] of staged) {
@@ -587,7 +597,7 @@ export class ReplicaStore {
 		}
 		window.at = delta.throughInclusive;
 		replica.at = Math.max(replica.at, window.at);
-		this.#pruneTombstones(replica);
+		this.#pruneTombstones(replica, undefined, candidates);
 		return this.#finish(replica, c, delta.includedMutations);
 	}
 
@@ -626,29 +636,45 @@ export class ReplicaStore {
 
 	#prune(replica: ScopeReplica, c: Changes): void {
 		const retained = new Set<string>();
-		for (const window of replica.windows.values()) {
-			if (window.status !== 'revoked') {
-				for (const key of window.ids) {
-					retained.add(key);
+		if (replica.isValue) {
+			let hasActive = false;
+			for (const window of replica.windows.values()) {
+				if (window.status !== 'revoked') {
+					hasActive = true;
+					break;
 				}
-				if (window.isValue) {
-					retained.add(VALUE_KEY);
+			}
+			if (!hasActive) {
+				this.#commit(replica, VALUE_KEY, null, c);
+			}
+			if (replica.valueRow !== undefined) {
+				retained.add(VALUE_KEY);
+			}
+		} else {
+			for (const window of replica.windows.values()) {
+				if (window.status !== 'revoked') {
+					for (const key of window.ids) {
+						retained.add(key);
+					}
+				}
+			}
+			for (const key of replica.rows.keys()) {
+				if (!retained.has(key)) {
+					this.#commit(replica, key, null, c);
 				}
 			}
 		}
-		for (const key of replica.rows.keys()) {
-			if (!retained.has(key)) {
-				this.#commit(replica, key, null, c);
-			}
-		}
-		if (!retained.has(VALUE_KEY)) {
-			this.#commit(replica, VALUE_KEY, null, c);
-		}
-		this.#pruneTombstones(replica);
+		this.#pruneTombstones(replica, retained);
 	}
 
-	#pruneTombstones(replica: ScopeReplica): void {
+	#pruneTombstones(
+		replica: ScopeReplica,
+		retained?: ReadonlySet<string>,
+		candidates?: ReadonlySet<string>,
+		membershipShrank = false
+	): void {
 		if (!replica.tombstones.size) {
+			this.#pruneState.delete(replica);
 			return;
 		}
 		let oldest = Infinity;
@@ -657,20 +683,74 @@ export class ReplicaStore {
 				oldest = Math.min(oldest, window.at);
 			}
 		}
-		for (const [key, tombstone] of replica.tombstones) {
-			if (oldest >= tombstone.at && !this.#isRetained(replica, key)) {
+		let state = this.#pruneState.get(replica);
+		if (!state) {
+			let minAt = Infinity;
+			for (const tombstone of replica.tombstones.values()) {
+				if (tombstone.at < minAt) {
+					minAt = tombstone.at;
+				}
+			}
+			state = { lastOldest: -1, minAt };
+			this.#pruneState.set(replica, state);
+		}
+		if (oldest < state.minAt) {
+			state.lastOldest = oldest;
+			return;
+		}
+		const isRetained = (key: string) => (retained ? retained.has(key) : this.#isRetained(replica, key));
+		const fullScan = retained !== undefined || membershipShrank || oldest > state.lastOldest;
+		state.lastOldest = oldest;
+		if (fullScan) {
+			let nextMin = Infinity;
+			for (const [key, tombstone] of replica.tombstones) {
+				if (oldest >= tombstone.at && !isRetained(key)) {
+					replica.tombstones.delete(key);
+					replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
+				} else if (tombstone.at < nextMin) {
+					nextMin = tombstone.at;
+				}
+			}
+			if (!replica.tombstones.size) {
+				this.#pruneState.delete(replica);
+			} else {
+				state.minAt = nextMin;
+			}
+			return;
+		}
+		if (!candidates?.size) {
+			return;
+		}
+		let deletedMin = false;
+		for (const key of candidates) {
+			const tombstone = replica.tombstones.get(key);
+			if (tombstone && oldest >= tombstone.at && !isRetained(key)) {
 				replica.tombstones.delete(key);
 				replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
+				if (tombstone.at === state.minAt) {
+					deletedMin = true;
+				}
 			}
+		}
+		if (!replica.tombstones.size) {
+			this.#pruneState.delete(replica);
+		} else if (deletedMin) {
+			let nextMin = Infinity;
+			for (const tombstone of replica.tombstones.values()) {
+				if (tombstone.at < nextMin) {
+					nextMin = tombstone.at;
+				}
+			}
+			state.minAt = nextMin;
 		}
 	}
 
 	#isRetained(replica: ScopeReplica, key: string): boolean {
-		if (key === VALUE_KEY && replica.isValue) {
-			return replica.valueRow !== undefined;
+		if (replica.isValue) {
+			return key === VALUE_KEY && replica.valueRow !== undefined;
 		}
 		for (const window of replica.windows.values()) {
-			if (window.status !== 'revoked' && !window.isValue && windowMembers(window.ids).has(key)) {
+			if (window.status !== 'revoked' && windowMembers(window.ids).has(key)) {
 				return true;
 			}
 		}
@@ -757,7 +837,7 @@ export class ReplicaStore {
 		return overlay === null ? undefined : (overlay ?? authoritativeRow(replica, key));
 	}
 
-	#sortKey(row: RowRecord, sort: NonNullable<ReplicaFeedConfig['sort']>): SortKey {
+	#sortKey(row: RowRecord, sort: NonNullable<ReplicaFeedConfig['sort']>, flattened?: JsonValue): SortKey {
 		if (row.sortKey !== undefined) {
 			return row.sortKey;
 		}
@@ -768,21 +848,25 @@ export class ReplicaStore {
 		}
 		let key = cache.get(row);
 		if (key === undefined) {
-			key = sort(flattenRow(row));
+			key = sort(flattened ?? flattenRow(row));
 			cache.set(row, key);
 		}
 		return key;
 	}
 
 	#fits(window: WindowState, row: RowRecord, config: ReplicaFeedConfig, trusted: boolean): boolean {
-		const match = config.match?.(window.query, flattenRow(row));
-		if (match === 'server-filtered') {
-			return trusted;
+		let flattened: JsonValue | undefined;
+		if (config.match) {
+			flattened = flattenRow(row);
+			const match = config.match(window.query, flattened);
+			if (match === 'server-filtered') {
+				return trusted;
+			}
+			if (match === false) {
+				return false;
+			}
 		}
-		if (match === false) {
-			return false;
-		}
-		const sortKey = config.sort ? this.#sortKey(row, config.sort) : row.sortKey;
+		const sortKey = config.sort ? this.#sortKey(row, config.sort, flattened) : row.sortKey;
 		return !sortKey || inRange(sortKey, window.range);
 	}
 

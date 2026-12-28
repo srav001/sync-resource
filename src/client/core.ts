@@ -23,7 +23,7 @@ import type {
 	WindowOptions
 } from '../contract/index.ts';
 import { cacheIdentityMismatch, ClientKernel } from '../core/client-kernel.ts';
-import type { CachedWindowRecord, ClientCommand, OpenWindowSpec } from '../core/client-kernel.ts';
+import type { CachedWindowRecord, ClientCommand, OpenWindowSpec, SnapshotContinuation } from '../core/client-kernel.ts';
 import { TransportLeader } from '../core/leader.ts';
 import type { LeaderRole, LockAdapter } from '../core/leader.ts';
 import type { PendingMutation, RecordedPatchOp } from '../core/ledger.ts';
@@ -53,8 +53,10 @@ import {
 	syncError
 } from '../shared/index.ts';
 import type {
+	AckItem,
 	ActionReqFrame,
 	ClientWireFrame,
+	CreditItem,
 	EventFrame,
 	JobStatusReqFrame,
 	JsonObject,
@@ -66,6 +68,7 @@ import type {
 	SortKey,
 	SortRange,
 	SubAddSpec,
+	SubRemoveSpec,
 	SyncError
 } from '../shared/index.ts';
 import { CacheWorkQueue } from './cache.ts';
@@ -394,73 +397,119 @@ function relayable(frame: ClientWireFrame): frame is Extract<ClientWireFrame, { 
 }
 
 interface CoalescedControl {
-	frame: ClientWireFrame;
-	bytes: number;
-	subIds?: Set<string>;
+	readonly frame: ClientWireFrame;
+	readonly bytes: number;
 }
 
-const MERGE_OVERHEAD = { ack: 20, credit: 23, subAdd: 18, subRemove: 21 } as const;
+type CompoundKind = 'ack' | 'credit' | 'subAdd' | 'subRemove';
 
-function tryMergeControl(
-	entry: CoalescedControl,
-	next: ClientWireFrame,
-	nextBytes: number,
-	maxItemBytes: number
-): boolean {
-	const previous = entry.frame;
-	if (previous.t === 'ack' && next.t === 'ack') {
-		const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.ack;
-		if (mergedBytes <= maxItemBytes) {
-			entry.frame = { t: 'ack', items: [...previous.items, ...next.items] };
-			entry.bytes = mergedBytes;
-			return true;
-		}
-	} else if (previous.t === 'credit' && next.t === 'credit') {
-		const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.credit;
-		if (mergedBytes <= maxItemBytes) {
-			entry.frame = { t: 'credit', items: [...previous.items, ...next.items] };
-			entry.bytes = mergedBytes;
-			return true;
-		}
-	} else if (previous.t === 'sub' && next.t === 'sub') {
-		if (previous.add?.length && next.add?.length && !previous.remove?.length && !next.remove?.length) {
-			const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.subAdd;
-			if (mergedBytes <= maxItemBytes) {
-				const seen = (entry.subIds ??= new Set(previous.add.map(({ subId }) => subId)));
-				if (!next.add.some(({ subId }) => seen.has(subId))) {
-					for (const { subId } of next.add) {
-						seen.add(subId);
-					}
-					entry.frame = { t: 'sub', add: [...previous.add, ...next.add] };
-					entry.bytes = mergedBytes;
-					return true;
-				}
-			}
-		} else if (previous.remove?.length && next.remove?.length && !previous.add?.length && !next.add?.length) {
-			const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.subRemove;
-			if (mergedBytes <= maxItemBytes) {
-				entry.frame = { t: 'sub', remove: [...previous.remove, ...next.remove] };
-				entry.bytes = mergedBytes;
-				return true;
-			}
-		}
+const ENVELOPE_BYTES: Readonly<Record<CompoundKind, number>> = {
+	ack: byteLengthUtf8(encodeWireFrame({ t: 'ack', items: [] })),
+	credit: byteLengthUtf8(encodeWireFrame({ t: 'credit', items: [] })),
+	subAdd: byteLengthUtf8(encodeWireFrame({ t: 'sub', add: [] })),
+	subRemove: byteLengthUtf8(encodeWireFrame({ t: 'sub', remove: [] }))
+};
+
+type ControlAccumulator =
+	| { readonly kind: 'ack'; readonly items: AckItem[]; bytes: number }
+	| { readonly kind: 'credit'; readonly items: CreditItem[]; bytes: number }
+	| { readonly kind: 'subAdd'; readonly items: SubAddSpec[]; bytes: number; readonly subIds: Set<string> }
+	| { readonly kind: 'subRemove'; readonly items: SubRemoveSpec[]; bytes: number };
+
+function buildAccumulatedFrame(acc: ControlAccumulator): ClientWireFrame {
+	switch (acc.kind) {
+		case 'ack':
+			return { t: 'ack', items: acc.items };
+		case 'credit':
+			return { t: 'credit', items: acc.items };
+		case 'subAdd':
+			return { t: 'sub', add: acc.items };
+		case 'subRemove':
+			return { t: 'sub', remove: acc.items };
 	}
-	return false;
 }
 
 function chunkControlFrames(
 	frames: readonly ClientWireFrame[],
-	maxBytes: number
+	maxBytes: number,
+	onOversized?: (subId?: string) => void
 ): readonly (readonly ClientWireFrame[])[] {
-	const maxItemBytes = Math.max(1, maxBytes - 2);
+	const maxItemBytes = maxBytes - 2;
 	const coalesced: CoalescedControl[] = [];
-	for (const frame of frames) {
-		const frameBytes = byteLengthUtf8(encodeWireFrame(frame));
-		const last = coalesced.at(-1);
-		if (!last || !tryMergeControl(last, frame, frameBytes, maxItemBytes)) {
-			coalesced.push({ frame, bytes: frameBytes });
+	let active: ControlAccumulator | undefined;
+
+	const seal = () => {
+		if (active) {
+			coalesced.push({ frame: buildAccumulatedFrame(active), bytes: active.bytes });
+			active = undefined;
+		}
+	};
+
+	function pushItems<K extends CompoundKind>(
+		kind: K,
+		items: readonly (K extends 'ack'
+			? AckItem
+			: K extends 'credit'
+				? CreditItem
+				: K extends 'subAdd'
+					? SubAddSpec
+					: SubRemoveSpec)[]
+	): void {
+		const envelope = ENVELOPE_BYTES[kind];
+		for (const item of items) {
+			const itemBytes = byteLengthUtf8(JSON.stringify(item));
+			const singleBytes = envelope + itemBytes;
+			if (singleBytes > maxItemBytes) {
+				onOversized?.(kind === 'subAdd' ? item.subId : undefined);
+				continue;
+			}
+			const duplicateSub =
+				kind === 'subAdd' && active?.kind === 'subAdd' && active.subIds.has((item as SubAddSpec).subId);
+			if (active?.kind === kind && !duplicateSub && active.bytes + 1 + itemBytes <= maxItemBytes) {
+				(active.items as unknown[]).push(item);
+				active.bytes += 1 + itemBytes;
+				if (active.kind === 'subAdd') {
+					active.subIds.add((item as SubAddSpec).subId);
+				}
+			} else {
+				seal();
+				active =
+					kind === 'subAdd'
+						? {
+								kind: 'subAdd',
+								items: [item as SubAddSpec],
+								bytes: singleBytes,
+								subIds: new Set([(item as SubAddSpec).subId])
+							}
+						: ({ kind, items: [item], bytes: singleBytes } as ControlAccumulator);
+			}
 		}
 	}
+
+	for (const frame of frames) {
+		if (frame.t === 'ack') {
+			pushItems('ack', frame.items);
+		} else if (frame.t === 'credit') {
+			pushItems('credit', frame.items);
+		} else if (frame.t === 'sub') {
+			if (frame.remove?.length) {
+				pushItems('subRemove', frame.remove);
+			}
+			if (frame.add?.length) {
+				pushItems('subAdd', frame.add);
+			}
+		} else {
+			seal();
+			const bytes = byteLengthUtf8(encodeWireFrame(frame));
+			if (bytes > maxItemBytes) {
+				onOversized?.();
+				continue;
+			}
+			coalesced.push({ frame, bytes });
+		}
+	}
+	seal();
+
 	const chunks: ClientWireFrame[][] = [];
 	let current: ClientWireFrame[] = [];
 	let bytes = 2;
@@ -479,6 +528,198 @@ function chunkControlFrames(
 		chunks.push(current);
 	}
 	return chunks;
+}
+
+interface CapturedSave {
+	readonly record: CachedWindowRecord;
+	readonly permit?: CachePermit;
+}
+
+type CacheSaveEntry =
+	| { readonly state: 'dirty'; command: SaveCommand }
+	| { readonly state: 'scheduled'; readonly timer: ReturnType<typeof setTimeout>; command: SaveCommand }
+	| { readonly state: 'queued'; readonly barrier: Promise<void>; command: SaveCommand; capture?: CapturedSave };
+
+interface CacheSchedulerDeps {
+	readonly cache?: CacheAdapter;
+	readonly work: CacheWorkQueue;
+	readonly version: string;
+	readonly debounceMs: number;
+	readonly isOwner: (key: string) => boolean;
+	readonly isCurrent: (command: SaveCommand) => boolean;
+	readonly capture: (command: SaveCommand) => CapturedSave | undefined;
+	readonly onError: (cause: unknown) => void;
+}
+
+class CacheSaveScheduler {
+	readonly #entries = new Map<string, CacheSaveEntry>();
+	readonly #deps: CacheSchedulerDeps;
+
+	constructor(deps: CacheSchedulerDeps) {
+		this.#deps = deps;
+	}
+
+	schedule(key: string, command: SaveCommand): void {
+		if (!this.#deps.cache) {
+			return;
+		}
+		const existing = this.#entries.get(key);
+		if (!this.#deps.isOwner(key)) {
+			if (existing?.state === 'scheduled') {
+				clearTimeout(existing.timer);
+				this.#entries.set(key, { state: 'dirty', command });
+			} else if (!existing || existing.state === 'dirty' || (existing.state === 'queued' && !existing.capture)) {
+				this.#entries.set(key, { state: 'dirty', command });
+			}
+			return;
+		}
+		if (command.immediate || this.#deps.debounceMs <= 0) {
+			if (existing?.state === 'scheduled') {
+				clearTimeout(existing.timer);
+			}
+			this.#enqueue(key, command);
+			return;
+		}
+		if (existing?.state === 'queued') {
+			if (existing.barrier === this.#deps.work.barrier) {
+				existing.command = command;
+				existing.capture = undefined;
+				return;
+			}
+			this.#entries.delete(key);
+		} else if (existing?.state === 'scheduled') {
+			existing.command = command;
+			return;
+		}
+		const timer = setTimeout(() => {
+			const current = this.#entries.get(key);
+			if (current?.state === 'scheduled' && current.timer === timer) {
+				if (this.#deps.isOwner(key)) {
+					this.#enqueue(key, current.command);
+				} else {
+					this.#entries.set(key, { state: 'dirty', command: current.command });
+				}
+			}
+		}, this.#deps.debounceMs);
+		this.#entries.set(key, { state: 'scheduled', timer, command });
+	}
+
+	setOwned(key: string, owned: boolean): void {
+		const existing = this.#entries.get(key);
+		if (!existing) {
+			return;
+		}
+		if (owned && existing.state === 'dirty') {
+			this.schedule(key, { ...existing.command, immediate: true });
+		} else if (!owned && existing.state === 'scheduled') {
+			clearTimeout(existing.timer);
+			this.#entries.set(key, { state: 'dirty', command: existing.command });
+		}
+	}
+
+	captureSub(subId: string): void {
+		for (const [key, entry] of this.#entries) {
+			if (entry.command.subId !== subId) {
+				continue;
+			}
+			if (entry.state === 'dirty') {
+				this.#entries.delete(key);
+			} else {
+				this.#flushEntry(key, entry, true);
+			}
+		}
+	}
+
+	flushAll(captureNow: boolean): void {
+		for (const [key, entry] of this.#entries) {
+			if (entry.state !== 'dirty') {
+				this.#flushEntry(key, entry, captureNow);
+			}
+		}
+	}
+
+	prepareEviction(scopeKey: string, accessGen: number, retiredEpoch?: string): void {
+		for (const [key, entry] of this.#entries) {
+			if (
+				entry.command.scopeKey === scopeKey &&
+				(entry.command.accessGen < accessGen ||
+					(retiredEpoch !== undefined && entry.command.epoch === retiredEpoch))
+			) {
+				this.#cancel(key, entry);
+			} else if (entry.state === 'scheduled') {
+				this.#flushEntry(key, entry, false);
+			}
+		}
+	}
+
+	#cancel(key: string, entry: CacheSaveEntry): void {
+		if (entry.state === 'scheduled') {
+			clearTimeout(entry.timer);
+		}
+		this.#entries.delete(key);
+	}
+
+	#flushEntry(key: string, entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>, captureNow: boolean): void {
+		if (entry.state === 'scheduled') {
+			clearTimeout(entry.timer);
+			if (!captureNow) {
+				this.#enqueue(key, entry.command);
+				return;
+			}
+			const capture = this.#deps.capture(entry.command);
+			if (capture) {
+				this.#enqueue(key, entry.command, capture);
+			} else {
+				this.#entries.delete(key);
+			}
+			return;
+		}
+		if (captureNow && !entry.capture) {
+			const capture = this.#deps.capture(entry.command);
+			if (capture) {
+				entry.capture = capture;
+			} else {
+				this.#entries.delete(key);
+			}
+		}
+	}
+
+	#enqueue(key: string, command: SaveCommand, capture?: CapturedSave): void {
+		const cache = this.#deps.cache;
+		if (!cache) {
+			return;
+		}
+		const barrier = this.#deps.work.barrier;
+		const existing = this.#entries.get(key);
+		if (existing?.state === 'queued' && existing.barrier === barrier) {
+			existing.command = command;
+			existing.capture = capture;
+			return;
+		}
+		const queued: Extract<CacheSaveEntry, { readonly state: 'queued' }> = {
+			state: 'queued',
+			barrier,
+			command,
+			capture
+		};
+		this.#entries.set(key, queued);
+		this.#deps.work
+			.write(key, async () => {
+				if (this.#entries.get(key) !== queued) {
+					return;
+				}
+				this.#entries.delete(key);
+				const latest = queued.command;
+				if (!this.#deps.isCurrent(latest)) {
+					return;
+				}
+				const resolved = queued.capture ?? this.#deps.capture(latest);
+				if (resolved) {
+					await cache.saveAtomic(key, resolved.record, this.#deps.version, resolved.permit);
+				}
+			})
+			.catch((cause) => this.#deps.onError(cause));
+	}
 }
 
 const handleClients = new WeakMap<Listener, Client>();
@@ -547,19 +788,12 @@ class Client {
 	readonly #wrapDomainErrors: boolean;
 	readonly #jobs = new Map<string, Task<unknown>>();
 	readonly #relayedReads = new Set<string>();
-	readonly #subscriptions = new Map<string, { readonly spec: SubAddSpec; live: boolean }>();
-	readonly #saves = new Map<
+	readonly #subscriptions = new Map<
 		string,
-		{
-			readonly barrier: Promise<void>;
-			command: SaveCommand;
-			exported?: { readonly record: CachedWindowRecord; readonly permit?: CachePermit };
-		}
+		{ readonly spec: SubAddSpec; readonly cacheKey?: string; live: boolean }
 	>();
-	readonly #saveTimers = new Map<
-		string,
-		{ readonly timer: ReturnType<typeof setTimeout>; readonly scopeKey: string; command: SaveCommand }
-	>();
+	readonly #publishedOwners = new Map<string, string>();
+	readonly #ownedCacheKeys = new Set<string>();
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
@@ -569,9 +803,9 @@ class Client {
 	readonly #readyListeners = new Set<Listener>();
 	#actorStarted = false;
 	readonly #cacheWork = new CacheWorkQueue();
+	readonly #cacheSaves: CacheSaveScheduler;
 	#outbox: ClientWireFrame[] = [];
 	#outboxConnection?: TransportConnection;
-	#outboxScheduled = false;
 	#connection?: TransportConnection;
 	#connected = false;
 	#session = '';
@@ -620,7 +854,21 @@ class Client {
 			presenter: this.#leader,
 			principalKey: this.#principal,
 			hasCache: options.cache !== undefined,
-			batch: options.batch
+			batch: options.batch,
+			onObserverError: (cause) => this.report(cause)
+		});
+		this.#cacheSaves = new CacheSaveScheduler({
+			cache: options.cache,
+			work: this.#cacheWork,
+			version: this.#version,
+			debounceMs: options.cacheSaveDebounceMs ?? 250,
+			isOwner: (key) => this.#isCacheOwner(key),
+			isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
+			capture: (command) => {
+				const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
+				return record && { record, permit: this.#windows.get(command.subId)?.cachePermit };
+			},
+			onError: (cause) => this.report(cause)
 		});
 		if (this.#leader || options.cache !== undefined) {
 			globalThis.addEventListener?.('pagehide', this.#pageHide);
@@ -631,6 +879,15 @@ class Client {
 		if (this.#leader) {
 			this.#leader.onLine((line) => this.#receive(line));
 			this.#leader.onSend((frame) => this.#physicalSend(frame));
+			this.#leader.onCacheOwner((key, owner) => {
+				const owned = owner === this.#tabId;
+				if (owned) {
+					this.#ownedCacheKeys.add(key);
+				} else {
+					this.#ownedCacheKeys.delete(key);
+				}
+				this.#cacheSaves.setOwned(key, owned);
+			});
 			this.#leader.onTabClose((tab) => {
 				const remove = [...this.#subscriptions.values()].flatMap(({ spec: { subId, gen } }) =>
 					tabOf(subId) === tab ? [{ subId, gen }] : []
@@ -650,19 +907,24 @@ class Client {
 				const wasLeader = previousRole === 'leader' || previousRole === 'standalone';
 				const isLeader = role === 'leader' || role === 'standalone';
 				previousRole = role;
-				if (wasLeader && (!isLeader || term !== this.#term)) {
-					this.#flushPendingSaves(true);
+				if (term !== this.#term || (wasLeader && !isLeader)) {
+					this.#cacheSaves.flushAll(true);
 					this.#flushOutbox();
+				}
+				if (term !== this.#term || !isLeader) {
+					this.#ownedCacheKeys.clear();
 				}
 				if (term !== this.#term || (!isLeader && this.#connection)) {
 					this.#disconnect();
 				}
 				this.#term = term;
 				if (isLeader) {
+					this.#ownedCacheKeys.clear();
+					this.#publishedOwners.clear();
 					this.#open();
-					if (!wasLeader && this.#options.cache !== undefined) {
+					if (!wasLeader) {
 						this.#kernel.queueCacheSaves();
-						this.drain(true);
+						this.drain();
 					}
 				}
 			});
@@ -677,16 +939,16 @@ class Client {
 	}
 
 	readonly #pageHide = (event: PageTransitionEvent) => {
-		this.#flushPendingSaves(true);
-		this.#flushOutbox();
 		if (this.#leader && !event.persisted) {
-			this.dispose();
+			return this.dispose();
 		}
+		this.#cacheSaves.flushAll(true);
+		this.#flushOutbox();
 	};
 
 	readonly #visibilityChange = () => {
 		if (globalThis.document?.visibilityState === 'hidden') {
-			this.#flushPendingSaves(false);
+			this.#cacheSaves.flushAll(false);
 		}
 	};
 
@@ -698,7 +960,7 @@ class Client {
 		globalThis.removeEventListener?.('focus', this.notifyFocus);
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		globalThis.document?.removeEventListener('visibilitychange', this.#visibilityChange);
-		this.#flushPendingSaves(true);
+		this.#cacheSaves.flushAll(true);
 		this.#flushOutbox();
 		this.#disconnect();
 		this.#readLifetime.abort();
@@ -714,6 +976,7 @@ class Client {
 		}
 		this.#actions.clear();
 		this.#cacheKeys.clear();
+		this.#ownedCacheKeys.clear();
 		this.#lensMutations.clear();
 	};
 
@@ -731,7 +994,7 @@ class Client {
 		lastError: this.#lastError
 	});
 	readonly abdicate = () => {
-		this.#flushPendingSaves(true);
+		this.#cacheSaves.flushAll(true);
 		this.#flushOutbox();
 		this.#paused = true;
 		this.#disconnect();
@@ -762,10 +1025,6 @@ class Client {
 		if (!this.#options.batch) {
 			this.#kernel.setBatch(batch);
 		}
-	}
-
-	runBatch(run: () => void): void {
-		this.#kernel.runBatch(run);
 	}
 
 	#open(): void {
@@ -816,7 +1075,6 @@ class Client {
 		this.#session = '';
 		this.#outbox = [];
 		this.#outboxConnection = undefined;
-		this.#outboxScheduled = false;
 		this.#sessionLifetime.abort();
 		clearTimeout(this.#timer);
 		const connection = this.#connection;
@@ -825,6 +1083,7 @@ class Client {
 		this.#kernel.disconnected();
 		this.#remote.close('Sync connection changed.');
 		this.#subscriptions.clear();
+		this.#publishedOwners.clear();
 		this.#relayedReads.clear();
 	}
 
@@ -860,8 +1119,12 @@ class Client {
 					leader.routeServerLine(line, { tabs: ['*'] });
 					return;
 				} else if (frame.t === 'revoked') {
-					if (this.#subscriptions.get(frame.subId)?.spec.gen === frame.gen) {
+					const removed = this.#subscriptions.get(frame.subId);
+					if (removed?.spec.gen === frame.gen) {
 						this.#subscriptions.delete(frame.subId);
+						if (removed.cacheKey) {
+							this.#syncCacheOwners([removed.cacheKey]);
+						}
 					}
 					leader.routeServerLine(line, { tabs: [tabOf(frame.subId)] });
 					return;
@@ -896,51 +1159,53 @@ class Client {
 	}
 
 	#receive(line: string): void {
-		try {
-			const header = /^\s*\{\s*"t"\s*:\s*"([^"]+)"/u.exec(line)?.[1];
-			if (
-				header === 'welcome' ||
-				(header === 'res' && this.#remote.size) ||
-				(header === undefined && line.trimStart().startsWith('{'))
-			) {
-				const decoded = decodeServerFrame(line);
-				if (!decoded.ok) {
-					this.report(decoded.error);
-					return;
-				}
-				const frame = decoded.value;
-				if (frame.t === 'welcome') {
-					if (frame.contractVersion !== this.#version) {
-						this.#lost(syncError('Protocol', 'Server contract version mismatch.'));
+		this.#kernel.transaction(() => {
+			try {
+				const header = /^\s*\{\s*"t"\s*:\s*"([^"]+)"/u.exec(line)?.[1];
+				if (
+					header === 'welcome' ||
+					(header === 'res' && this.#remote.size) ||
+					(header === undefined && line.trimStart().startsWith('{'))
+				) {
+					const decoded = decodeServerFrame(line);
+					if (!decoded.ok) {
+						this.report(decoded.error);
 						return;
 					}
-					const session = stableJson([frame.term, frame.sessionId, frame.sessionGen]);
-					if (this.#session === session) {
-						return;
+					const frame = decoded.value;
+					if (frame.t === 'welcome') {
+						if (frame.contractVersion !== this.#version) {
+							this.#lost(syncError('Protocol', 'Server contract version mismatch.'));
+							return;
+						}
+						const session = stableJson([frame.term, frame.sessionId, frame.sessionGen]);
+						if (this.#session === session) {
+							return;
+						}
+						this.#sessionLifetime.abort();
+						this.#remote.close('Sync session changed.');
+						this.#sessionLifetime = new AbortController();
+						this.#session = session;
+						this.#connected = true;
+						this.#failures = 0;
+						this.#kernel.handleFrame(frame);
+						for (const listener of this.#readyListeners) {
+							listener();
+						}
+					} else if (frame.t === 'res') {
+						this.#remote.push(frame, byteLengthUtf8(line));
+					} else if (this.#connected) {
+						this.#kernel.handleFrame(frame);
 					}
-					this.#sessionLifetime.abort();
-					this.#remote.close('Sync session changed.');
-					this.#sessionLifetime = new AbortController();
-					this.#session = session;
-					this.#connected = true;
-					this.#failures = 0;
-					this.#kernel.handleFrame(frame);
-					for (const listener of this.#readyListeners) {
-						listener();
-					}
-				} else if (frame.t === 'res') {
-					this.#remote.push(frame, byteLengthUtf8(line));
-				} else if (this.#connected) {
-					this.#kernel.handleFrame(frame);
+				} else if (this.#connected && header !== 'res') {
+					this.#kernel.handleLine(line);
 				}
-			} else if (this.#connected && header !== 'res') {
-				this.#kernel.handleLine(line);
+			} catch (cause) {
+				this.report(cause);
+			} finally {
+				this.drain();
 			}
-		} catch (cause) {
-			this.report(cause);
-		} finally {
-			this.drain();
-		}
+		});
 	}
 
 	#send(frame: ClientWireFrame): void {
@@ -949,6 +1214,51 @@ class Client {
 		} else {
 			this.#physicalSend(frame);
 		}
+	}
+
+	#specCacheKey(spec: SubAddSpec): string | undefined {
+		const feed = this.#kernel.contract.feedByName.get(spec.feed)?.feed;
+		if (!feed || feed._kind === 'events') {
+			return undefined;
+		}
+		const scopeKey = `${spec.feed}\0${stableJson(spec.params)}`;
+		const queryKey = stableJson([spec.query ?? null, spec.window?.limit ?? null, spec.window?.after ?? null]);
+		return stableJson([this.#principal, scopeKey, queryKey]);
+	}
+
+	#syncCacheOwners(keys: Iterable<string>): void {
+		if (!this.#leader) {
+			return;
+		}
+		for (const key of new Set(keys)) {
+			let nextOwner: string | undefined;
+			for (const { spec, cacheKey } of this.#subscriptions.values()) {
+				if (cacheKey !== key) {
+					continue;
+				}
+				const tab = tabOf(spec.subId);
+				if (tab === this.#tabId) {
+					nextOwner = this.#tabId;
+					break;
+				}
+				if (nextOwner === undefined || tab < nextOwner) {
+					nextOwner = tab;
+				}
+			}
+			if (this.#publishedOwners.get(key) !== nextOwner) {
+				if (nextOwner === undefined) {
+					this.#publishedOwners.delete(key);
+				} else {
+					this.#publishedOwners.set(key, nextOwner);
+				}
+				this.#leader.publishCacheOwner(key, nextOwner);
+			}
+		}
+	}
+
+	#isCacheOwner(key: string): boolean {
+		const role = this.role();
+		return role === 'leader' || role === 'standalone' || this.#ownedCacheKeys.has(key);
 	}
 
 	#physicalSend(frame: ClientWireFrame): void {
@@ -964,28 +1274,41 @@ class Client {
 			}
 		}
 		if (this.#leader && frame.t === 'sub') {
+			const affected: string[] = [];
 			for (const { subId, gen } of frame.remove ?? []) {
-				if (this.#subscriptions.get(subId)?.spec.gen === gen) {
+				const existing = this.#subscriptions.get(subId);
+				if (existing?.spec.gen === gen) {
 					this.#subscriptions.delete(subId);
+					if (existing.cacheKey) {
+						affected.push(existing.cacheKey);
+					}
 				}
 			}
 			for (const spec of frame.add ?? []) {
-				this.#subscriptions.set(spec.subId, { spec, live: false });
+				const existing = this.#subscriptions.get(spec.subId);
+				if (existing?.cacheKey) {
+					affected.push(existing.cacheKey);
+				}
+				const cacheKey = this.#specCacheKey(spec);
+				this.#subscriptions.set(spec.subId, { spec, cacheKey, live: false });
+				if (cacheKey) {
+					affected.push(cacheKey);
+				}
+			}
+			if (affected.length) {
+				this.#syncCacheOwners(affected);
 			}
 		}
 		if (this.#outboxConnection !== connection) {
 			this.#outbox = [];
 			this.#outboxConnection = connection;
 		}
-		this.#outbox.push(frame);
-		if (!this.#outboxScheduled) {
-			this.#outboxScheduled = true;
+		if (this.#outbox.push(frame) === 1) {
 			queueMicrotask(() => this.#flushOutbox());
 		}
 	}
 
 	#flushOutbox(): void {
-		this.#outboxScheduled = false;
 		const connection = this.#outboxConnection;
 		const frames = this.#outbox;
 		this.#outbox = [];
@@ -993,7 +1316,17 @@ class Client {
 		if (!frames.length || !connection || connection !== this.#connection) {
 			return;
 		}
-		for (const chunk of chunkControlFrames(frames, this.#kernel.maxFrameBytes)) {
+		const chunks = chunkControlFrames(frames, this.#kernel.maxFrameBytes, (subId) => {
+			const error = syncError('Protocol', 'Control frame exceeds its byte limit.');
+			this.report(error);
+			if (subId) {
+				const window = this.#kernel.replica.windowsBySubId.get(subId);
+				if (window) {
+					this.#kernel.setWindowError(window, error);
+				}
+			}
+		});
+		for (const chunk of chunks) {
 			connection
 				.sendControl(chunk)
 				.then((results) => {
@@ -1057,11 +1390,13 @@ class Client {
 					response.error._tag !== 'Unavailable' ||
 					response.error.message !== 'Mutation is still in flight')
 			) {
-				try {
-					this.#kernel.onReceipt(frame.mutationId, response);
-				} finally {
-					this.drain();
-				}
+				this.#kernel.transaction(() => {
+					try {
+						this.#kernel.onReceipt(frame.mutationId, response);
+					} finally {
+						this.drain();
+					}
+				});
 				return;
 			}
 			await new Promise<void>((resolve) => {
@@ -1077,7 +1412,7 @@ class Client {
 		}
 	}
 
-	drain(immediateSave = false): void {
+	drain(): void {
 		if (this.#draining) {
 			return;
 		}
@@ -1105,7 +1440,7 @@ class Client {
 						case 'saveCache': {
 							const key = this.#windows.get(command.subId)?.cacheKey;
 							if (key) {
-								this.#saveCache(key, command, immediateSave);
+								this.#cacheSaves.schedule(key, command);
 							}
 							break;
 						}
@@ -1146,13 +1481,7 @@ class Client {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
-		for (const [key, pending] of this.#saveTimers) {
-			clearTimeout(pending.timer);
-			this.#saveTimers.delete(key);
-			if (pending.scopeKey !== scopeKey) {
-				this.#enqueueSave(key, pending.command);
-			}
-		}
+		this.#cacheSaves.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
 		const keys = [...(this.#cacheKeys.get(scopeKey) ?? [])];
 		const fence = { ...command, principalKey: this.#principal };
 		this.#cacheWork
@@ -1188,106 +1517,6 @@ class Client {
 							}
 						}
 					}
-				}
-			})
-			.catch((cause) => this.report(cause));
-	}
-
-	#shouldSaveCache(): boolean {
-		return (
-			this.#options.cache !== undefined &&
-			(!this.#leader || this.role() === 'leader' || this.role() === 'standalone')
-		);
-	}
-
-	#saveCache(key: string, command: SaveCommand, immediate: boolean): void {
-		if (!this.#shouldSaveCache()) {
-			return;
-		}
-		const debounceMs = this.#options.cacheSaveDebounceMs ?? 250;
-		if (immediate || debounceMs <= 0) {
-			const pending = this.#saveTimers.get(key);
-			if (pending) {
-				clearTimeout(pending.timer);
-				this.#saveTimers.delete(key);
-			}
-			this.#enqueueSave(key, command);
-			return;
-		}
-		// Supersede any queued pre-barrier save before the debounce timer fires.
-		const queued = this.#saves.get(key);
-		if (queued && queued.barrier !== this.#cacheWork.barrier) {
-			this.#saves.delete(key);
-		}
-		const existing = this.#saveTimers.get(key);
-		if (existing) {
-			existing.command = command;
-			return;
-		}
-		const scopeKey = this.#kernel.replica.windowsBySubId.get(command.subId)?.scopeKey ?? '';
-		const timer = setTimeout(() => {
-			const entry = this.#saveTimers.get(key);
-			if (entry) {
-				this.#saveTimers.delete(key);
-				if (this.#shouldSaveCache()) {
-					this.#enqueueSave(key, entry.command);
-				}
-			}
-		}, debounceMs);
-		this.#saveTimers.set(key, { timer, scopeKey, command });
-	}
-
-	#flushPendingSaves(exportNow: boolean): void {
-		if (!this.#saveTimers.size) {
-			return;
-		}
-		for (const [key, entry] of this.#saveTimers) {
-			clearTimeout(entry.timer);
-			this.#saveTimers.delete(key);
-			if (exportNow) {
-				const record = this.#kernel.exportCacheRecord(entry.command.subId, this.#principal, entry.command);
-				if (record) {
-					const permit = this.#windows.get(entry.command.subId)?.cachePermit;
-					this.#enqueueSave(key, entry.command, { record, permit });
-				}
-			} else {
-				this.#enqueueSave(key, entry.command);
-			}
-		}
-	}
-
-	#enqueueSave(
-		key: string,
-		command: SaveCommand,
-		exported?: { readonly record: CachedWindowRecord; readonly permit?: CachePermit }
-	): void {
-		const cache = this.#options.cache;
-		if (!cache) {
-			return;
-		}
-		const pending = this.#saves.get(key);
-		const barrier = this.#cacheWork.barrier;
-		if (pending?.barrier === barrier) {
-			pending.command = command;
-			pending.exported = exported;
-			return;
-		}
-		const batch = { barrier, command, exported };
-		this.#saves.set(key, batch);
-		this.#cacheWork
-			.write(key, async () => {
-				if (this.#saves.get(key) !== batch) {
-					return;
-				}
-				this.#saves.delete(key);
-				const latest = batch.command;
-				const record =
-					batch.exported?.record ?? this.#kernel.exportCacheRecord(latest.subId, this.#principal, latest);
-				if (record) {
-					const permit = batch.exported
-						? batch.exported.permit
-						: this.#windows.get(latest.subId)?.cachePermit;
-					await cache.saveAtomic(key, record, this.#version, permit);
 				}
 			})
 			.catch((cause) => this.report(cause));
@@ -1345,14 +1574,16 @@ class Client {
 		const state = this.#kernel.openWindow({ ...spec, scopeKey, queryKey });
 		this.#opening.delete(owner);
 		this.#windows.set(state.subId, owner);
-		if (record) {
-			this.#kernel.hydrateFromCache(state.subId, record);
-		}
-		owner.install(state);
-		if (!this.#disposed && !owner.disposed) {
-			this.#kernel.registerWindow(state.subId);
-			this.drain();
-		}
+		this.#kernel.transaction(() => {
+			if (record) {
+				this.#kernel.hydrateFromCache(state.subId, record);
+			}
+			owner.install(state);
+			if (!this.#disposed && !owner.disposed) {
+				this.#kernel.registerWindow(state.subId);
+				this.drain();
+			}
+		});
 		return state;
 	}
 
@@ -1366,9 +1597,12 @@ class Client {
 	}
 
 	closeWindow(state: WindowState): void {
+		this.#cacheSaves.captureSub(state.subId);
 		this.#windows.delete(state.subId);
-		this.#kernel.closeWindow(state.subId);
-		this.drain();
+		this.#kernel.transaction(() => {
+			this.#kernel.closeWindow(state.subId);
+			this.drain();
+		});
 	}
 
 	async read(state: WindowState, params: JsonValue, attempt: WindowReadAttempt, signal: AbortSignal): Promise<void> {
@@ -1412,10 +1646,13 @@ class Client {
 		if (attempt.expectedEpoch !== undefined && page.epoch !== attempt.expectedEpoch) {
 			throw syncError('Cancelled', 'Initial snapshot belongs to a different epoch.');
 		}
-		const applied = extend
-			? this.#kernel.applyExtend(subId, gen, page)
-			: this.#kernel.applySnapshot(subId, gen, page, repairGen, !attempt.adopted);
-		this.drain(true);
+		const applied = this.#kernel.transaction(() => {
+			const ok = extend
+				? this.#kernel.applyExtend(subId, gen, page)
+				: this.#kernel.applySnapshot(subId, gen, page, repairGen, attempt.continuation);
+			this.drain();
+			return ok;
+		});
 		if (!applied) {
 			throw syncError('Conflict', 'Snapshot no longer matches the open window.');
 		}
@@ -1450,7 +1687,7 @@ class Client {
 			return undefined;
 		}
 		const decode = (row: JsonValue) => syncValue(this.codec(feed.item).decode(row)) as never;
-		let sort = feed.sort ? this.#sorts.get(feed.name) : undefined;
+		let sort = this.#sorts.get(feed.name);
 		if (feed.sort && !sort) {
 			const feedSort = feed.sort;
 			sort = (row) => feedSort(decode(row));
@@ -1487,77 +1724,79 @@ class Client {
 		try {
 			const missing = new Map<string, JsonObject>();
 			const tracksLens = this.#pickSources.has(feed.name);
-			const mutation = this.#kernel.enqueueMutation({
-				feedName: feed.name,
-				scopeKey: binding.key,
-				actionName: name,
-				params: binding.wire,
-				input: wireValue(wire),
-				mutationId,
-				clientNamespace: this.#namespace,
-				retry: action.retry,
-				isValue: feed._kind === 'value',
-				createdAt: Date.now(),
-				conflictKeys: action.keys?.(params, input as never),
-				keyFn: feed._kind === 'collection' ? (row) => feed.key(decode(row) as never) : undefined,
-				applyFn:
-					action.apply &&
-					((tx, _input, ctx) => {
-						missing.clear();
-						const get = (id: string) => decode(tx.get(id));
-						const put = <Item>(value: Item) => tx.put(wireValue(syncValue(codec.encode(value))));
-						const patch = (id: string, fields: Partial<unknown>) => {
-							const before = tx.get(id);
-							const row = decode(before);
-							if (before === undefined && tracksLens && isJsonObject(fields)) {
-								missing.set(id, { ...missing.get(id), ...fields });
-							} else if (isJsonObject(before) && row instanceof Object) {
-								const patched = Object.assign(
-									Object.create(Object.getPrototypeOf(row)) as Record<string, JsonValue>,
-									row,
-									fields
-								);
-								if (feed._kind === 'collection' && feed.key(patched as never) !== id) {
-									throw syncError('Validation', 'Optimistic patch cannot change a row key.');
-								}
-								const after = wireValue(syncValue(codec.encode(patched)));
-								if (
-									!isJsonObject(after) ||
-									Object.keys(before).some((key) => !Object.hasOwn(after, key))
-								) {
-									throw syncError(
-										'Validation',
-										'Optimistic patch must encode to an object without removing fields.'
+			this.#kernel.transaction(() => {
+				const mutation = this.#kernel.enqueueMutation({
+					feedName: feed.name,
+					scopeKey: binding.key,
+					actionName: name,
+					params: binding.wire,
+					input: wireValue(wire),
+					mutationId,
+					clientNamespace: this.#namespace,
+					retry: action.retry,
+					isValue: feed._kind === 'value',
+					createdAt: Date.now(),
+					conflictKeys: action.keys?.(params, input as never),
+					keyFn: feed._kind === 'collection' ? (row) => feed.key(decode(row) as never) : undefined,
+					applyFn:
+						action.apply &&
+						((tx, _input, ctx) => {
+							missing.clear();
+							const get = (id: string) => decode(tx.get(id));
+							const put = <Item>(value: Item) => tx.put(wireValue(syncValue(codec.encode(value))));
+							const patch = (id: string, fields: Partial<unknown>) => {
+								const before = tx.get(id);
+								const row = decode(before);
+								if (before === undefined && tracksLens && isJsonObject(fields)) {
+									missing.set(id, { ...missing.get(id), ...fields });
+								} else if (isJsonObject(before) && row instanceof Object) {
+									const patched = Object.assign(
+										Object.create(Object.getPrototypeOf(row)) as Record<string, JsonValue>,
+										row,
+										fields
 									);
-								}
-								const patch = Object.fromEntries(
-									Object.entries(after).filter(
-										([key, value]) =>
-											!Object.hasOwn(before, key) || !samePatchField(before[key]!, value)
-									)
-								);
-								if (Object.keys(patch).length) {
-									tx.patch(id, patch);
-								}
-							}
-						};
-						action.apply!(
-							feed._kind === 'value'
-								? {
-										get: () => get(VALUE_KEY),
-										put,
-										patch: (fields: Partial<unknown>) => patch(VALUE_KEY, fields)
+									if (feed._kind === 'collection' && feed.key(patched as never) !== id) {
+										throw syncError('Validation', 'Optimistic patch cannot change a row key.');
 									}
-								: { get, put, patch, remove: (id) => tx.remove(id) },
-							input as never,
-							ctx
-						);
-					})
+									const after = wireValue(syncValue(codec.encode(patched)));
+									if (
+										!isJsonObject(after) ||
+										Object.keys(before).some((key) => !Object.hasOwn(after, key))
+									) {
+										throw syncError(
+											'Validation',
+											'Optimistic patch must encode to an object without removing fields.'
+										);
+									}
+									const patch = Object.fromEntries(
+										Object.entries(after).filter(
+											([key, value]) =>
+												!Object.hasOwn(before, key) || !samePatchField(before[key]!, value)
+										)
+									);
+									if (Object.keys(patch).length) {
+										tx.patch(id, patch);
+									}
+								}
+							};
+							action.apply!(
+								feed._kind === 'value'
+									? {
+											get: () => get(VALUE_KEY),
+											put,
+											patch: (fields: Partial<unknown>) => patch(VALUE_KEY, fields)
+										}
+									: { get, put, patch, remove: (id) => tx.remove(id) },
+								input as never,
+								ctx
+							);
+						})
+				});
+				if (tracksLens) {
+					this.#lensMutations.set(mutationId, { mutation, missing });
+				}
+				this.drain();
 			});
-			if (tracksLens) {
-				this.#lensMutations.set(mutationId, { mutation, missing });
-			}
-			this.drain();
 			const result = await receipt.promise;
 			if (!result.ok) {
 				if (action.error && result.actionError !== undefined) {
@@ -1611,18 +1850,7 @@ class Client {
 	#notifyLenses(): void {
 		this.#lensPatches.clear();
 		this.#lensRevision++;
-		if (!this.#lensListeners.size) {
-			return;
-		}
-		this.runBatch(() => {
-			for (const listener of this.#lensListeners) {
-				try {
-					listener();
-				} catch (cause) {
-					this.report(cause);
-				}
-			}
-		});
+		this.#kernel.enqueueListeners(this.#lensListeners);
 	}
 
 	subscribeLens(listener: Listener): () => void {
@@ -1816,8 +2044,8 @@ interface WindowReadAttempt {
 	readonly gen: number;
 	repairGen: number;
 	readonly extend: boolean;
+	continuation: SnapshotContinuation;
 	expectedEpoch?: string;
-	adopted?: boolean;
 }
 
 interface WindowRead {
@@ -1850,6 +2078,7 @@ class ClientWindow implements EventsHandle {
 	constructor(client: Client, spec: Awaitable<OpenWindowSpec>, events = false, lens?: AnyLensContract) {
 		this.#client = client;
 		this.#lens = lens;
+		handleClients.set(this.dispose, client);
 		this.#ready = Promise.resolve(spec)
 			.then((resolved) => {
 				this.#params = resolved.params;
@@ -1860,7 +2089,7 @@ class ClientWindow implements EventsHandle {
 				client.report(error);
 				if (!this.#disposed && error._tag !== 'Cancelled') {
 					this.#openError = error;
-					this.#notifyView();
+					this.#client.kernel.enqueueListeners(this.#viewListeners);
 				}
 				throw error;
 			});
@@ -1889,17 +2118,17 @@ class ClientWindow implements EventsHandle {
 				this.#notifyView();
 			})
 		);
+		const notify: Listener[] = [];
 		for (const sub of this.#subscriptions) {
 			sub.remove = sub.bind(state);
-		}
-		this.#client.runBatch(() => {
-			for (const sub of this.#subscriptions) {
-				if (sub.initial) {
-					this.#notify(sub.initial);
-				}
+			if (sub.initial) {
+				notify.push(sub.initial);
 			}
-			this.#notifyView();
-		});
+		}
+		for (const listener of this.#viewListeners) {
+			notify.push(listener);
+		}
+		this.#client.kernel.enqueueListeners(notify);
 	}
 
 	subscribe(bind: (state: WindowState) => () => void, initial?: Listener, visibility?: Listener): () => void {
@@ -1923,10 +2152,16 @@ class ClientWindow implements EventsHandle {
 			return;
 		}
 		this.#disposed = true;
-		this.#client.runBatch(() => {
-			this.#notifyVisibility();
-			this.#notifyView();
-		});
+		const notify: Listener[] = [];
+		for (const { visibility } of this.#subscriptions) {
+			if (visibility) {
+				notify.push(visibility);
+			}
+		}
+		for (const listener of this.#viewListeners) {
+			notify.push(listener);
+		}
+		this.#client.kernel.enqueueListeners(notify);
 		for (const cleanup of this.#cleanup) {
 			cleanup();
 		}
@@ -2115,7 +2350,7 @@ class ClientWindow implements EventsHandle {
 				if (repair?.adoptInitial && attempt.repairGen === 0) {
 					attempt.repairGen = repairGen;
 					attempt.expectedEpoch = repair.expectedEpoch;
-					attempt.adopted = true;
+					attempt.continuation = { kind: 'register' };
 				}
 				if (attempt.repairGen === repairGen) {
 					return pending.task.join(signal);
@@ -2123,7 +2358,12 @@ class ClientWindow implements EventsHandle {
 			}
 		}
 		pending?.task.controller.abort();
-		const attempt: WindowReadAttempt = { gen, repairGen, extend };
+		const attempt: WindowReadAttempt = {
+			gen,
+			repairGen,
+			extend,
+			continuation: repair?.continuation ?? { kind: 'register' }
+		};
 		const task: Task<void> = new Task(async (active) => {
 			await Promise.resolve();
 			try {
@@ -2305,7 +2545,6 @@ function windowHandle(
 		subscribeIds: window.subscribeIds,
 		subscribeRow: (id: string, listener: Listener) => subscribe(rowKey(id), row(id), listener)
 	};
-	handleClients.set(window.dispose, client);
 	if (feed._kind === 'lens') {
 		return base;
 	}
@@ -2401,7 +2640,6 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 			...methods,
 			open() {
 				const window = new ClientWindow(client, spec());
-				handleClients.set(window.dispose, client);
 				const value = reader(
 					client,
 					feed.item,
