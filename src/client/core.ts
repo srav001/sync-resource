@@ -694,18 +694,21 @@ function snapshotEnvelope(record: CachedWindowRecord): string {
 
 function canAdvanceDelta(
 	existingPos: CachePosition,
-	existingEnvelope: string,
+	existingEnvelope: string | CachedWindowRecord,
 	incomingPos: CachePosition,
-	incomingEnvelope: string,
+	incomingRecord: CachedWindowRecord,
 	source: SaveSource
 ): boolean {
-	return (
-		source === 'delta' &&
-		existingPos.accessGen === incomingPos.accessGen &&
-		existingPos.epoch === incomingPos.epoch &&
-		incomingPos.checkpoint > existingPos.checkpoint &&
-		existingEnvelope === incomingEnvelope
-	);
+	if (
+		source !== 'delta' ||
+		existingPos.accessGen !== incomingPos.accessGen ||
+		existingPos.epoch !== incomingPos.epoch ||
+		incomingPos.checkpoint <= existingPos.checkpoint
+	) {
+		return false;
+	}
+	const existing = isString(existingEnvelope) ? existingEnvelope : snapshotEnvelope(existingEnvelope);
+	return existing === snapshotEnvelope(incomingRecord);
 }
 
 function shouldSkipPersist(
@@ -1029,7 +1032,7 @@ class CacheSaveScheduler {
 					persisted.position,
 					persisted.envelope,
 					incomingPos,
-					snapshotEnvelope(capture.record),
+					capture.record,
 					entry.command.source
 				)
 			) {
@@ -1129,15 +1132,7 @@ class CacheSaveScheduler {
 					const storedPos = recordPosition(stored);
 					const effectiveStoredPos = this.#deps.effectivePosition?.(key, storedPos) ?? storedPos;
 					if (compareCachePosition(effectiveStoredPos, incomingPos) > 0) {
-						if (
-							canAdvanceDelta(
-								effectiveStoredPos,
-								snapshotEnvelope(stored),
-								incomingPos,
-								snapshotEnvelope(record),
-								latest.source
-							)
-						) {
+						if (canAdvanceDelta(effectiveStoredPos, stored, incomingPos, record, latest.source)) {
 							adoptedSavedAt = effectiveStoredPos.savedAt;
 							record = { ...record, savedAt: adoptedSavedAt };
 							incomingPos = { ...incomingPos, savedAt: adoptedSavedAt };
@@ -1199,13 +1194,7 @@ class CacheSaveScheduler {
 				if (persisted !== undefined) {
 					if (compareCachePosition(persisted.position, incomingPos) > 0) {
 						if (
-							canAdvanceDelta(
-								persisted.position,
-								persisted.envelope,
-								incomingPos,
-								snapshotEnvelope(record),
-								latest.source
-							)
+							canAdvanceDelta(persisted.position, persisted.envelope, incomingPos, record, latest.source)
 						) {
 							adoptedSavedAt = persisted.position.savedAt;
 							record = { ...record, savedAt: adoptedSavedAt };
@@ -2014,14 +2003,14 @@ class Client {
 			return;
 		}
 		const prev = this.#confirmedFreshness.get(key);
+		if (prev !== undefined && prev.epoch === epoch && prev.accessGen === accessGen && prev.savedAt >= savedAt) {
+			return;
+		}
 		const sameBase =
 			prev !== undefined &&
 			prev.epoch === epoch &&
 			prev.accessGen === accessGen &&
 			prev.fromSavedAt === fromSavedAt;
-		if (sameBase && prev.savedAt >= savedAt) {
-			return;
-		}
 		const prevSavedAt = sameBase ? prev.savedAt : undefined;
 		this.#confirmedFreshness.set(key, { epoch, accessGen, fromSavedAt, savedAt });
 		for (const [subId, owner] of this.#windows) {

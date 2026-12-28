@@ -746,14 +746,25 @@ export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStora
 }
 
 const SNAPSHOT_SEQ = Symbol.for('sync-resource.snapshotSeq');
-const fallbackSnapshotSeqs = new WeakMap<object, number>();
+const SNAPSHOT_SEQ_MAP = Symbol.for('sync-resource.snapshotSeqMap');
+
+function getFallbackSnapshotSeqs(): WeakMap<object, number> {
+	const root = globalThis as { [SNAPSHOT_SEQ_MAP]?: WeakMap<object, number> };
+	let map = root[SNAPSHOT_SEQ_MAP];
+	if (!map) {
+		map = new WeakMap<object, number>();
+		root[SNAPSHOT_SEQ_MAP] = map;
+	}
+	return map;
+}
 
 export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?: () => number }): number {
 	if (source.nextSnapshotSeq) {
 		return source.nextSnapshotSeq();
 	}
 	const tagged = source as { [SNAPSHOT_SEQ]?: number };
-	const prev = tagged[SNAPSHOT_SEQ] ?? fallbackSnapshotSeqs.get(source) ?? 0;
+	const fallback = getFallbackSnapshotSeqs();
+	const prev = tagged[SNAPSHOT_SEQ] ?? fallback.get(source) ?? 0;
 	const next = Math.max(prev + 1, Date.now() * 1024);
 	if (SNAPSHOT_SEQ in source) {
 		tagged[SNAPSHOT_SEQ] = next;
@@ -765,7 +776,7 @@ export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?
 			enumerable: false
 		});
 	} else {
-		fallbackSnapshotSeqs.set(source, next);
+		fallback.set(source, next);
 	}
 	return next;
 }

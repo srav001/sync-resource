@@ -8148,6 +8148,13 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				expect(sLog2).toBeGreaterThan(sLog1);
 				expect(customSyncLog.head(principal.tenantId)).toBe(0);
 
+				const frozenSyncLog = Object.freeze({ ...customSyncLog });
+				const kFrozen1 = new skMod1.ServerKernel(c, frozenSyncLog);
+				const kFrozen2 = new skMod2.ServerKernel(c, frozenSyncLog);
+				const sFrozen1 = kFrozen1.nextSnapshotSeq();
+				const sFrozen2 = kFrozen2.nextSnapshotSeq();
+				expect(sFrozen2).toBeGreaterThan(sFrozen1);
+
 				const kTx1 = new skMod1.ServerKernel(c, logMod1.txLog(customTxAdapter));
 				const kTx2 = new skMod2.ServerKernel(c, logMod2.txLog(customTxAdapter));
 				const sTx1 = kTx1.nextSnapshotSeq();
