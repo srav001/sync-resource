@@ -1058,9 +1058,6 @@ class CacheSaveScheduler {
 						}
 						return;
 					}
-					if (!owned && latest.source === 'open' && storedFp === fingerprint) {
-						return;
-					}
 				}
 			} else {
 				const persisted = this.#persisted.get(key);

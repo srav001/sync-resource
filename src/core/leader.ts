@@ -686,7 +686,7 @@ export class TransportLeader {
 							listener(value.key, tab, value.savedAt);
 						}
 					}
-				} else {
+				} else if (value.savedAt === undefined) {
 					for (const listener of this.#cacheOwners) {
 						listener(value.key, value.owner);
 					}

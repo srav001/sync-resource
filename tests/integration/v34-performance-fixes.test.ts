@@ -7216,6 +7216,63 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					server.dispose();
 				}
 			}
+
+			// Part E: Follower cache_owner claim (savedAt > 0) notifies only the leader; sibling followers ignore it until the leader publishes (savedAt === undefined).
+			{
+				const bus = createMemoryMultiTabBus();
+				const leader = new TransportLeader({
+					tabId: 'tab-a',
+					channelName: 'r55-claim-filter',
+					port: bus.createTabPort('tab-a'),
+					locks: bus.locks,
+					staleLeaderTimeoutMs: 6000
+				});
+				const followerB = new TransportLeader({
+					tabId: 'tab-b',
+					channelName: 'r55-claim-filter',
+					port: bus.createTabPort('tab-b'),
+					locks: bus.locks,
+					staleLeaderTimeoutMs: 6000
+				});
+				const followerC = new TransportLeader({
+					tabId: 'tab-c',
+					channelName: 'r55-claim-filter',
+					port: bus.createTabPort('tab-c'),
+					locks: bus.locks,
+					staleLeaderTimeoutMs: 6000
+				});
+				const leaderClaims: Array<{ readonly key: string; readonly tab: string; readonly savedAt: number }> =
+					[];
+				const followerCOwners: Array<{ readonly key: string; readonly owner: string | undefined }> = [];
+				leader.onCacheOwnerClaim((key, tab, savedAt) => leaderClaims.push({ key, tab, savedAt }));
+				followerC.onCacheOwner((key, owner) => followerCOwners.push({ key, owner }));
+				try {
+					leader.start();
+					await expect.poll(() => leader.role === 'leader' && leader.term > 0).toBe(true);
+					followerB.start();
+					followerC.start();
+					await expect
+						.poll(
+							() =>
+								followerB.role === 'follower' &&
+								followerC.role === 'follower' &&
+								followerB.term === leader.term &&
+								followerC.term === leader.term
+						)
+						.toBe(true);
+
+					followerB.claimCacheOwner('k1', 42);
+					await expect.poll(() => leaderClaims).toEqual([{ key: 'k1', tab: 'tab-b', savedAt: 42 }]);
+					expect(followerCOwners).toEqual([]);
+
+					leader.publishCacheOwner('k1', 'tab-b');
+					await expect.poll(() => followerCOwners).toEqual([{ key: 'k1', owner: 'tab-b' }]);
+				} finally {
+					followerC.dispose();
+					followerB.dispose();
+					leader.dispose();
+				}
+			}
 		}, 15_000);
 
 		it('R5.5 #3 (P1): keeps journal-owned snapshotSeq strictly monotonic across fresh ServerKernel restarts and frozen clocks', async () => {
