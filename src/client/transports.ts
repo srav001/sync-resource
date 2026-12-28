@@ -316,17 +316,26 @@ export interface WsOptions extends ResponseLimits {
 	readonly upgradeHello?: boolean;
 }
 
-function wsUpgradeUrl(baseUrl: string, hello: HelloFrame): string {
-	try {
-		const target = new URL(baseUrl);
+function wsUpgradeUrl(baseUrl: string, hello: HelloFrame): { readonly url: string; readonly upgraded: boolean } {
+	const apply = (target: URL) => {
 		for (const [key, value] of Object.entries(hello)) {
 			if (key !== 't' && value !== undefined) {
 				target.searchParams.set(key, String(value));
 			}
 		}
-		return target.toString();
+	};
+	try {
+		const target = new URL(baseUrl);
+		apply(target);
+		return { url: target.toString(), upgraded: true };
 	} catch {
-		return baseUrl;
+		try {
+			const target = new URL(baseUrl, 'http://sync.invalid');
+			apply(target);
+			return { url: `${target.pathname}${target.search}${target.hash}`, upgraded: true };
+		} catch {
+			return { url: baseUrl, upgraded: false };
+		}
 	}
 }
 
@@ -531,7 +540,8 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 		jobStatus: sendRequest,
 		connectStream(hello, handlers) {
 			current?.close();
-			const socket = create(wsUpgradeUrl(url, hello));
+			const target = wsUpgradeUrl(url, hello);
+			const socket = create(target.url);
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
@@ -567,7 +577,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			}
 			const opened = () => {
 				try {
-					if (!welcomed && !options?.upgradeHello) {
+					if (!welcomed && !(options?.upgradeHello && target.upgraded)) {
 						socket.send(encodeWireFrame(hello));
 					}
 					handlers.onOpen();

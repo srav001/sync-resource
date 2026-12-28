@@ -230,6 +230,31 @@ export class ClientKernel {
 		this.#batch = batch;
 	}
 
+	runBatch(run: () => void): void {
+		if (this.#batch) {
+			this.#batch(run);
+		} else {
+			run();
+		}
+	}
+
+	queueCacheSaves(): void {
+		if (!this.options.hasCache) {
+			return;
+		}
+		for (const window of this.replica.windowsBySubId.values()) {
+			if (window.status === 'live' && window.authorized && window.epoch !== undefined) {
+				this.#commands.push({
+					type: 'saveCache',
+					subId: window.subId,
+					gen: window.gen,
+					epoch: window.epoch,
+					accessGen: this.#accessGen(window.scopeKey)
+				});
+			}
+		}
+	}
+
 	drainCommands(): readonly ClientCommand[] {
 		return this.#commands.splice(0).filter((command) => {
 			if (command.type === 'needSnapshot' || command.type === 'saveCache') {
@@ -975,16 +1000,11 @@ export class ClientKernel {
 		if (!listeners.size) {
 			return;
 		}
-		const run = () => {
+		this.runBatch(() => {
 			for (const listener of listeners) {
 				listener();
 			}
-		};
-		if (this.#batch) {
-			this.#batch(run);
-		} else {
-			run();
-		}
+		});
 	}
 
 	#collect(

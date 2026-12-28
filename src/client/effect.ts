@@ -56,45 +56,21 @@ export type {
 	WsOptions
 } from './core.ts';
 
-function runCodec<T>(effect: Effect.Effect<T, Schema.SchemaError>): T | Promise<T> {
-	const fiber = Effect.runFork(effect);
-	const result = fiber.pollUnsafe();
-	if (!result) {
-		return Effect.runPromise(Fiber.join(fiber)).catch((cause) => {
-			throw normalizeSyncError(cause, 'Validation');
-		});
-	}
-	if (Exit.isSuccess(result)) {
-		return result.value;
-	}
-	throw normalizeSyncError(Cause.squash(result.cause), 'Validation');
+function toValidationError(cause: unknown) {
+	return normalizeSyncError(SchemaIssue.isIssue(cause) ? new Schema.SchemaError(cause) : cause, 'Validation');
 }
 
-function syncFirst<In, Out>(
-	runExit: (input: In) => Exit.Exit<Out, Schema.SchemaError>,
-	runEffect: (input: In) => Effect.Effect<Out, Schema.SchemaError>
-): (input: In) => Out | Promise<Out> {
-	let asyncOnly = false;
-	return (input) => {
-		if (asyncOnly) {
-			return runCodec(runEffect(input));
-		}
-		const exit = runExit(input);
-		if (Exit.isSuccess(exit)) {
-			return exit.value;
-		}
-		const squashed = Cause.squash(exit.cause);
-		if (Cause.isAsyncFiberError(squashed)) {
-			asyncOnly = true;
-			return Effect.runPromise(Fiber.join(squashed.fiber as Fiber.Fiber<Out, SchemaIssue.Issue>)).catch(
-				(cause) => {
-					const error = SchemaIssue.isIssue(cause) ? new Schema.SchemaError(cause) : cause;
-					throw normalizeSyncError(error, 'Validation');
-				}
-			);
-		}
-		throw normalizeSyncError(squashed, 'Validation');
-	};
+function fromExit<A>(exit: Exit.Exit<A, Schema.SchemaError>): A | Promise<A> {
+	if (Exit.isSuccess(exit)) {
+		return exit.value;
+	}
+	const squashed = Cause.squash(exit.cause);
+	if (Cause.isAsyncFiberError(squashed)) {
+		return Effect.runPromise(Fiber.join(squashed.fiber as Fiber.Fiber<A, SchemaIssue.Issue>)).catch((cause) => {
+			throw toValidationError(cause);
+		});
+	}
+	throw toValidationError(squashed);
 }
 
 export const effectClientCodecAdapter: CodecAdapter = {
@@ -105,11 +81,9 @@ export const effectClientCodecAdapter: CodecAdapter = {
 		const codec = Schema.toCodecJson(schema as Schema.Codec<Val<S>, Wire<S>>);
 		const decodeExit = Schema.decodeUnknownExit(codec);
 		const encodeExit = Schema.encodeExit(codec);
-		let decodeEffect: ReturnType<typeof Schema.decodeUnknownEffect<typeof codec>> | undefined;
-		let encodeEffect: ReturnType<typeof Schema.encodeEffect<typeof codec>> | undefined;
 		return {
-			decode: syncFirst(decodeExit, (wire) => (decodeEffect ??= Schema.decodeUnknownEffect(codec))(wire)),
-			encode: syncFirst(encodeExit, (value) => (encodeEffect ??= Schema.encodeEffect(codec))(value))
+			decode: (wire) => fromExit(decodeExit(wire)),
+			encode: (value) => fromExit(encodeExit(value))
 		} as RuntimeCodec<Wire<S>, Val<S>>;
 	}
 };

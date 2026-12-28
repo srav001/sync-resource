@@ -1,5 +1,5 @@
 import { Context, Effect, Schema, SchemaIssue, SchemaTransformation } from 'effect';
-import { createEffect, createRoot } from 'solid-js';
+import { batch, createEffect, createRoot } from 'solid-js';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
@@ -7,10 +7,11 @@ import {
 	createMemoryMultiTabBus,
 	httpSseTransport,
 	memoryCacheAdapter,
+	setHandleBatch,
 	wsTransport
 } from '../../src/client/core.ts';
 import type { CacheAdapter, CachedWindowRecord, SyncTransport } from '../../src/client/core.ts';
-import { effectClientCodecAdapter } from '../../src/client/effect.ts';
+import { connectEffect, effectClientCodecAdapter } from '../../src/client/effect.ts';
 import { useValue, useWindow } from '../../src/client/solid.ts';
 import { collection, contract, defineCodec, value } from '../../src/contract/index.ts';
 import { ReplicaStore } from '../../src/core/replica.ts';
@@ -532,6 +533,35 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				await expect.poll(() => valView.value()?.count).toBe(99);
 				expect(windowRuns).toBe(1);
 				expect(valueRuns).toBe(1);
+
+				// connectEffect wrapped handles also resolve to their owning Client via setHandleBatch
+				const effApp = connectEffect(c, {
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					multiTab: false
+				});
+				const effWin = effApp.items({ board: 'b1' }).window();
+				const unsubIds = effWin.subscribeIds(() => {});
+				try {
+					await expect.poll(() => effWin.status()).toBe('live');
+					const batchCalls: number[] = [];
+					setHandleBatch(effWin, (run) => {
+						batchCalls.push(1);
+						batch(run);
+					});
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						for (let i = 0; i < 10; i++) {
+							const row: Row = { id: `r${i}`, score: i, title: `v2-${i}` };
+							rows.set(row.id, row);
+							emit.upsert(row);
+						}
+					});
+					await expect.poll(() => effWin.row('r0')?.title).toBe('v2-0');
+					expect(batchCalls).toHaveLength(1);
+				} finally {
+					unsubIds();
+					effWin.dispose();
+					effApp.$client.dispose();
+				}
 			} finally {
 				disposeRoot();
 				app.$client.dispose();
@@ -1208,6 +1238,293 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			} finally {
 				dupSession.onClose();
 				server.dispose();
+			}
+		});
+
+		it('handles relative WS URLs with upgradeHello: true and absorbs echoed hello racing with sync cancel', async () => {
+			const { c, server } = makeSimpleServer();
+			let capturedRelUrl = '';
+			const relFrames: ClientWireFrame[] = [];
+			const relTransport = wsTransport('/api/sync/ws?token=xyz', {
+				upgradeHello: true,
+				createWebSocket: createTestSocket(server, {
+					useUpgradeHello: true,
+					onUrl: (url) => {
+						capturedRelUrl = url;
+					},
+					onClientFrame: (frame) => relFrames.push(frame)
+				})
+			});
+			const relApp = connect(c, { transport: relTransport, multiTab: false });
+			const relWin = relApp.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => relWin.status()).toBe('live');
+				expect(capturedRelUrl.startsWith('/api/sync/ws?token=xyz&')).toBe(true);
+				expect(readUpgradeHello(capturedRelUrl)).toBeDefined();
+				expect(relFrames.some((f) => f.t === 'hello')).toBe(false);
+			} finally {
+				relWin.dispose();
+				relApp.$client.dispose();
+			}
+
+			// Bug 5: echoed hello followed synchronously in the same tick by req(cancel) must NOT throw Duplicate hello
+			const upgradeHello = readUpgradeHello(
+				`/ws?v=${PROTOCOL_VERSION}&clientId=race&contractVersion=${encodeURIComponent(c.version)}&term=1`
+			)!;
+			const raceSession = server.attachWebSocket({ send() {}, close() {} }, principal, { hello: upgradeHello });
+			try {
+				const pHello = raceSession.onMessage(encodeWireFrame(upgradeHello));
+				const pCancel = raceSession.onMessage(
+					encodeWireFrame({ t: 'req', op: 'cancel', reqId: 'c1', targetReqId: 'missing' })
+				);
+				await expect(Promise.all([pHello, pCancel])).resolves.toBeDefined();
+			} finally {
+				raceSession.onClose();
+				server.dispose();
+			}
+		});
+	});
+
+	describe('Round 1 review bug regressions (Bugs 1-3)', () => {
+		it('Bug 1: flushes debounced IDB saves on multiTab pagehide before leader step-down and persists on follower promotion', async () => {
+			const winTarget = new EventTarget();
+			const origAdd = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+			const origRemove = Object.getOwnPropertyDescriptor(globalThis, 'removeEventListener');
+			Object.defineProperty(globalThis, 'addEventListener', {
+				configurable: true,
+				value: winTarget.addEventListener.bind(winTarget)
+			});
+			Object.defineProperty(globalThis, 'removeEventListener', {
+				configurable: true,
+				value: winTarget.removeEventListener.bind(winTarget)
+			});
+			const { c, log, server, publish } = makeSimpleServer();
+			const makeCache = () => {
+				const inner = memoryCacheAdapter();
+				let writes = 0;
+				let lastAt = -1;
+				const cache: CacheAdapter = {
+					load: (k) => inner.load(k),
+					saveAtomic: async (k, v, ver, p) => {
+						writes++;
+						lastAt = v.checkpoint;
+						return inner.saveAtomic(k, v, ver, p);
+					},
+					delete: (k) => inner.delete(k),
+					clearAll: () => inner.clearAll()
+				};
+				return { cache, writes: () => writes, lastAt: () => lastAt };
+			};
+			const bus = createMemoryMultiTabBus();
+			const leaderCache = makeCache();
+			const followerCache = makeCache();
+			const leader = connect(c, {
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: leaderCache.cache,
+				cacheSaveDebounceMs: 5000,
+				multiTab: { port: bus.createTabPort('leader'), locks: bus.locks }
+			});
+			// Restore globalThis before creating follower so pagehide targets only the leader tab
+			if (origAdd) {
+				Object.defineProperty(globalThis, 'addEventListener', origAdd);
+			} else {
+				Reflect.deleteProperty(globalThis, 'addEventListener');
+			}
+			const follower = connect(c, {
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache: followerCache.cache,
+				cacheSaveDebounceMs: 30,
+				multiTab: { port: bus.createTabPort('follower'), locks: bus.locks }
+			});
+			const lw = leader.items({ board: 'b1' }).window();
+			const fw = follower.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => lw.status()).toBe('live');
+				await expect.poll(() => fw.status()).toBe('live');
+				await expect.poll(() => leaderCache.writes()).toBe(1);
+
+				await publish({ id: 'r1', score: 10, title: 'before-pagehide' });
+				await expect.poll(() => fw.row('r1')?.title).toBe('before-pagehide');
+				expect(leaderCache.writes()).toBe(1);
+				expect(followerCache.writes()).toBe(0);
+
+				// Dispatch pagehide (persisted: true -> TransportLeader abdicates without disposing client)
+				const pageHideEvent = new Event('pagehide') as PageTransitionEvent;
+				Object.defineProperty(pageHideEvent, 'persisted', { value: true });
+				winTarget.dispatchEvent(pageHideEvent);
+
+				// Leader MUST flush its debounced save despite stepping down on pagehide
+				await expect.poll(() => leaderCache.writes()).toBe(2);
+				expect(leaderCache.lastAt()).toBe(log.head(principal.tenantId));
+
+				// Promoted follower MUST also persist its already-live relayed checkpoint upon becoming leader
+				await expect.poll(() => follower.$client.role()).toBe('leader');
+				await expect.poll(() => followerCache.writes()).toBeGreaterThanOrEqual(1);
+				expect(followerCache.lastAt()).toBe(log.head(principal.tenantId));
+			} finally {
+				lw.dispose();
+				fw.dispose();
+				leader.$client.dispose();
+				follower.$client.dispose();
+				server.dispose();
+				if (origAdd) {
+					Object.defineProperty(globalThis, 'addEventListener', origAdd);
+				} else {
+					Reflect.deleteProperty(globalThis, 'addEventListener');
+				}
+				if (origRemove) {
+					Object.defineProperty(globalThis, 'removeEventListener', origRemove);
+				} else {
+					Reflect.deleteProperty(globalThis, 'removeEventListener');
+				}
+			}
+		});
+
+		it('Bug 2: coalescing a newer live delta onto a queued exported save writes the newer checkpoint, not stale v2', async () => {
+			const winTarget = new EventTarget();
+			const origAdd = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+			const origRemove = Object.getOwnPropertyDescriptor(globalThis, 'removeEventListener');
+			Object.defineProperty(globalThis, 'addEventListener', {
+				configurable: true,
+				value: winTarget.addEventListener.bind(winTarget)
+			});
+			Object.defineProperty(globalThis, 'removeEventListener', {
+				configurable: true,
+				value: winTarget.removeEventListener.bind(winTarget)
+			});
+			const { c, log, server, publish } = makeSimpleServer();
+			const inner = memoryCacheAdapter();
+			let releaseFirstWrite!: () => void;
+			const firstWriteGate = new Promise<void>((r) => {
+				releaseFirstWrite = r;
+			});
+			let writeCount = 0;
+			let lastSavedTitle: string | undefined;
+			const cache: CacheAdapter = {
+				load: (k) => inner.load(k),
+				saveAtomic: async (k, v, ver, p) => {
+					writeCount++;
+					if (writeCount === 1) {
+						await firstWriteGate;
+					}
+					lastSavedTitle = (v.rows['r1']?.row as Row | undefined)?.title;
+					return inner.saveAtomic(k, v, ver, p);
+				},
+				delete: (k) => inner.delete(k),
+				clearAll: () => inner.clearAll()
+			};
+			const app = connect(c, {
+				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+				cache,
+				cacheSaveDebounceMs: 5000,
+				multiTab: false
+			});
+			const win = app.items({ board: 'b1' }).window();
+			try {
+				await expect.poll(() => win.status()).toBe('live');
+				await expect.poll(() => writeCount).toBe(1);
+
+				// Delta v2 arrives -> queued in #saveTimers, then flushed with exportNow=true via pagehide(persisted:true)
+				await publish({ id: 'r1', score: 2, title: 'v2' });
+				await expect.poll(() => win.row('r1')?.title).toBe('v2');
+				const pageHideEvent = new Event('pagehide') as PageTransitionEvent;
+				Object.defineProperty(pageHideEvent, 'persisted', { value: true });
+				winTarget.dispatchEvent(pageHideEvent);
+
+				// Delta v3 arrives while write #1 is still holding the key queue -> immediate refresh/save coalesces onto pending batch
+				await publish({ id: 'r1', score: 3, title: 'v3' });
+				await expect.poll(() => win.row('r1')?.title).toBe('v3');
+				await win.refresh();
+
+				releaseFirstWrite();
+				await expect.poll(() => lastSavedTitle).toBe('v3');
+				expect(log.head(principal.tenantId)).toBeGreaterThanOrEqual(2);
+			} finally {
+				releaseFirstWrite();
+				win.dispose();
+				app.$client.dispose();
+				server.dispose();
+				if (origAdd) {
+					Object.defineProperty(globalThis, 'addEventListener', origAdd);
+				} else {
+					Reflect.deleteProperty(globalThis, 'addEventListener');
+				}
+				if (origRemove) {
+					Object.defineProperty(globalThis, 'removeEventListener', origRemove);
+				} else {
+					Reflect.deleteProperty(globalThis, 'removeEventListener');
+				}
+			}
+		});
+
+		it('Bug 3: coalesced control array never exceeds maxFrameBytes including outer [] wrapper (no HTTP 413)', async () => {
+			const sentChunks: ClientWireFrame[][] = [];
+			let onLine!: (line: string) => void;
+			// Pick an exact tight maxFrameBytes so 2 merged sub(add) items would hit maxBytes-1..maxBytes if [] wasn't reserved
+			const sampleSub = {
+				t: 'sub' as const,
+				add: [{ subId: 'tab-1:1', gen: 1, feed: 'items', params: { board: 'b-0' } }]
+			};
+			const singleBytes = new TextEncoder().encode(JSON.stringify(sampleSub)).byteLength;
+			const mergedTwoBytes = new TextEncoder().encode(
+				JSON.stringify({ t: 'sub', add: [sampleSub.add[0], { ...sampleSub.add[0], subId: 'tab-1:2' }] })
+			).byteLength;
+			// Set maxFrameBytes = mergedTwoBytes + 1 (fits mergedTwo alone, does NOT fit `[mergedTwo]` which needs +2!)
+			const tightLimit = Math.max(singleBytes + 2, mergedTwoBytes + 1);
+			const transport: SyncTransport = {
+				kind: 'httpSse',
+				connectStream(hello, handlers) {
+					onLine = handlers.onLine;
+					queueMicrotask(() => {
+						handlers.onOpen();
+						onLine(
+							encodeWireFrame({
+								t: 'welcome',
+								v: PROTOCOL_VERSION,
+								contractVersion: hello.contractVersion,
+								sessionId: 's1',
+								term: hello.term,
+								sessionGen: hello.sessionGen ?? 1,
+								maxFrameBytes: tightLimit,
+								heartbeatMs: 30000,
+								defaultCredit: 64
+							})
+						);
+					});
+					return {
+						async sendControl(frames) {
+							sentChunks.push([...frames]);
+							return [];
+						},
+						close() {}
+					};
+				},
+				async snapshot() {
+					return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
+				},
+				async action() {
+					return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
+				},
+				async jobStatus() {
+					return { t: 'res', reqId: 'x', ok: false, error: syncError('Unavailable', 'unused').toWire() };
+				}
+			};
+			const { c } = makeSimpleServer();
+			const app = connect(c, { transport, tabId: 'tab-1', multiTab: false });
+			try {
+				await expect.poll(() => app.$client.isConnected()).toBe(true);
+				const w1 = app.items({ board: 'b-0' }).window();
+				const w2 = app.items({ board: 'b-0' }).window();
+				await expect
+					.poll(() => sentChunks.flat().flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : [])).length)
+					.toBe(2);
+				for (const chunk of sentChunks) {
+					expect(new TextEncoder().encode(JSON.stringify(chunk)).byteLength).toBeLessThanOrEqual(tightLimit);
+				}
+				w1.dispose();
+				w2.dispose();
+			} finally {
+				app.$client.dispose();
 			}
 		});
 	});

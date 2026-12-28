@@ -626,10 +626,8 @@ export class ReplicaStore {
 
 	#prune(replica: ScopeReplica, c: Changes): void {
 		const retained = new Set<string>();
-		let oldest = Infinity;
 		for (const window of replica.windows.values()) {
 			if (window.status !== 'revoked') {
-				oldest = Math.min(oldest, window.at);
 				for (const key of window.ids) {
 					retained.add(key);
 				}
@@ -646,15 +644,7 @@ export class ReplicaStore {
 		if (!retained.has(VALUE_KEY)) {
 			this.#commit(replica, VALUE_KEY, null, c);
 		}
-		for (const [key, tombstone] of replica.tombstones) {
-			if (
-				(!retained.has(key) || (key === VALUE_KEY && replica.valueRow === undefined)) &&
-				oldest >= tombstone.at
-			) {
-				replica.tombstones.delete(key);
-				replica.prunedThrough = Math.max(replica.prunedThrough, tombstone.at);
-			}
-		}
+		this.#pruneTombstones(replica);
 	}
 
 	#pruneTombstones(replica: ScopeReplica): void {

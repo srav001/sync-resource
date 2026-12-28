@@ -1,4 +1,4 @@
-# Sync Resource 3.3.0 usage
+# Sync Resource 3.4.0 usage
 
 Share a contract between the server and client. Keep authentication, authorization, database access, and job
 execution on the server. The client opens typed handles, installs snapshots, and applies ordered changes. The server

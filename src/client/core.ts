@@ -393,59 +393,85 @@ function relayable(frame: ClientWireFrame): frame is Extract<ClientWireFrame, { 
 	return frame.t === 'req' || frame.t === 'sub' || frame.t === 'ack' || frame.t === 'credit';
 }
 
-function mergeControlFrame(
-	previous: ClientWireFrame,
+interface CoalescedControl {
+	frame: ClientWireFrame;
+	bytes: number;
+	subIds?: Set<string>;
+}
+
+const MERGE_OVERHEAD = { ack: 20, credit: 23, subAdd: 18, subRemove: 21 } as const;
+
+function tryMergeControl(
+	entry: CoalescedControl,
 	next: ClientWireFrame,
-	maxBytes: number
-): ClientWireFrame | undefined {
-	let merged: ClientWireFrame | undefined;
+	nextBytes: number,
+	maxItemBytes: number
+): boolean {
+	const previous = entry.frame;
 	if (previous.t === 'ack' && next.t === 'ack') {
-		merged = { t: 'ack', items: [...previous.items, ...next.items] };
+		const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.ack;
+		if (mergedBytes <= maxItemBytes) {
+			entry.frame = { t: 'ack', items: [...previous.items, ...next.items] };
+			entry.bytes = mergedBytes;
+			return true;
+		}
 	} else if (previous.t === 'credit' && next.t === 'credit') {
-		merged = { t: 'credit', items: [...previous.items, ...next.items] };
+		const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.credit;
+		if (mergedBytes <= maxItemBytes) {
+			entry.frame = { t: 'credit', items: [...previous.items, ...next.items] };
+			entry.bytes = mergedBytes;
+			return true;
+		}
 	} else if (previous.t === 'sub' && next.t === 'sub') {
-		const prevAdd = previous.add;
-		const nextAdd = next.add;
-		const prevRemove = previous.remove;
-		const nextRemove = next.remove;
-		if (prevAdd?.length && nextAdd?.length && !prevRemove?.length && !nextRemove?.length) {
-			const seen = new Set(prevAdd.map(({ subId }) => subId));
-			if (!nextAdd.some(({ subId }) => seen.has(subId))) {
-				merged = { t: 'sub', add: [...prevAdd, ...nextAdd] };
+		if (previous.add?.length && next.add?.length && !previous.remove?.length && !next.remove?.length) {
+			const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.subAdd;
+			if (mergedBytes <= maxItemBytes) {
+				const seen = (entry.subIds ??= new Set(previous.add.map(({ subId }) => subId)));
+				if (!next.add.some(({ subId }) => seen.has(subId))) {
+					for (const { subId } of next.add) {
+						seen.add(subId);
+					}
+					entry.frame = { t: 'sub', add: [...previous.add, ...next.add] };
+					entry.bytes = mergedBytes;
+					return true;
+				}
 			}
-		} else if (prevRemove?.length && nextRemove?.length && !prevAdd?.length && !nextAdd?.length) {
-			merged = { t: 'sub', remove: [...prevRemove, ...nextRemove] };
+		} else if (previous.remove?.length && next.remove?.length && !previous.add?.length && !next.add?.length) {
+			const mergedBytes = entry.bytes + nextBytes - MERGE_OVERHEAD.subRemove;
+			if (mergedBytes <= maxItemBytes) {
+				entry.frame = { t: 'sub', remove: [...previous.remove, ...next.remove] };
+				entry.bytes = mergedBytes;
+				return true;
+			}
 		}
 	}
-	return merged && byteLengthUtf8(encodeWireFrame(merged)) <= maxBytes ? merged : undefined;
+	return false;
 }
 
 function chunkControlFrames(
 	frames: readonly ClientWireFrame[],
 	maxBytes: number
 ): readonly (readonly ClientWireFrame[])[] {
-	const coalesced: ClientWireFrame[] = [];
+	const maxItemBytes = Math.max(1, maxBytes - 2);
+	const coalesced: CoalescedControl[] = [];
 	for (const frame of frames) {
+		const frameBytes = byteLengthUtf8(encodeWireFrame(frame));
 		const last = coalesced.at(-1);
-		const merged = last ? mergeControlFrame(last, frame, maxBytes) : undefined;
-		if (merged) {
-			coalesced[coalesced.length - 1] = merged;
-		} else {
-			coalesced.push(frame);
+		if (!last || !tryMergeControl(last, frame, frameBytes, maxItemBytes)) {
+			coalesced.push({ frame, bytes: frameBytes });
 		}
 	}
 	const chunks: ClientWireFrame[][] = [];
 	let current: ClientWireFrame[] = [];
 	let bytes = 2;
-	for (const frame of coalesced) {
-		const frameBytes = byteLengthUtf8(encodeWireFrame(frame));
-		const nextBytes = bytes + frameBytes + Number(current.length > 0);
+	for (const entry of coalesced) {
+		const nextBytes = bytes + entry.bytes + Number(current.length > 0);
 		if (current.length > 0 && nextBytes > maxBytes) {
 			chunks.push(current);
-			current = [frame];
-			bytes = 2 + frameBytes;
+			current = [entry.frame];
+			bytes = 2 + entry.bytes;
 		} else {
-			current.push(frame);
+			current.push(entry.frame);
 			bytes = nextBytes;
 		}
 	}
@@ -522,7 +548,14 @@ class Client {
 	readonly #jobs = new Map<string, Task<unknown>>();
 	readonly #relayedReads = new Set<string>();
 	readonly #subscriptions = new Map<string, { readonly spec: SubAddSpec; live: boolean }>();
-	readonly #saves = new Map<string, { readonly barrier: Promise<void>; command: SaveCommand }>();
+	readonly #saves = new Map<
+		string,
+		{
+			readonly barrier: Promise<void>;
+			command: SaveCommand;
+			exported?: { readonly record: CachedWindowRecord; readonly permit?: CachePermit };
+		}
+	>();
 	readonly #saveTimers = new Map<
 		string,
 		{ readonly timer: ReturnType<typeof setTimeout>; readonly scopeKey: string; command: SaveCommand }
@@ -536,7 +569,6 @@ class Client {
 	readonly #readyListeners = new Set<Listener>();
 	#actorStarted = false;
 	readonly #cacheWork = new CacheWorkQueue();
-	#batch?: (run: () => void) => void;
 	#outbox: ClientWireFrame[] = [];
 	#outboxConnection?: TransportConnection;
 	#outboxScheduled = false;
@@ -583,7 +615,6 @@ class Client {
 		if (multi && port) {
 			this.#leader = new TransportLeader({ ...multi, tabId: this.#tabId, channelName, port, locks });
 		}
-		this.#batch = options.batch;
 		this.#kernel = new ClientKernel(contract, {
 			tabId: this.#tabId,
 			presenter: this.#leader,
@@ -591,6 +622,12 @@ class Client {
 			hasCache: options.cache !== undefined,
 			batch: options.batch
 		});
+		if (this.#leader || options.cache !== undefined) {
+			globalThis.addEventListener?.('pagehide', this.#pageHide);
+		}
+		if (options.cache !== undefined) {
+			globalThis.document?.addEventListener('visibilitychange', this.#visibilityChange);
+		}
 		if (this.#leader) {
 			this.#leader.onLine((line) => this.#receive(line));
 			this.#leader.onSend((frame) => this.#physicalSend(frame));
@@ -608,30 +645,34 @@ class Client {
 				}
 				this.#flushOutbox();
 			});
+			let previousRole: LeaderRole = this.#leader.role;
 			this.#leader.onRoleChange((role, term) => {
-				if (term !== this.#term || (role !== 'leader' && role !== 'standalone' && this.#connection)) {
+				const wasLeader = previousRole === 'leader' || previousRole === 'standalone';
+				const isLeader = role === 'leader' || role === 'standalone';
+				previousRole = role;
+				if (wasLeader && (!isLeader || term !== this.#term)) {
+					this.#flushPendingSaves(true);
+					this.#flushOutbox();
+				}
+				if (term !== this.#term || (!isLeader && this.#connection)) {
 					this.#disconnect();
 				}
 				this.#term = term;
-				if (role === 'leader' || role === 'standalone') {
+				if (isLeader) {
 					this.#open();
+					if (!wasLeader && this.#options.cache !== undefined) {
+						this.#kernel.queueCacheSaves();
+						this.drain(true);
+					}
 				}
 			});
 			this.#leader.start();
-		} else {
-			this.#open();
-		}
-		if (this.#leader) {
 			globalThis.addEventListener?.('focus', this.notifyFocus);
 			if (globalThis.document?.hasFocus()) {
 				this.notifyFocus();
 			}
-		}
-		if (this.#leader || options.cache !== undefined) {
-			globalThis.addEventListener?.('pagehide', this.#pageHide);
-		}
-		if (options.cache !== undefined) {
-			globalThis.document?.addEventListener('visibilitychange', this.#visibilityChange);
+		} else {
+			this.#open();
 		}
 	}
 
@@ -719,17 +760,12 @@ class Client {
 
 	setBatch(batch: (run: () => void) => void): void {
 		if (!this.#options.batch) {
-			this.#batch = batch;
 			this.#kernel.setBatch(batch);
 		}
 	}
 
 	runBatch(run: () => void): void {
-		if (this.#batch) {
-			this.#batch(run);
-		} else {
-			run();
-		}
+		this.#kernel.runBatch(run);
 	}
 
 	#open(): void {
@@ -1178,6 +1214,7 @@ class Client {
 			this.#enqueueSave(key, command);
 			return;
 		}
+		// Supersede any queued pre-barrier save before the debounce timer fires.
 		const queued = this.#saves.get(key);
 		if (queued && queued.barrier !== this.#cacheWork.barrier) {
 			this.#saves.delete(key);
@@ -1207,9 +1244,6 @@ class Client {
 		for (const [key, entry] of this.#saveTimers) {
 			clearTimeout(entry.timer);
 			this.#saveTimers.delete(key);
-			if (!this.#shouldSaveCache()) {
-				continue;
-			}
 			if (exportNow) {
 				const record = this.#kernel.exportCacheRecord(entry.command.subId, this.#principal, entry.command);
 				if (record) {
@@ -1233,11 +1267,12 @@ class Client {
 		}
 		const pending = this.#saves.get(key);
 		const barrier = this.#cacheWork.barrier;
-		if (!exported && pending?.barrier === barrier) {
+		if (pending?.barrier === barrier) {
 			pending.command = command;
+			pending.exported = exported;
 			return;
 		}
-		const batch = { barrier, command };
+		const batch = { barrier, command, exported };
 		this.#saves.set(key, batch);
 		this.#cacheWork
 			.write(key, async () => {
@@ -1247,9 +1282,11 @@ class Client {
 				this.#saves.delete(key);
 				const latest = batch.command;
 				const record =
-					exported?.record ?? this.#kernel.exportCacheRecord(latest.subId, this.#principal, latest);
+					batch.exported?.record ?? this.#kernel.exportCacheRecord(latest.subId, this.#principal, latest);
 				if (record) {
-					const permit = exported ? exported.permit : this.#windows.get(latest.subId)?.cachePermit;
+					const permit = batch.exported
+						? batch.exported.permit
+						: this.#windows.get(latest.subId)?.cachePermit;
 					await cache.saveAtomic(key, record, this.#version, permit);
 				}
 			})

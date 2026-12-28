@@ -968,17 +968,12 @@ export function websocketDriver(
 			}
 			lifecycle.ensureOpen();
 			if (frame.t === 'hello') {
-				if (pendingUpgradeHello && sameHello(pendingUpgradeHello, frame)) {
-					pendingUpgradeHello = undefined;
-					return;
-				}
 				if (router.connections.has(connId)) {
 					throw protocol('Duplicate hello');
 				}
 				send(kernel.handleHello(connId, principal, frame, sink));
 				return;
 			}
-			pendingUpgradeHello = undefined;
 			kernel.validateTerm(connId);
 			switch (frame.t) {
 				case 'sub':
@@ -998,11 +993,6 @@ export function websocketDriver(
 				case 'ping':
 					send({ t: 'pong', ts: frame.ts });
 					break;
-				case 'req':
-					if (frame.op === 'cancel') {
-						pending.get(frame.targetReqId)?.abort();
-					}
-					break;
 				case 'pong':
 					break;
 			}
@@ -1020,13 +1010,14 @@ export function websocketDriver(
 						raw,
 						router.connections.get(connId)?.maxFrameBytes ?? kernel.limits.maxFrameBytes
 					);
-					if (frame.t === 'req' && frame.op === 'cancel' && router.connections.has(connId)) {
+					if (pendingUpgradeHello) {
+						const echoed = frame.t === 'hello' && sameHello(pendingUpgradeHello, frame);
 						pendingUpgradeHello = undefined;
-						kernel.validateTerm(connId);
-						pending.get(frame.targetReqId)?.abort();
-						return;
+						if (echoed) {
+							return;
+						}
 					}
-					if (frame.t === 'req' && frame.op !== 'cancel') {
+					if (frame.t === 'req') {
 						if (helloTask) {
 							if (backlog >= 64) {
 								throw syncError('RateLimited', 'Too many pending WebSocket messages');
@@ -1038,10 +1029,15 @@ export function websocketDriver(
 								backlog--;
 							}
 						}
-						if (!lifetime.signal.aborted) {
-							pendingUpgradeHello = undefined;
-							await dispatch(frame);
+						if (lifetime.signal.aborted) {
+							return;
 						}
+						if (frame.op === 'cancel') {
+							kernel.validateTerm(connId);
+							pending.get(frame.targetReqId)?.abort();
+							return;
+						}
+						await dispatch(frame);
 					} else {
 						if (backlog >= 64) {
 							throw syncError('RateLimited', 'Too many pending WebSocket messages');
