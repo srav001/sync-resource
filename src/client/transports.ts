@@ -313,6 +313,21 @@ export interface ClientWebSocketLike extends Pick<
 export interface WsOptions extends ResponseLimits {
 	readonly createWebSocket?: (url: string) => ClientWebSocketLike;
 	readonly requestTimeoutMs?: number;
+	readonly upgradeHello?: boolean;
+}
+
+function wsUpgradeUrl(baseUrl: string, hello: HelloFrame): string {
+	try {
+		const target = new URL(baseUrl);
+		for (const [key, value] of Object.entries(hello)) {
+			if (key !== 't' && value !== undefined) {
+				target.searchParams.set(key, String(value));
+			}
+		}
+		return target.toString();
+	} catch {
+		return baseUrl;
+	}
 }
 
 function itemCount(data: JsonValue): number {
@@ -516,7 +531,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 		jobStatus: sendRequest,
 		connectStream(hello, handlers) {
 			current?.close();
-			const socket = create(url);
+			const socket = create(wsUpgradeUrl(url, hello));
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
@@ -552,7 +567,9 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			}
 			const opened = () => {
 				try {
-					socket.send(encodeWireFrame(hello));
+					if (!welcomed && !options?.upgradeHello) {
+						socket.send(encodeWireFrame(hello));
+					}
 					handlers.onOpen();
 				} catch (cause) {
 					end(normalizeSyncError(cause).message);
@@ -603,15 +620,24 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			socket.addEventListener('error', failed);
 			socket.addEventListener('close', disconnected);
 			return {
-				async sendControl(frames) {
-					await handshake;
-					if (closed) {
-						throw syncError('Transport', 'WebSocket is not connected.');
+				sendControl(frames) {
+					const flush = () => {
+						if (closed) {
+							throw syncError('Transport', 'WebSocket is not connected.');
+						}
+						for (const frame of frames) {
+							sendFrame(frame);
+						}
+						return [] as readonly ServerWireFrame[];
+					};
+					if (welcomed) {
+						try {
+							return Promise.resolve(flush());
+						} catch (cause) {
+							return Promise.reject(cause);
+						}
 					}
-					for (const frame of frames) {
-						sendFrame(frame);
-					}
-					return [];
+					return handshake.then(flush);
 				},
 				close
 			};

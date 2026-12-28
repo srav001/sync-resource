@@ -766,6 +766,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		) {
 			return false;
 		}
+		this.#consumeSnapshotGrant(conn.tenantId, sub.scopeKey, epoch, at);
 		sub.epoch = epoch;
 		sub.sentSeq = at;
 		sub.state = 'catching_up';

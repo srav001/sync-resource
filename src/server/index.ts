@@ -115,7 +115,14 @@ export type {
 	SnapshotRow,
 	SubApplication
 } from '../core/server-kernel.ts';
-export { createSyncHttpHandler, createWsSink, handleNodeSseRequest, sendChunkedSnapshot } from './http.ts';
+export {
+	createSyncHttpHandler,
+	createWsSink,
+	handleNodeSseRequest,
+	readHello,
+	readUpgradeHello,
+	sendChunkedSnapshot
+} from './http.ts';
 export type { SnapshotChunkOptions, SyncHttpDriver, SyncHttpOptions, WebSocketLike } from './http.ts';
 export { MAX_SAFE_LOG_SEQ, REVISION_STRIDE } from '../core/log.ts';
 export { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
@@ -266,6 +273,7 @@ export interface ServeOptions<Feeds extends Record<string, AnyFeed>> extends Syn
 
 export interface WebSocketSessionOptions {
 	readonly connId?: string;
+	readonly hello?: HelloFrame;
 	readonly beforeControlReply?: (frame: SubFrame | Extract<ClientWireFrame, { readonly t: 'ack' }>) => Promise<void>;
 }
 

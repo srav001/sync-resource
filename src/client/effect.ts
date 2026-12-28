@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Fiber, Queue, Schema, Stream } from 'effect';
+import { Cause, Effect, Exit, Fiber, Queue, Schema, SchemaIssue, Stream } from 'effect';
 import type { Scope } from 'effect';
 
 import { standardCodecAdapter } from '../contract/index.ts';
@@ -70,17 +70,46 @@ function runCodec<T>(effect: Effect.Effect<T, Schema.SchemaError>): T | Promise<
 	throw normalizeSyncError(Cause.squash(result.cause), 'Validation');
 }
 
+function syncFirst<In, Out>(
+	runExit: (input: In) => Exit.Exit<Out, Schema.SchemaError>,
+	runEffect: (input: In) => Effect.Effect<Out, Schema.SchemaError>
+): (input: In) => Out | Promise<Out> {
+	let asyncOnly = false;
+	return (input) => {
+		if (asyncOnly) {
+			return runCodec(runEffect(input));
+		}
+		const exit = runExit(input);
+		if (Exit.isSuccess(exit)) {
+			return exit.value;
+		}
+		const squashed = Cause.squash(exit.cause);
+		if (Cause.isAsyncFiberError(squashed)) {
+			asyncOnly = true;
+			return Effect.runPromise(Fiber.join(squashed.fiber as Fiber.Fiber<Out, SchemaIssue.Issue>)).catch(
+				(cause) => {
+					const error = SchemaIssue.isIssue(cause) ? new Schema.SchemaError(cause) : cause;
+					throw normalizeSyncError(error, 'Validation');
+				}
+			);
+		}
+		throw normalizeSyncError(squashed, 'Validation');
+	};
+}
+
 export const effectClientCodecAdapter: CodecAdapter = {
 	compile<S>(schema: S): RuntimeCodec<Wire<S>, Val<S>> {
 		if (!Schema.isSchema(schema)) {
 			return standardCodecAdapter.compile(schema);
 		}
 		const codec = Schema.toCodecJson(schema as Schema.Codec<Val<S>, Wire<S>>);
-		const decode = Schema.decodeUnknownEffect(codec);
-		const encode = Schema.encodeEffect(codec);
+		const decodeExit = Schema.decodeUnknownExit(codec);
+		const encodeExit = Schema.encodeExit(codec);
+		let decodeEffect: ReturnType<typeof Schema.decodeUnknownEffect<typeof codec>> | undefined;
+		let encodeEffect: ReturnType<typeof Schema.encodeEffect<typeof codec>> | undefined;
 		return {
-			decode: (wire) => runCodec(decode(wire)),
-			encode: (value) => runCodec(encode(value))
+			decode: syncFirst(decodeExit, (wire) => (decodeEffect ??= Schema.decodeUnknownEffect(codec))(wire)),
+			encode: syncFirst(encodeExit, (value) => (encodeEffect ??= Schema.encodeEffect(codec))(value))
 		} as RuntimeCodec<Wire<S>, Val<S>>;
 	}
 };

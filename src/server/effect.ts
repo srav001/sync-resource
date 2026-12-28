@@ -52,7 +52,9 @@ import {
 	orderedSubscriptions,
 	queryFields,
 	readBody,
+	readHello,
 	readLimit,
+	readUpgradeHello,
 	requestError,
 	requestId,
 	responseJson,
@@ -67,8 +69,12 @@ import type {
 	LensSnapshot,
 	CommitTarget,
 	FeedEmitter,
-	ResetScopeTarget
+	ResetScopeTarget,
+	WebSocketSession,
+	WebSocketSessionOptions
 } from './index.ts';
+
+export { readHello, readUpgradeHello };
 import type { NodeSseResponseLike } from './node-sse.ts';
 import {
 	commitPlan,
@@ -259,12 +265,9 @@ export interface EffectSyncServer<Feeds extends Record<string, AnyFeed>> {
 	) => { readonly connId: string; readonly welcome: WelcomeFrame };
 	readonly attachWebSocket: (
 		ws: WebSocketLike,
-		principal: PrincipalContext
-	) => {
-		readonly onMessage: (raw: string) => Promise<void>;
-		readonly onClose: () => void;
-		readonly connId: string;
-	};
+		principal: PrincipalContext,
+		options?: WebSocketSessionOptions
+	) => WebSocketSession;
 	readonly commit: <K extends StateFeedKeys<Feeds>>(
 		feed: K,
 		target: CommitTarget<FeedParams<Feeds[K]>>,
@@ -466,7 +469,12 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		revoked: readonly string[] = []
 	) {
 		const plan = subscriptionPlan(kernel, lifecycle.ensureOpen, subscriptions, connId, frame);
-		const resolved = yield* Effect.forEach(plan.add, (sub) => resolution(principal, sub, revoked));
+		const resolved =
+			plan.add.length <= 1
+				? plan.add.length === 1
+					? [yield* resolution(principal, plan.add[0]!, revoked)]
+					: []
+				: yield* Effect.forEach(plan.add, (sub) => resolution(principal, sub, revoked), { concurrency: 16 });
 		return plan.apply(resolved);
 	});
 

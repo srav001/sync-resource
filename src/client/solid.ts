@@ -3,6 +3,7 @@ import type { Accessor } from 'solid-js';
 
 import type { AnyCollectionContract, Val } from '../contract/index.ts';
 import type { SyncError } from '../shared/index.ts';
+import { setHandleBatch } from './core.ts';
 import type {
 	EventsHandle,
 	LensWindowHandle,
@@ -18,7 +19,7 @@ type Subscribe = (listener: () => void) => () => void;
 
 function observe<T>(read: () => T, subscribe: Subscribe): Accessor<T> {
 	const [get, set] = createSignal(read());
-	onCleanup(subscribe(() => batch(() => set(() => read()))));
+	onCleanup(subscribe(() => set(() => read())));
 	return get;
 }
 
@@ -52,6 +53,7 @@ export function useWindow<Item, Meta, Att extends Attachments>(
 	open: () => LensWindowHandle<Item> | WindowHandle<Item, Meta, Att>
 ) {
 	const handle = open();
+	setHandleBatch(handle, batch);
 	const collection = 'meta' in handle ? handle : undefined;
 	onCleanup(() => handle.dispose());
 	const view = observe(
@@ -96,6 +98,7 @@ export function useWindow<Item, Meta, Att extends Attachments>(
 
 export function useValue<Item>(open: () => ValueHandle<Item>) {
 	const handle = open();
+	setHandleBatch(handle, batch);
 	onCleanup(() => handle.dispose());
 	const view = observe(
 		() => ({

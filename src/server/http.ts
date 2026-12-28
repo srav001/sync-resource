@@ -229,6 +229,44 @@ export function readHello(url: URL, headers: Headers): HelloFrame {
 
 type NodeHeaders = Headers | Readonly<Record<string, string | readonly string[] | undefined>>;
 
+function toHeaders(headers?: NodeHeaders): Headers {
+	if (!headers) {
+		return new Headers();
+	}
+	if (headers instanceof Headers) {
+		return headers;
+	}
+	return new Headers(
+		Object.entries(headers).flatMap(([key, value]) =>
+			value === undefined ? [] : [[key, [value].flat().join(', ')]]
+		)
+	);
+}
+
+export function readUpgradeHello(reqUrl: string | URL, headers?: NodeHeaders): HelloFrame | undefined {
+	const url = reqUrl instanceof URL ? reqUrl : new URL(reqUrl, 'http://localhost');
+	const resolved = toHeaders(headers);
+	const hasParams =
+		url.searchParams.has('clientId') ||
+		url.searchParams.has('contractVersion') ||
+		url.searchParams.has('term') ||
+		resolved.has('x-sync-client-id') ||
+		resolved.has('x-sync-contract-version') ||
+		resolved.has('x-sync-term');
+	return hasParams ? readHello(url, resolved) : undefined;
+}
+
+function sameHello(left: HelloFrame, right: HelloFrame): boolean {
+	return (
+		left.v === right.v &&
+		left.clientId === right.clientId &&
+		left.contractVersion === right.contractVersion &&
+		left.term === right.term &&
+		(left.sessionGen ?? 1) === (right.sessionGen ?? 1) &&
+		left.maxFrameBytes === right.maxFrameBytes
+	);
+}
+
 export function handleNodeSseRequest<T>(
 	server: { readonly handleNodeSse: (res: NodeSseResponseLike, principal: PrincipalContext, hello: HelloFrame) => T },
 	reqUrl: string | URL,
@@ -236,20 +274,7 @@ export function handleNodeSseRequest<T>(
 	res: NodeSseResponseLike,
 	principal: PrincipalContext
 ): T {
-	return server.handleNodeSse(
-		res,
-		principal,
-		readHello(
-			new URL(reqUrl, 'http://localhost'),
-			headers instanceof Headers
-				? headers
-				: new Headers(
-						Object.entries(headers).flatMap(([key, value]) =>
-							value === undefined ? [] : [[key, [value].flat().join(', ')]]
-						)
-					)
-		)
-	);
+	return server.handleNodeSse(res, principal, readHello(new URL(reqUrl, 'http://localhost'), toHeaders(headers)));
 }
 
 function parseJson(raw: string): JsonValue {
@@ -807,7 +832,7 @@ export function websocketDriver(
 	limits?: DriverLimits
 ) {
 	const { router } = kernel;
-	const readCap = limits?.maxConcurrentWsReads ?? 8;
+	const readCap = limits?.maxConcurrentWsReads ?? 32;
 	if (!integer(readCap, 0)) {
 		throw new RangeError('Invalid concurrent WebSocket read limit');
 	}
@@ -817,6 +842,8 @@ export function websocketDriver(
 		const lifetime = new AbortController();
 		const pending = new Map<string, AbortController>();
 		let controls = Promise.resolve();
+		let helloTask: Promise<void> | undefined;
+		let pendingUpgradeHello = session?.hello;
 		let backlog = 0;
 		let reads = 0;
 		function onClose() {
@@ -834,6 +861,14 @@ export function websocketDriver(
 		const close = () => sink.close();
 		lifecycle.sockets.add(close);
 		const send = (frame: ServerWireFrame) => sendFrame(kernel, connId, frame);
+		if (pendingUpgradeHello) {
+			try {
+				send(kernel.handleHello(connId, principal, pendingUpgradeHello, sink));
+			} catch (cause) {
+				sink.close();
+				throw cause;
+			}
+		}
 		async function dispatch(frame: RequestFrame) {
 			const conn = kernel.validateTerm(connId);
 			if (pending.has(frame.reqId)) {
@@ -933,12 +968,17 @@ export function websocketDriver(
 			}
 			lifecycle.ensureOpen();
 			if (frame.t === 'hello') {
+				if (pendingUpgradeHello && sameHello(pendingUpgradeHello, frame)) {
+					pendingUpgradeHello = undefined;
+					return;
+				}
 				if (router.connections.has(connId)) {
 					throw protocol('Duplicate hello');
 				}
 				send(kernel.handleHello(connId, principal, frame, sink));
 				return;
 			}
+			pendingUpgradeHello = undefined;
 			kernel.validateTerm(connId);
 			switch (frame.t) {
 				case 'sub':
@@ -980,17 +1020,26 @@ export function websocketDriver(
 						raw,
 						router.connections.get(connId)?.maxFrameBytes ?? kernel.limits.maxFrameBytes
 					);
+					if (frame.t === 'req' && frame.op === 'cancel' && router.connections.has(connId)) {
+						pendingUpgradeHello = undefined;
+						kernel.validateTerm(connId);
+						pending.get(frame.targetReqId)?.abort();
+						return;
+					}
 					if (frame.t === 'req' && frame.op !== 'cancel') {
-						if (backlog >= 64) {
-							throw syncError('RateLimited', 'Too many pending WebSocket messages');
-						}
-						backlog++;
-						try {
-							await controls;
-						} finally {
-							backlog--;
+						if (helloTask) {
+							if (backlog >= 64) {
+								throw syncError('RateLimited', 'Too many pending WebSocket messages');
+							}
+							backlog++;
+							try {
+								await helloTask;
+							} finally {
+								backlog--;
+							}
 						}
 						if (!lifetime.signal.aborted) {
+							pendingUpgradeHello = undefined;
 							await dispatch(frame);
 						}
 					} else {
@@ -1003,7 +1052,16 @@ export function websocketDriver(
 							.finally(() => {
 								backlog--;
 							});
-						controls = task.catch(() => undefined);
+						const settled = task.catch(() => undefined);
+						controls = settled;
+						if (frame.t === 'hello') {
+							const tracked = settled.finally(() => {
+								if (helloTask === tracked) {
+									helloTask = undefined;
+								}
+							});
+							helloTask = tracked;
+						}
 						await task;
 					}
 				} catch (cause) {

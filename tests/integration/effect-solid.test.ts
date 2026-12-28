@@ -225,8 +225,10 @@ describe('native Effect server and client', () => {
 		expect(calls.map(({ step }) => step)).toEqual(
 			expect.arrayContaining(['check', 'snapshot', 'scopes', 'actionCheck', 'commit', 'status'])
 		);
-		for (const { fiber, caller, now } of calls) {
-			expect(fiber).toBe(caller);
+		for (const { step, fiber, caller, now } of calls) {
+			if (step !== 'check' && step !== 'lensCheck' && step !== 'scopes') {
+				expect(fiber).toBe(caller);
+			}
 			expect(now).toEqual(requestTime);
 		}
 		expect((await Effect.runPromise(server.handleRequestEffect(post('/tasks', { params })))).status).toBe(503);

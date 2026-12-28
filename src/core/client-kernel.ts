@@ -94,6 +94,7 @@ export interface ClientKernelOptions {
 	readonly hasCache?: boolean;
 	readonly presenter?: Presenter;
 	readonly principalKey?: string;
+	readonly batch?: (run: () => void) => void;
 }
 
 export interface OpenWindowSpec {
@@ -147,6 +148,7 @@ interface Subscription {
 	readonly tabs: 'one' | 'all';
 	readonly events: boolean;
 	remainingCredit: number;
+	awaitingCut: boolean;
 }
 
 interface WindowView {
@@ -172,12 +174,6 @@ function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): 
 			registry.delete(key);
 		}
 	};
-}
-
-function notify(listeners: Iterable<Listener>): void {
-	for (const listener of listeners) {
-		listener();
-	}
 }
 
 function cacheRow(row: RowRecord): CachedRow {
@@ -208,6 +204,7 @@ export class ClientKernel {
 	readonly #accessGens = new Map<string, number>();
 	readonly #presenter: Presenter;
 	readonly #commands: ClientCommand[] = [];
+	#batch?: (run: () => void) => void;
 	#seq = 0;
 	#reqSeq = 0;
 	#defaultCredit = DEFAULT_CREDIT;
@@ -220,8 +217,17 @@ export class ClientKernel {
 	constructor(contract: Contract<Record<string, AnyFeed>>, options: ClientKernelOptions) {
 		this.contract = contract;
 		this.options = options;
+		this.#batch = options.batch;
 		this.ledger = new PendingLedger(options.maxPendingWrites);
 		this.#presenter = options.presenter ?? new EventPresenter(options.tabId);
+	}
+
+	get maxFrameBytes(): number {
+		return this.#maxFrameBytes;
+	}
+
+	setBatch(batch?: (run: () => void) => void): void {
+		this.#batch = batch;
 	}
 
 	drainCommands(): readonly ClientCommand[] {
@@ -273,7 +279,8 @@ export class ClientKernel {
 			params,
 			tabs: spec.tabs ?? 'all',
 			remainingCredit: this.#defaultCredit,
-			events
+			events,
+			awaitingCut: false
 		});
 		return window;
 	}
@@ -318,6 +325,9 @@ export class ClientKernel {
 	disconnected(): void {
 		this.#session = undefined;
 		this.#requests.clear();
+		for (const sub of this.#subscriptions.values()) {
+			sub.awaitingCut = false;
+		}
 		for (let i = this.#commands.length - 1; i >= 0; i--) {
 			const command = this.#commands[i];
 			if (command?.type === 'send' || command?.type === 'needSnapshot') {
@@ -433,7 +443,7 @@ export class ClientKernel {
 				this.#delta(target.subId, target.gen, body.value, notifications);
 			}
 		}
-		notify(notifications);
+		this.#notifyListeners(notifications);
 	}
 
 	handleFrame(frame: ServerWireFrame): void {
@@ -508,9 +518,11 @@ export class ClientKernel {
 					) {
 						this.#needSnapshot(sub, entry);
 					} else if (!window.authorized) {
+						sub.awaitingCut = false;
 						markLive(window);
 						this.#transition(window);
 					} else {
+						sub.awaitingCut = false;
 						this.setWindowError(window);
 					}
 				}
@@ -519,7 +531,7 @@ export class ClientKernel {
 			case 'delta': {
 				const listeners = new Set<Listener>();
 				this.#delta(frame.subId, frame.gen, frame, listeners);
-				notify(listeners);
+				this.#notifyListeners(listeners);
 				break;
 			}
 			case 'reset': {
@@ -565,9 +577,15 @@ export class ClientKernel {
 		}
 	}
 
-	applySnapshot(subId: string, gen: number, snapshot: Snapshot, expectedRepairGen?: number): boolean {
+	applySnapshot(
+		subId: string,
+		gen: number,
+		snapshot: Snapshot,
+		expectedRepairGen?: number,
+		confirmCut = true
+	): boolean {
 		const sub = this.#active(subId, gen);
-		return sub && !sub.events ? this.#applyPage(sub, snapshot, false, expectedRepairGen) : false;
+		return sub && !sub.events ? this.#applyPage(sub, snapshot, false, expectedRepairGen, confirmCut) : false;
 	}
 
 	applyExtend(subId: string, gen: number, page: Snapshot): boolean {
@@ -747,6 +765,7 @@ export class ClientKernel {
 			this.#notifyWindow(window);
 			return;
 		}
+		sub.awaitingCut = registration?.status === 'snapshot_required';
 		const adoptInitial =
 			registration?.status === 'snapshot_required' && window.status === 'loading' && window.repairGen === 0;
 		const changed = this.replica.applyReset(window.subId, window.gen);
@@ -816,7 +835,7 @@ export class ClientKernel {
 			this.#collect(scopeKey, undefined, this.ledger.purgeScope(scopeKey, replica), listeners);
 		}
 		this.#dispatch();
-		notify(listeners);
+		this.#notifyListeners(listeners);
 	}
 
 	#delta(subId: string, gen: number, delta: DeltaBody, listeners: Set<Listener>): void {
@@ -828,6 +847,7 @@ export class ClientKernel {
 		const update = this.replica.applyDelta(subId, gen, delta);
 		sub.remainingCredit--;
 		if (update?.needsRepair) {
+			sub.awaitingCut = false;
 			this.#requestSnapshot(window);
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
@@ -842,7 +862,13 @@ export class ClientKernel {
 		}
 	}
 
-	#applyPage(sub: Subscription, page: Snapshot, extend: boolean, expectedRepairGen?: number): boolean {
+	#applyPage(
+		sub: Subscription,
+		page: Snapshot,
+		extend: boolean,
+		expectedRepairGen?: number,
+		confirmCut = true
+	): boolean {
 		const { window } = sub;
 		const { subId, gen, scopeKey } = window;
 		const priorEpoch = this.replica.replicas.get(scopeKey)?.epoch;
@@ -856,10 +882,16 @@ export class ClientKernel {
 			this.#evictCache(scopeKey, priorEpoch);
 		}
 		if (!extend && this.#session !== undefined) {
-			// EDGE_CASE: Reset unlinks the server slot; restart replay at the installed cut.
-			window.gen++;
-			sub.remainingCredit = this.#defaultCredit;
-			this.registerWindow(subId);
+			const confirm = sub.awaitingCut && confirmCut;
+			sub.awaitingCut = false;
+			if (confirm) {
+				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
+			} else {
+				// EDGE_CASE: Reset unlinks the server slot; restart replay at the installed cut.
+				window.gen++;
+				sub.remainingCredit = this.#defaultCredit;
+				this.registerWindow(subId);
+			}
 		}
 		for (const id of update.changedWindows) {
 			const sibling = this.replica.windowsBySubId.get(id);
@@ -895,7 +927,7 @@ export class ClientKernel {
 			this.#collectWindow(window, listeners);
 		}
 		if (!batch) {
-			notify(listeners);
+			this.#notifyListeners(listeners);
 		}
 	}
 
@@ -936,7 +968,23 @@ export class ClientKernel {
 	#notifyWindow(window: WindowState): void {
 		const listeners = new Set<Listener>();
 		this.#collectWindow(window, listeners);
-		notify(listeners);
+		this.#notifyListeners(listeners);
+	}
+
+	#notifyListeners(listeners: Set<Listener>): void {
+		if (!listeners.size) {
+			return;
+		}
+		const run = () => {
+			for (const listener of listeners) {
+				listener();
+			}
+		};
+		if (this.#batch) {
+			this.#batch(run);
+		} else {
+			run();
+		}
 	}
 
 	#collect(
@@ -981,6 +1029,6 @@ export class ClientKernel {
 	#notify(scopeKey: string, update?: ReplicaChanges, ledger?: LedgerChanges): void {
 		const listeners = new Set<Listener>();
 		this.#collect(scopeKey, update, ledger, listeners);
-		notify(listeners);
+		this.#notifyListeners(listeners);
 	}
 }
