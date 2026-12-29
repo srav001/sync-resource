@@ -127,6 +127,16 @@ export const VALUE_KEY = '$value';
 
 const windowMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
 
+export function hasFullWindowCoverage(window: Pick<WindowState, 'isValue' | 'next' | 'range' | 'bound'>): boolean {
+	return (
+		window.isValue ||
+		(window.next === 'end' &&
+			window.range.from === undefined &&
+			window.range.to === undefined &&
+			window.bound === undefined)
+	);
+}
+
 export function windowMembers(ids: readonly string[]): ReadonlySet<string> {
 	let members = windowMembership.get(ids);
 	if (!members) {
@@ -603,8 +613,7 @@ export class ReplicaStore {
 			return c;
 		}
 		const config = feedConfig ?? window.config ?? {};
-		const bounded = window.range.from !== undefined || window.range.to !== undefined || window.bound !== undefined;
-		const trackRemovals = !replica.isValue && (bounded || window.limit !== undefined);
+		const partial = !hasFullWindowCoverage(window);
 		const tombstones = replica.tombstones;
 		const staged = new Map<string, RowRecord | null>();
 		const removals = new Map<string, number>();
@@ -628,7 +637,7 @@ export class ReplicaStore {
 			const tombstone = removals.get(key) ?? tombstones.get(key)?.rev ?? -Infinity;
 			if (op.op === 'remove') {
 				const hadKey = (ids ?? windowMembers(window.ids)).has(key);
-				if (trackRemovals) {
+				if (partial) {
 					const removed = (window.removedRevs ??= new Map());
 					const prevRev = removed.get(key);
 					if (prevRev !== undefined) {
@@ -658,7 +667,7 @@ export class ReplicaStore {
 				if (belongs || current) {
 					staged.set(key, row);
 				}
-				if (!replica.isValue && !belongs && bounded) {
+				if (partial && !belongs) {
 					window.ignoredDeltaAt = delta.throughInclusive;
 				}
 				if (!replica.isValue && (belongs || current)) {
@@ -675,7 +684,7 @@ export class ReplicaStore {
 				}
 			} else {
 				const hadKey = replica.isValue || (ids ?? windowMembers(window.ids)).has(key);
-				if (!replica.isValue && bounded && !hadKey) {
+				if (partial && !hadKey) {
 					window.ignoredDeltaAt = delta.throughInclusive;
 				}
 				if (!current && !hadKey) {
@@ -1028,36 +1037,37 @@ export class ReplicaStore {
 			>;
 		}
 	): CachedWindowAdvanceResult {
-		if (
-			window.at <= base.checkpoint ||
-			window.pageAt > base.checkpoint ||
-			(window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint)
-		) {
+		if (window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint) {
 			return { status: 'skip' };
 		}
-		if ((window.removedOverflowAt ?? 0) > base.checkpoint) {
+		const fullCoverage = hasFullWindowCoverage(window);
+		if (!fullCoverage && (window.removedOverflowAt ?? 0) > base.checkpoint) {
 			return { status: 'overflow' };
 		}
 		const config = window.config ?? {};
-		const baseTarget = { query: window.query, range: base.range };
+		const baseRange =
+			base.range.to === undefined && base.bound !== undefined ? { ...base.range, to: base.bound } : base.range;
+		const baseTarget = { query: window.query, range: baseRange };
 		const merged = new Map<string, RowRecord>();
-		for (const key of base.ids) {
-			if (!Object.hasOwn(base.rows, key)) {
-				return { status: 'skip' };
-			}
-			const stored = base.rows[key]!;
-			const live = replica.rows.get(key);
-			const baseRow: RowRecord = { ...stored, key };
-			if (live) {
-				const chosen = live.rev >= stored.rev ? live : baseRow;
-				if (this.#fits(baseTarget, chosen, config, true)) {
-					merged.set(key, chosen);
+		if (!fullCoverage) {
+			for (const key of base.ids) {
+				if (!Object.hasOwn(base.rows, key)) {
+					return { status: 'skip' };
 				}
-			} else if (
-				Math.max(replica.tombstones.get(key)?.rev ?? -Infinity, window.removedRevs?.get(key) ?? -Infinity) <
-				stored.rev
-			) {
-				merged.set(key, baseRow);
+				const stored = base.rows[key]!;
+				const live = replica.rows.get(key);
+				const baseRow: RowRecord = { ...stored, key };
+				if (live) {
+					const chosen = live.rev >= stored.rev ? live : baseRow;
+					if (this.#fits(baseTarget, chosen, config, true)) {
+						merged.set(key, chosen);
+					}
+				} else if (
+					Math.max(replica.tombstones.get(key)?.rev ?? -Infinity, window.removedRevs?.get(key) ?? -Infinity) <
+					stored.rev
+				) {
+					merged.set(key, baseRow);
+				}
 			}
 		}
 		for (const key of window.ids) {

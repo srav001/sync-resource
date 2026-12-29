@@ -32,6 +32,7 @@ import {
 	authoritativeRow,
 	createWindow,
 	flattenRow,
+	hasFullWindowCoverage,
 	markLive,
 	ReplicaStore,
 	sameIds,
@@ -840,12 +841,7 @@ export class ClientKernel {
 			attachedRefs: new Map([...window.attachedRefs].map(([kind, refs]) => [kind, new Set(refs)])),
 			removedRevs: window.removedRevs && new Map(window.removedRevs)
 		};
-		const unbounded =
-			window.isValue ||
-			(window.limit === undefined &&
-				window.range.from === undefined &&
-				window.range.to === undefined &&
-				window.bound === undefined);
+		const fullCoverage = hasFullWindowCoverage(window);
 		const pick = <V>(map: ReadonlyMap<string, V>, keys: Iterable<string>): Map<string, V> => {
 			const out = new Map<string, V>();
 			for (const k of keys) {
@@ -865,8 +861,8 @@ export class ClientKernel {
 		}
 		const snapReplica = {
 			isValue: replica.isValue,
-			rows: unbounded ? pick(replica.rows, window.ids) : new Map(replica.rows),
-			tombstones: unbounded ? new Map() : new Map(replica.tombstones),
+			rows: fullCoverage ? pick(replica.rows, window.ids) : new Map(replica.rows),
+			tombstones: fullCoverage ? new Map() : new Map(replica.tombstones),
 			valueRow: replica.valueRow,
 			attached
 		};

@@ -713,9 +713,7 @@ interface CapturedSave {
 	readonly advance?: CacheRecordAdvancer;
 }
 
-type QueuedSavePayload =
-	| { readonly mode: 'lazy' }
-	| { readonly mode: 'captured'; readonly capture: CapturedSave; readonly fingerprint: string };
+type QueuedSavePayload = { readonly mode: 'lazy' } | { readonly mode: 'captured'; readonly capture: CapturedSave };
 
 interface PendingDelta {
 	readonly command: ScheduledSaveCommand;
@@ -727,6 +725,7 @@ interface PendingDelta {
 interface ActiveCacheWrite {
 	readonly command: ScheduledSaveCommand;
 	position: CachePosition;
+	phase: 'preparing' | 'committing';
 	advance?: CacheRecordAdvancer;
 	pendingDelta?: PendingDelta;
 }
@@ -771,6 +770,7 @@ interface CacheSchedulerDeps {
 	readonly captureAdvancer: (command: SaveCommand) => CacheRecordAdvancer | undefined;
 	readonly advanceRecord: (command: SaveCommand, base: CachedWindowRecord) => CacheAdvanceResult;
 	readonly onRemovalOverflow?: (command: SaveCommand) => void;
+	readonly onPersisted?: (key: string, savedAt: number, snapshot: boolean) => void;
 	readonly onPersistedSnapshot?: (key: string, savedAt: number) => void;
 	readonly onError: (cause: unknown) => void;
 }
@@ -956,6 +956,9 @@ class CacheSaveScheduler {
 	}
 
 	#captureActive(active: ActiveCacheWrite, subId?: string): void {
+		if (active.phase === 'committing') {
+			return;
+		}
 		if (
 			(subId === undefined || active.command.subId === subId) &&
 			active.command.source === 'delta' &&
@@ -977,15 +980,36 @@ class CacheSaveScheduler {
 		return undefined;
 	}
 
+	activeSavedAt(): readonly (readonly [string, number, boolean])[] {
+		const out: [string, number, boolean][] = [];
+		for (const key of this.#activeWrites.keys()) {
+			const entry = this.#entries.get(key);
+			const active = this.#inFlight.get(key);
+			if (entry?.state === 'queued' && entry.payload.mode === 'captured') {
+				const savedAt = entry.payload.capture.record.savedAt;
+				if (savedAt !== undefined) {
+					out.push([key, savedAt, entry.command.source !== 'delta']);
+				}
+			} else if (active) {
+				out.push([key, active.position.savedAt, active.command.source !== 'delta']);
+			}
+		}
+		return out;
+	}
+
+	clearPersisted(keys: Iterable<string>): void {
+		for (const key of keys) {
+			this.#persisted.delete(key);
+		}
+	}
+
 	prepareEviction(
 		scopeKey: string,
 		accessGen: number,
 		retiredEpoch: string | undefined,
 		keys: Iterable<string>
 	): void {
-		for (const key of keys) {
-			this.#persisted.delete(key);
-		}
+		this.clearPersisted(keys);
 		for (const [key, entry] of this.#entries) {
 			if (
 				entry.command.scopeKey === scopeKey &&
@@ -1121,6 +1145,7 @@ class CacheSaveScheduler {
 		}
 		if (touched) {
 			this.#recordPersisted(key, { ...existingPos, savedAt: incomingPos.savedAt }, existingFp);
+			this.#deps.onPersisted?.(key, incomingPos.savedAt, true);
 		}
 	}
 
@@ -1138,13 +1163,12 @@ class CacheSaveScheduler {
 			return;
 		}
 		const capture = this.#deps.capture(entry.command, true);
-		const fingerprint = capture ? safeRecordFingerprint(capture.record, this.#deps.onError) : undefined;
-		if (!capture || fingerprint === undefined) {
+		if (!capture) {
 			this.#entries.delete(key);
 			this.#cleanupIfUntracked(key);
 			return;
 		}
-		const payload: QueuedSavePayload = { mode: 'captured', capture, fingerprint };
+		const payload: QueuedSavePayload = { mode: 'captured', capture };
 		if (entry.state === 'queued') {
 			entry.payload = payload;
 		} else {
@@ -1192,10 +1216,10 @@ class CacheSaveScheduler {
 			}
 			let record = resolved.record;
 			let incomingPos = recordPosition(record);
-			let fingerprint = queued.payload.mode === 'captured' ? queued.payload.fingerprint : undefined;
 			const active: ActiveCacheWrite = {
 				command: latest,
 				position: incomingPos,
+				phase: 'preparing',
 				pendingDelta: queued.pendingDelta
 			};
 			this.#inFlight.set(key, active);
@@ -1256,17 +1280,15 @@ class CacheSaveScheduler {
 					}
 					record = advanced;
 					incomingPos = active.position = recordPosition(record);
-					fingerprint = undefined;
 					advancedExisting = true;
 				} else if (active.pendingDelta && this.#deps.isCurrent(active.pendingDelta.command)) {
 					const advanced = this.#advanceWith(active.pendingDelta, record, resolved.permit);
 					if (advanced) {
 						record = advanced;
 						incomingPos = active.position = recordPosition(record);
-						fingerprint = undefined;
 					}
 				}
-				fingerprint ??= safeRecordFingerprint(record, this.#deps.onError);
+				const fingerprint = safeRecordFingerprint(record, this.#deps.onError);
 				if (fingerprint === undefined) {
 					return;
 				}
@@ -1291,6 +1313,7 @@ class CacheSaveScheduler {
 					) {
 						if (existingFp !== undefined) {
 							if (existingFp === fingerprint && incomingPos.savedAt > existingPos.savedAt) {
+								active.phase = 'committing';
 								await this.#touchFreshness(
 									key,
 									record.scopeKey,
@@ -1307,9 +1330,11 @@ class CacheSaveScheduler {
 						return;
 					}
 				}
+				active.phase = 'committing';
 				const accepted = await this.#deps.cache.saveAtomic(key, record, this.#deps.version, resolved.permit);
 				if (accepted) {
 					this.#recordPersisted(key, incomingPos, fingerprint);
+					this.#deps.onPersisted?.(key, incomingPos.savedAt, latest.source !== 'delta');
 					if (
 						!advancedExisting &&
 						(latest.source === 'refresh' || (latest.source === 'open' && stored !== undefined))
@@ -1557,6 +1582,9 @@ class Client {
 						this.drain();
 					});
 				},
+				onPersisted: this.#leader
+					? (key, savedAt, snapshot) => this.#leader?.publishCacheSaved(key, savedAt, snapshot)
+					: undefined,
 				onPersistedSnapshot: this.#leader
 					? (key, savedAt) => {
 							if (this.role() === 'leader') {
@@ -1581,6 +1609,70 @@ class Client {
 			this.#leader.onCacheOwnerClaim((key, owner, savedAt) => {
 				this.#observeClock(savedAt);
 				this.#claimPreferredOwner(key, owner, savedAt);
+			});
+			this.#leader.onCacheSaved((key, savedAt, snapshot) => {
+				this.#observeClock(savedAt);
+				for (const owner of this.#opening) {
+					if (owner.cacheKey === key && savedAt > owner.observedSavedAt) {
+						owner.observedSavedAt = savedAt;
+					}
+				}
+				if (snapshot) {
+					let repaired = false;
+					for (const [subId, owner] of this.#windows) {
+						if (
+							owner.cacheKey === key &&
+							owner.hydratedSavedAt !== undefined &&
+							owner.hydratedSavedAt < savedAt
+						) {
+							owner.hydratedSavedAt = undefined;
+							this.#kernel.requestRepair(subId);
+							repaired = true;
+						}
+					}
+					if (repaired) {
+						this.drain();
+					}
+				}
+			});
+			this.#leader.onCacheEvict((scopeKey) => {
+				this.#cacheSaves?.clearPersisted(this.#cacheKeys.get(scopeKey) ?? []);
+				for (const owner of this.#opening) {
+					if (owner.scopeKey === scopeKey) {
+						owner.evictionGen++;
+					}
+				}
+				const cache = this.#options.cache;
+				let repaired = false;
+				for (const [subId, owner] of this.#windows) {
+					if (owner.scopeKey !== scopeKey) {
+						continue;
+					}
+					const hydrated = owner.hydratedSavedAt !== undefined;
+					if (!hydrated && owner.status() !== 'loading') {
+						continue;
+					}
+					if (cache?.readForOpen && owner.cacheKey) {
+						const key = owner.cacheKey;
+						const identity = { contractVersion: this.#version, principalKey: this.#principal, scopeKey };
+						this.#cacheWork
+							.write(key, () => cache.readForOpen!(key, identity))
+							.then((loaded) => {
+								if (!this.#disposed && !owner.disposed) {
+									owner.cachePermit = loaded.permit;
+								}
+							})
+							.catch((cause) => this.report(cause));
+					}
+					if (hydrated) {
+						owner.hydratedSavedAt = undefined;
+						this.#kernel.requestRepair(subId);
+						repaired = true;
+					}
+				}
+				if (repaired) {
+					this.drain();
+				}
 			});
 			this.#leader.onSessionReset(() => {
 				if (this.#session) {
@@ -1642,8 +1734,7 @@ class Client {
 				activeRole = next;
 				this.#term = term;
 				if ((suspended || termChanged || (wasLeader && !isLeader)) && !this.#disposed) {
-					this.#cacheSaves?.flushAll(true);
-					this.#flushOutbox();
+					this.#flushTeardown();
 				}
 				if (suspended || termChanged || wasLeader || isLeader) {
 					this.#ownedCacheKeys.clear();
@@ -1671,12 +1762,19 @@ class Client {
 		}
 	}
 
+	#flushTeardown(): void {
+		this.#cacheSaves?.flushAll(true);
+		for (const [key, savedAt, snapshot] of this.#cacheSaves?.activeSavedAt() ?? []) {
+			this.#leader?.publishCacheSaved(key, savedAt, snapshot);
+		}
+		this.#flushOutbox();
+	}
+
 	readonly #pageHide = (event: PageTransitionEvent) => {
 		if (this.#leader && !event.persisted) {
 			return this.dispose();
 		}
-		this.#cacheSaves?.flushAll(true);
-		this.#flushOutbox();
+		this.#flushTeardown();
 	};
 
 	readonly #visibilityChange = () => {
@@ -1693,8 +1791,7 @@ class Client {
 		globalThis.removeEventListener?.('focus', this.notifyFocus);
 		globalThis.removeEventListener?.('pagehide', this.#pageHide);
 		globalThis.document?.removeEventListener('visibilitychange', this.#visibilityChange);
-		this.#cacheSaves?.flushAll(true);
-		this.#flushOutbox();
+		this.#flushTeardown();
 		this.#disconnect();
 		this.#readLifetime.abort();
 		for (const window of this.#opening) {
@@ -1734,8 +1831,7 @@ class Client {
 			this.#leader.abdicate();
 			return;
 		}
-		this.#cacheSaves?.flushAll(true);
-		this.#flushOutbox();
+		this.#flushTeardown();
 		this.#disconnect(true);
 	};
 	readonly reconnect = () => {
@@ -2335,12 +2431,16 @@ class Client {
 							this.#windows.get(command.subId)?.repair(command);
 							break;
 						case 'saveCache': {
-							const key = this.#windows.get(command.subId)?.cacheKey;
+							const owner = this.#windows.get(command.subId);
+							const key = owner?.cacheKey;
 							if (key) {
 								const source: SaveSource =
 									this.#snapshotSaveSource?.subId === command.subId
 										? this.#snapshotSaveSource.source
 										: 'delta';
+								if (source !== 'delta') {
+									owner.hydratedSavedAt = undefined;
+								}
 								this.#cacheSaves?.schedule(key, { ...command, source });
 							}
 							break;
@@ -2396,6 +2496,7 @@ class Client {
 					if (retiredEpoch === undefined) {
 						this.#evictionFailed.delete(scopeKey);
 					}
+					this.#leader?.publishCacheEvict(scopeKey);
 				} catch (cause) {
 					this.#evictionFailed.add(scopeKey);
 					this.report(cause);
@@ -2416,6 +2517,7 @@ class Client {
 	async openWindow(owner: ClientWindow, spec: OpenWindowSpec, events: boolean): Promise<WindowState | undefined> {
 		const scopeKey = spec.scopeKey ?? scopeKeyFor(spec.feedName, spec.params);
 		const queryKey = spec.queryKey ?? queryKeyFor(spec.query, spec.limit, spec.after);
+		owner.scopeKey = scopeKey;
 		let record: CachedWindowRecord | undefined;
 		let tracked = false;
 		const cache = this.#options.cache;
@@ -2435,9 +2537,11 @@ class Client {
 			try {
 				while (!this.#disposed && !owner.disposed) {
 					const barrier = this.#cacheWork.barrier;
+					const evictionGen = owner.evictionGen;
 					let loaded = await this.#cacheWork.read(key, read);
 					if (
 						barrier === this.#cacheWork.barrier &&
+						evictionGen === owner.evictionGen &&
 						!this.#evictionFailed.has(scopeKey) &&
 						invalid(loaded.record)
 					) {
@@ -2450,28 +2554,12 @@ class Client {
 							return read();
 						});
 					}
-					// SAFETY: Do not install a record or permit read before a newly queued eviction.
-					if (barrier === this.#cacheWork.barrier) {
-						let candidate =
+					// SAFETY: Do not install a record or permit read before a local or cross-tab eviction.
+					if (barrier === this.#cacheWork.barrier && evictionGen === owner.evictionGen) {
+						record =
 							this.#evictionFailed.has(scopeKey) || invalid(loaded.record) ? undefined : loaded.record;
-						if (candidate) {
-							const latest = await cache.load(key);
-							if (
-								!latest ||
-								invalid(latest) ||
-								latest.epoch !== candidate.epoch ||
-								(latest.accessGen ?? 0) !== (candidate.accessGen ?? 0)
-							) {
-								candidate = undefined;
-							} else if (compareCachePosition(recordPosition(latest), recordPosition(candidate)) > 0) {
-								candidate = latest;
-							}
-						}
-						if (barrier === this.#cacheWork.barrier) {
-							record = candidate;
-							owner.cachePermit = loaded.permit;
-							break;
-						}
+						owner.cachePermit = loaded.permit;
+						break;
 					}
 				}
 			} catch (cause) {
@@ -2484,13 +2572,17 @@ class Client {
 			}
 			return undefined;
 		}
+		if (record) {
+			this.#observeClock(record.savedAt);
+		}
 		const state = this.#kernel.openWindow({ ...spec, scopeKey, queryKey });
 		this.#opening.delete(owner);
 		this.#windows.set(state.subId, owner);
 		const hydrate = Boolean(
 			record &&
 			(!owner.cacheKey ||
-				(!this.#cacheSaves?.isStaleHydration(owner.cacheKey, record) &&
+				(owner.observedSavedAt <= (record.savedAt ?? 0) &&
+					!this.#cacheSaves?.isStaleHydration(owner.cacheKey, record) &&
 					this.#localKeyFreshness(owner.cacheKey) <= (record.savedAt ?? 0)))
 		);
 		if (owner.cacheKey) {
@@ -2498,6 +2590,7 @@ class Client {
 		}
 		this.#kernel.transaction(() => {
 			if (hydrate && record) {
+				owner.hydratedSavedAt = record.savedAt ?? 0;
 				this.#windowFreshness.set(state.subId, record.savedAt ?? 0);
 				this.#kernel.hydrateFromCache(state.subId, record);
 			}
@@ -3016,8 +3109,12 @@ class ClientWindow implements EventsHandle {
 	#repairTimer?: ReturnType<typeof setTimeout>;
 	#repairDelay = 250;
 	#disposed = false;
+	scopeKey?: string;
 	cacheKey?: string;
 	cachePermit?: CachePermit;
+	hydratedSavedAt?: number;
+	observedSavedAt = 0;
+	evictionGen = 0;
 
 	constructor(client: Client, spec: Awaitable<OpenWindowSpec>, events = false, lens?: AnyLensContract) {
 		this.#client = client;

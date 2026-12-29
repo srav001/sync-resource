@@ -40,6 +40,8 @@ type Control =
 	| { readonly type: 'focus'; readonly at: number }
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string; readonly savedAt?: number }
+	| { readonly type: 'cache_saved'; readonly key: string; readonly savedAt: number; readonly snapshot?: boolean }
+	| { readonly type: 'cache_evict'; readonly scopeKey: string }
 	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
@@ -154,6 +156,8 @@ export class TransportLeader {
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
 	readonly #cacheOwnerClaims = new Set<(key: string, owner: string, savedAt: number) => void>();
+	readonly #cacheSaved = new Set<(key: string, savedAt: number, snapshot: boolean) => void>();
+	readonly #cacheEvicts = new Set<(scopeKey: string) => void>();
 	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
@@ -284,6 +288,28 @@ export class TransportLeader {
 	claimCacheOwner(key: string, savedAt: number): void {
 		if (this.#state === 'follower' || this.#state === 'electing') {
 			this.#sendControl({ type: 'cache_owner', key, owner: this.options.tabId, savedAt });
+		}
+	}
+
+	onCacheSaved(listener: (key: string, savedAt: number, snapshot: boolean) => void): () => void {
+		this.#cacheSaved.add(listener);
+		return () => this.#cacheSaved.delete(listener);
+	}
+
+	publishCacheSaved(key: string, savedAt: number, snapshot = false): void {
+		if (this.#locks && this.#state !== 'disposed') {
+			this.#sendControl({ type: 'cache_saved', key, savedAt, snapshot: snapshot || undefined });
+		}
+	}
+
+	onCacheEvict(listener: (scopeKey: string) => void): () => void {
+		this.#cacheEvicts.add(listener);
+		return () => this.#cacheEvicts.delete(listener);
+	}
+
+	publishCacheEvict(scopeKey: string): void {
+		if (this.#locks && this.#state !== 'disposed') {
+			this.#sendControl({ type: 'cache_evict', scopeKey });
 		}
 	}
 
@@ -604,6 +630,28 @@ export class TransportLeader {
 			this.observeClock(value.c);
 		}
 		if (type === 'clock') {
+			return;
+		}
+		if (type === 'cache_saved') {
+			if (
+				isString(value.key) &&
+				isFiniteNumber(value.savedAt) &&
+				Number.isSafeInteger(value.savedAt) &&
+				value.savedAt > 0
+			) {
+				const snapshot = value.snapshot === true;
+				for (const listener of this.#cacheSaved) {
+					listener(value.key, value.savedAt, snapshot);
+				}
+			}
+			return;
+		}
+		if (type === 'cache_evict') {
+			if (isString(value.scopeKey)) {
+				for (const listener of this.#cacheEvicts) {
+					listener(value.scopeKey);
+				}
+			}
 			return;
 		}
 		if (type === 'close') {
