@@ -11887,5 +11887,248 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 			}
 		}, 45_000);
+
+		it('R5.14a: persisted pagehide during in-flight touchSavedAt or fallback saveAtomic emits exactly 1 cache_saved', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const variant of ['touch', 'fallback'] as const) {
+				for (const kind of ['http', 'ws'] as const) {
+					for (const busMode of modes) {
+						const { c, server } = makeMetaServer('same');
+						const store = memoryCacheAdapter();
+						const bus = createMemoryMultiTabBus();
+						const channel = `r514a-${variant}-${kind}-${busMode}-${crypto.randomUUID()}`;
+						const target = new EventTarget();
+						const savedAts: number[] = [];
+						const rawPort =
+							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort('tab-a');
+						const port = {
+							send(message: string) {
+								if (message.startsWith('C\t')) {
+									const parsed: unknown = JSON.parse(message.slice(2));
+									if (
+										isJsonObject(parsed) &&
+										parsed.type === 'cache_saved' &&
+										typeof parsed.savedAt === 'number'
+									) {
+										savedAts.push(parsed.savedAt);
+									}
+								}
+								rawPort.send(message);
+							},
+							onMessage: (listener: (message: string) => void) => rawPort.onMessage(listener),
+							dispose: () => rawPort.dispose()
+						};
+						const makeTransport = () =>
+							kind === 'http'
+								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+						const touchEntered = gate();
+						const touchRelease = gate();
+						let pauseTouch = false;
+						let touchDone = false;
+						const baseCache: CacheAdapter =
+							variant === 'touch'
+								? {
+										...store,
+										async touchSavedAt(k, req, permit) {
+											if (pauseTouch) {
+												pauseTouch = false;
+												touchEntered.resolve();
+												await touchRelease.promise;
+											}
+											const ok = await store.touchSavedAt!(k, req, permit);
+											if (ok) {
+												touchDone = true;
+											}
+											return ok;
+										}
+									}
+								: {
+										...store,
+										touchSavedAt: undefined,
+										async saveAtomic(k, record, version, permit) {
+											if (pauseTouch) {
+												pauseTouch = false;
+												touchEntered.resolve();
+												await touchRelease.promise;
+												const ok = await store.saveAtomic(k, record, version, permit);
+												if (ok) {
+													touchDone = true;
+												}
+												return ok;
+											}
+											return store.saveAtomic(k, record, version, permit);
+										}
+									};
+						const counted = countingCache(baseCache);
+						let app!: ReturnType<typeof connect<typeof c.feeds>>;
+						{
+							using _add = stubGlobal('addEventListener', target.addEventListener.bind(target));
+							using _rem = stubGlobal('removeEventListener', target.removeEventListener.bind(target));
+							app = connect(c, {
+								tabId: 'tab-a',
+								multiTab: { channelName: channel, port, locks: bus.locks },
+								transport: makeTransport(),
+								cache: counted.cache,
+								cacheSaveDebounceMs: 10
+							});
+						}
+						const h = app.items({ board: 'b1' }).window();
+						try {
+							await expect.poll(() => h.status() === 'live' && counted.writes() === 1).toBe(true);
+							const key = counted.keys()[0]!;
+							const initialSavedAt = (await store.load(key))?.savedAt ?? 0;
+
+							// Suspend then resume so #revalidateOnResume triggers an identical-content `open` snapshot
+							// that enters #touchFreshness and pauses inside touchSavedAt (or fallback saveAtomic).
+							target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							await expect.poll(() => app.$client.isConnected()).toBe(false);
+							pauseTouch = true;
+							target.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+							await touchEntered.promise;
+							savedAts.length = 0;
+
+							// Fire persisted pagehide while touchSavedAt / fallback saveAtomic is in flight.
+							target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							expect(savedAts.length).toBe(1);
+
+							touchRelease.resolve();
+							await expect.poll(() => touchDone).toBe(true);
+							await expect
+								.poll(async () => ((await store.load(key))?.savedAt ?? 0) > initialSavedAt)
+								.toBe(true);
+							await new Promise((r) => setTimeout(r, 20));
+							expect(savedAts.length).toBe(1);
+						} finally {
+							touchRelease.resolve();
+							h.dispose();
+							app.$client.dispose();
+							server.dispose();
+						}
+					}
+				}
+			}
+		}, 45_000);
+
+		it('R5.14b (P1): teardown during paused unblocked permit renewal never restores revoked data after cross-tab revocation', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const teardownKind of ['client-dispose', 'pagehide', 'window-dispose'] as const) {
+				for (const kind of ['http', 'ws'] as const) {
+					for (const busMode of modes) {
+						const { c, server, setMeta, setAllow } = makeMetaServer('initial');
+						const store = memoryCacheAdapter();
+						const bus = createMemoryMultiTabBus();
+						const channel = `r514b-${teardownKind}-${kind}-${busMode}-${crypto.randomUUID()}`;
+						const targetA = new EventTarget();
+						const makePort = (tabId: string) =>
+							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
+						const makeTransport = () =>
+							kind === 'http'
+								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+						let pauseReadA = false;
+						const readEntered = gate();
+						const readRelease = gate();
+						const cacheA: CacheAdapter = {
+							...store,
+							async readForOpen(k, id) {
+								if (pauseReadA) {
+									pauseReadA = false;
+									readEntered.resolve();
+									await readRelease.promise;
+								}
+								return store.readForOpen!(k, id);
+							}
+						};
+						const countedB = countingCache(store);
+						const appB = connect(c, {
+							tabId: 'tab-b',
+							multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+							transport: makeTransport(),
+							cache: countedB.cache,
+							cacheSaveDebounceMs: 10
+						});
+						let appA!: ReturnType<typeof connect<typeof c.feeds>>;
+						{
+							using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
+							using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
+							appA = connect(c, {
+								tabId: 'tab-a',
+								multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+								transport: makeTransport(),
+								cache: cacheA,
+								cacheSaveDebounceMs: 5000
+							});
+						}
+						const hB = appB.items({ board: 'b1' }).window();
+						const hA = appA.items({ board: 'b1' }).window();
+						try {
+							await expect.poll(() => hA.status() === 'live' && hB.status() === 'live').toBe(true);
+							await expect.poll(() => countedB.keys().length > 0).toBe(true);
+							const key = countedB.keys()[0]!;
+							await expect.poll(async () => (await store.load(key))?.meta).toBe('initial');
+
+							// 1) Suspend Tab A via persisted pagehide while Tab B stays open.
+							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							await expect.poll(() => appA.$client.isConnected()).toBe(false);
+
+							// 2) Resume Tab A with NO eviction in flight; pause its permit renewal before readForOpen reads store.
+							setMeta('fresh-before-revoke');
+							pauseReadA = true;
+							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+							await readEntered.promise;
+							await expect
+								.poll(() => hA.status() === 'live' && hA.meta() === 'fresh-before-revoke')
+								.toBe(true);
+
+							// 3) Deliver a live delta so Tab A captures a pending write on teardown.
+							await server.commit(
+								'items',
+								{ tenantId: principal.tenantId, params: { board: 'b1' } },
+								(emit) => {
+									emit.upsert({ id: '1', score: 1, title: 'secret-row' });
+								}
+							);
+							await expect.poll(() => hA.row('1')?.title).toBe('secret-row');
+
+							// 4) Tear down Tab A (dispose client, re-hide via pagehide, or dispose window on alive tab).
+							if (teardownKind === 'client-dispose') {
+								hA.dispose();
+								appA.$client.dispose();
+							} else if (teardownKind === 'pagehide') {
+								targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							} else {
+								hA.dispose();
+							}
+
+							// 5) Tab B revokes the scope and evicts storage (advancing scopeToken T1 -> T2).
+							const scopeKey = makeScopeKey('items', { board: 'b1' });
+							setAllow(false);
+							server.revokeScope(principal.principalId, scopeKey);
+							await expect.poll(() => hB.status()).toBe('revoked');
+							await expect.poll(async () => await store.load(key)).toBeUndefined();
+							await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+
+							// 6) Release Tab A's delayed readForOpen (which now sees T2); revoked data MUST NOT be restored.
+							readRelease.resolve();
+							await bus.locks.request(`sync-resource:cache:${key}`, {}, async () => {});
+							await new Promise((r) => setTimeout(r, 30));
+							expect(await store.load(key)).toBeUndefined();
+						} finally {
+							readRelease.resolve();
+							hA.dispose();
+							hB.dispose();
+							appA.$client.dispose();
+							appB.$client.dispose();
+							server.dispose();
+						}
+					}
+				}
+			}
+		}, 45_000);
 	});
 });

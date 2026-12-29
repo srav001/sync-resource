@@ -1040,6 +1040,17 @@ class CacheSaveScheduler {
 		}
 	}
 
+	cancelDisposed(scopeKey: string, keys: Iterable<string>, isDisposed: (subId: string) => boolean): void {
+		this.clearPersisted(keys);
+		for (const [key, entry] of this.#entries) {
+			if (entry.command.scopeKey === scopeKey && isDisposed(entry.command.subId)) {
+				this.#clearTimer(entry);
+				this.#entries.delete(key);
+				this.#cleanupIfUntracked(key);
+			}
+		}
+	}
+
 	clearAllPersisted(): void {
 		this.#persisted.clear();
 	}
@@ -1151,8 +1162,8 @@ class CacheSaveScheduler {
 		existingPos: CachePosition,
 		existingFp: string,
 		incomingPos: CachePosition,
-		permit?: CachePermit,
-		announce = true
+		permit: CachePermit | undefined,
+		active: ActiveCacheWrite
 	): Promise<void> {
 		const cache = this.#deps.cache;
 		let touched = false;
@@ -1188,7 +1199,7 @@ class CacheSaveScheduler {
 		}
 		if (touched) {
 			this.#recordPersisted(key, { ...existingPos, savedAt: incomingPos.savedAt }, existingFp);
-			if (announce) {
+			if (!active.teardownAnnounced) {
 				this.#deps.onPersisted?.(key, incomingPos.savedAt, false);
 			}
 		}
@@ -1373,7 +1384,7 @@ class CacheSaveScheduler {
 									existingFp,
 									incomingPos,
 									permit,
-									!active.teardownAnnounced
+									active
 								);
 							} else if (stored !== undefined) {
 								this.#recordPersisted(key, existingPos, existingFp);
@@ -1520,7 +1531,9 @@ class Client {
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
 	readonly #localEvicting = new Set<string>();
+	readonly #scopeEvictGen = new Map<string, number>();
 	readonly #permitRefreshes = new Map<string, Promise<CachePermit | undefined>>();
+	#suspendGen = 0;
 	readonly #cacheKeys = new Map<string, Set<string>>();
 	readonly #readLifetime = new AbortController();
 	readonly #actorListeners = new Map<string, Set<Listener>>();
@@ -1701,7 +1714,12 @@ class Client {
 				}
 			});
 			this.#leader.onCacheEvict((scopeKey) => {
-				this.#cacheSaves?.clearPersisted(this.#cacheKeys.get(scopeKey) ?? []);
+				this.#scopeEvictGen.set(scopeKey, (this.#scopeEvictGen.get(scopeKey) ?? 0) + 1);
+				this.#cacheSaves?.cancelDisposed(
+					scopeKey,
+					this.#cacheKeys.get(scopeKey) ?? [],
+					(subId) => !this.#windows.has(subId)
+				);
 				this.#invalidateOpening(scopeKey);
 				for (const owner of this.#windows.values()) {
 					if (
@@ -1777,6 +1795,9 @@ class Client {
 				const suspended = next === 'paused';
 				activeRole = next;
 				this.#term = term;
+				if (suspended) {
+					this.#suspendGen++;
+				}
 				if (suspended || wasPaused) {
 					this.#invalidateOpening();
 				}
@@ -1839,20 +1860,7 @@ class Client {
 	}
 
 	#awaitPermitRefresh(key: string): Promise<CachePermit | undefined> | undefined {
-		const pending = this.#permitRefreshes.get(key);
-		if (!pending) {
-			return undefined;
-		}
-		return (async () => {
-			let current: Promise<CachePermit | undefined> | undefined = pending;
-			let permit: CachePermit | undefined;
-			while (current) {
-				permit = await current;
-				const next = this.#permitRefreshes.get(key);
-				current = next && next !== current ? next : undefined;
-			}
-			return permit;
-		})();
+		return this.#permitRefreshes.get(key);
 	}
 
 	async #barrierAndProbeWrite(scopeKey: string, key: string): Promise<boolean> {
@@ -1897,18 +1905,42 @@ class Client {
 		}
 		const identity = { contractVersion: this.#version, principalKey: this.#principal, scopeKey };
 		const prev = this.#permitRefreshes.get(key);
+		const evictGen = this.#scopeEvictGen.get(scopeKey) ?? 0;
+		const suspendGen = this.#suspendGen;
+		const suspended = () => this.#disposed || owner.disposed || this.#paused || Boolean(this.#leader?.paused);
+		const aborted = (waitedForEvict: boolean) =>
+			waitedForEvict
+				? suspended() && !this.#cacheSaves?.hasActiveWrite(key)
+				: (this.#scopeEvictGen.get(scopeKey) ?? 0) !== evictGen ||
+					suspended() ||
+					this.#suspendGen !== suspendGen;
 		const run = async (): Promise<CachePermit | undefined> => {
 			await prev;
-			if ((this.#disposed || owner.disposed) && !this.#cacheSaves?.hasActiveWrite(key)) {
-				return undefined;
-			}
+			let waitedForEvict = false;
 			if (this.#locks && !this.#localEvicting.has(scopeKey)) {
-				await this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+				let available = false;
+				await this.#locks.request(
+					`sync-resource:evict:${scopeKey}`,
+					{ ifAvailable: true },
+					async (acquired) => {
+						available = acquired;
+					}
+				);
+				if (!available) {
+					waitedForEvict = true;
+					if (aborted(true)) {
+						return undefined;
+					}
+					await this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+				}
 			}
-			if ((this.#disposed || owner.disposed) && !this.#cacheSaves?.hasActiveWrite(key)) {
+			if (aborted(waitedForEvict)) {
 				return undefined;
 			}
 			return this.#cacheWork.write(key, async () => {
+				if (aborted(waitedForEvict)) {
+					return undefined;
+				}
 				let permit: CachePermit | undefined;
 				if (cache.readForOpen) {
 					permit = (await cache.readForOpen(key, identity)).permit;
@@ -1924,7 +1956,10 @@ class Client {
 						permit = { minimumAccessGen: cached.accessGen };
 					}
 				}
-				if (!this.#disposed && !owner.disposed) {
+				if (aborted(waitedForEvict)) {
+					return undefined;
+				}
+				if (!suspended()) {
 					owner.cachePermit = permit;
 				}
 				return permit;
@@ -1977,6 +2012,7 @@ class Client {
 		if (this.#locks) {
 			return;
 		}
+		this.#suspendGen++;
 		this.#invalidateOpening();
 		this.#flushTeardown();
 	};
@@ -2032,6 +2068,7 @@ class Client {
 	});
 	readonly abdicate = () => {
 		this.#paused = true;
+		this.#suspendGen++;
 		if (this.#leader && !this.#leader.paused) {
 			this.#leader.abdicate();
 			return;
@@ -2693,6 +2730,9 @@ class Client {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
+		if (retiredEpoch === undefined) {
+			this.#scopeEvictGen.set(scopeKey, (this.#scopeEvictGen.get(scopeKey) ?? 0) + 1);
+		}
 		const keys = [...(this.#cacheKeys.get(scopeKey) ?? [])];
 		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch, keys);
 		const fence = { ...command, principalKey: this.#principal };
