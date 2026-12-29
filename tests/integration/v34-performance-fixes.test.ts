@@ -11401,8 +11401,8 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					expect(savedAts.length).toBe(1);
 					await expect.poll(() => counted.writes()).toBe(2);
 					await new Promise((r) => setTimeout(r, 20));
-					// Never emits identical duplicate cache_saved notifications for the same savedAt.
-					expect(new Set(savedAts).size).toBe(savedAts.length);
+					// Total cache_saved broadcasts across pagehide + storage completion must remain 1.
+					expect(savedAts.length).toBe(1);
 				} finally {
 					h.dispose();
 					app.$client.dispose();
@@ -11443,5 +11443,449 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 			}
 		}, 15_000);
+
+		it('R5.13a (P1): reauthorized non-hydrating openers and BFCache-resumed tabs preserve cache accessGen after another tab repopulates storage', async () => {
+			// Minimal load-only CacheAdapter enforcing monotonic accessGen without readForOpen.
+			const createLoadOnlyCache = (): CacheAdapter => {
+				const records = new Map<string, CachedWindowRecord>();
+				return {
+					async load(k) {
+						return structuredClone(records.get(k));
+					},
+					async saveAtomic(k, rec, expected) {
+						if (rec.contractVersion !== expected) {
+							return false;
+						}
+						const existing = records.get(k);
+						const gen = rec.accessGen ?? 0;
+						const prev = existing?.accessGen ?? 0;
+						if (gen < prev) {
+							return false;
+						}
+						if (
+							existing &&
+							gen === prev &&
+							existing.epoch === rec.epoch &&
+							rec.checkpoint < existing.checkpoint
+						) {
+							return false;
+						}
+						records.set(k, structuredClone(rec));
+						return true;
+					},
+					async delete(k) {
+						records.delete(k);
+					},
+					async clearAll() {
+						records.clear();
+					}
+				};
+			};
+
+			// Sequence A: Revoke + evict -> reauth -> B populates at accessGen 1 -> B refreshes & disposes in-flight ->
+			// A opens with unmodified memory cache (or load-only adapter) -> A refreshes & receives 2 deltas -> reopen sees 'from-A' at checkpoint 2.
+			for (const adapterKind of ['memory', 'load-only'] as const) {
+				const { c, server, setMeta, setAllow } = makeMetaServer('initial');
+				const store = adapterKind === 'memory' ? memoryCacheAdapter() : createLoadOnlyCache();
+				const bus = createMemoryMultiTabBus();
+				const channel = `r513a-seqA-${adapterKind}-${crypto.randomUUID()}`;
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+
+				// 1) Seed, revoke, and complete eviction (creating accessGen 1 tombstone).
+				const countedSeed = countingCache(store);
+				const seeder = connect(c, {
+					tabId: 'seeder',
+					multiTab: { channelName: channel, port: bus.createTabPort('seeder'), locks: bus.locks },
+					transport: makeTransport(),
+					cache: countedSeed.cache,
+					cacheSaveDebounceMs: 10
+				});
+				const hs = seeder.items({ board: 'b1' }).window();
+				let appB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let appA: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let appReopen: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let hB: ReturnType<ReturnType<typeof seeder.items>['window']> | undefined;
+				let hA: ReturnType<ReturnType<typeof seeder.items>['window']> | undefined;
+				let hReopen: ReturnType<ReturnType<typeof seeder.items>['window']> | undefined;
+				const saveRelease = gate();
+				try {
+					await expect.poll(() => hs.status()).toBe('live');
+					await expect.poll(() => countedSeed.keys().length > 0).toBe(true);
+					const key = countedSeed.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.meta).toBe('initial');
+
+					const scopeKey = makeScopeKey('items', { board: 'b1' });
+					setAllow(false);
+					server.revokeScope(principal.principalId, scopeKey);
+					await expect.poll(() => hs.status()).toBe('revoked');
+					await expect.poll(async () => await store.load(key)).toBeUndefined();
+					hs.dispose();
+					if (adapterKind === 'load-only') {
+						// Load-only adapters have no tombstone readForOpen, so let the revoked seeder
+						// repopulate storage at its kernel's incremented accessGen (1) before closing.
+						await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+						setMeta('from-B-0');
+						setAllow(true);
+						const hs2 = seeder.items({ board: 'b1' }).window();
+						try {
+							await expect.poll(() => hs2.status()).toBe('live');
+							await expect.poll(async () => (await store.load(key))?.accessGen).toBe(1);
+						} finally {
+							hs2.dispose();
+						}
+					}
+					seeder.$client.dispose();
+					await bus.locks.request(channel, {}, async () => {});
+					await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+
+					// 2) Reauthorize and let B populate storage at accessGen 1.
+					setMeta('from-B-0');
+					setAllow(true);
+					let pauseSaveB = false;
+					const saveEntered = gate();
+					const cacheB: CacheAdapter = {
+						...store,
+						async saveAtomic(k, record, version, permit) {
+							if (pauseSaveB) {
+								pauseSaveB = false;
+								saveEntered.resolve();
+								await saveRelease.promise;
+							}
+							return store.saveAtomic(k, record, version, permit);
+						}
+					};
+					appB = connect(c, {
+						tabId: 'tab-b',
+						multiTab: { channelName: channel, port: bus.createTabPort('tab-b'), locks: bus.locks },
+						transport: makeTransport(),
+						cache: cacheB,
+						cacheSaveDebounceMs: 10
+					});
+					hB = appB.items({ board: 'b1' }).window();
+					await expect.poll(() => hB!.status()).toBe('live');
+					await expect.poll(async () => (await store.load(key))?.meta).toBe('from-B-0');
+					expect((await store.load(key))?.accessGen).toBeGreaterThanOrEqual(1);
+
+					// 3) B refreshes to 'from-B' and disposes while saveAtomic is still in flight.
+					pauseSaveB = true;
+					setMeta('from-B');
+					await hB.refresh();
+					await saveEntered.promise;
+					hB.dispose();
+					appB.$client.dispose();
+					await bus.locks.request(channel, {}, async () => {});
+
+					// 4) A opens with unmodified memory cache (or load-only adapter) while B's saveAtomic holds cacheLock.
+					appA = connect(c, {
+						tabId: 'tab-a',
+						multiTab: { channelName: channel, port: bus.createTabPort('tab-a'), locks: bus.locks },
+						transport: makeTransport(),
+						cache: store,
+						cacheSaveDebounceMs: 10
+					});
+					hA = appA.items({ board: 'b1' }).window();
+					await new Promise((r) => setTimeout(r, 15));
+					saveRelease.resolve();
+					await expect.poll(() => hA!.status()).toBe('live');
+
+					// 5) A refreshes to 'from-A' and receives two authoritative deltas.
+					setMeta('from-A');
+					await hA.refresh();
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
+					});
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 2, title: 'v2' });
+					});
+					await expect.poll(() => hA!.meta() === 'from-A' && hA!.row('1')?.title === 'v2').toBe(true);
+					await expect
+						.poll(async () => {
+							const rec = await store.load(key);
+							return rec?.meta === 'from-A' && rec.checkpoint === 2;
+						})
+						.toBe(true);
+
+					// 6) Close A and reopen; reopened window must hydrate 'from-A' and latest row.
+					hA.dispose();
+					appA.$client.dispose();
+					await bus.locks.request(channel, {}, async () => {});
+
+					appReopen = connect(c, {
+						tabId: 'tab-reopen',
+						multiTab: { channelName: channel, port: bus.createTabPort('tab-reopen'), locks: bus.locks },
+						transport: makeTransport(),
+						cache: store,
+						cacheSaveDebounceMs: 10
+					});
+					hReopen = appReopen.items({ board: 'b1' }).window();
+					await expect.poll(() => hReopen!.status() === 'live' && hReopen!.meta() === 'from-A').toBe(true);
+					expect(hReopen.row('1')?.title).toBe('v2');
+					expect((await store.load(key))?.checkpoint).toBe(2);
+				} finally {
+					saveRelease.resolve();
+					hs.dispose();
+					hB?.dispose();
+					hA?.dispose();
+					hReopen?.dispose();
+					seeder.$client.dispose();
+					appB?.$client.dispose();
+					appA?.$client.dispose();
+					appReopen?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Sequence B: BFCache restoration after another tab revokes and repopulates storage at accessGen 1.
+			for (const adapterKind of ['memory', 'load-only'] as const) {
+				const { c, server, setMeta, setAllow } = makeMetaServer('before-hide');
+				const store = adapterKind === 'memory' ? memoryCacheAdapter() : createLoadOnlyCache();
+				const bus = createMemoryMultiTabBus();
+				const channel = `r513a-seqB-${adapterKind}-${crypto.randomUUID()}`;
+				const targetA = new EventTarget();
+				const makeTransport = () =>
+					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+
+				const countedB = countingCache(store);
+				const appB = connect(c, {
+					tabId: 'tab-b',
+					multiTab: { channelName: channel, port: bus.createTabPort('tab-b'), locks: bus.locks },
+					transport: makeTransport(),
+					cache: countedB.cache,
+					cacheSaveDebounceMs: 10
+				});
+				let appA!: ReturnType<typeof connect<typeof c.feeds>>;
+				{
+					using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
+					using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
+					appA = connect(c, {
+						tabId: 'tab-a',
+						multiTab: { channelName: channel, port: bus.createTabPort('tab-a'), locks: bus.locks },
+						transport: makeTransport(),
+						cache: store,
+						cacheSaveDebounceMs: 10
+					});
+				}
+				const hA = appA.items({ board: 'b1' }).window();
+				const hB = appB.items({ board: 'b1' }).window();
+				let appC: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+				let hC: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+				try {
+					await expect.poll(() => hA.status() === 'live' && hB.status() === 'live').toBe(true);
+					await expect.poll(() => countedB.keys().length > 0).toBe(true);
+					const key = countedB.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.meta).toBe('before-hide');
+
+					// 1) Suspend Tab A via persisted pagehide.
+					targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+					await expect.poll(() => appA.$client.isConnected()).toBe(false);
+
+					// 2) Tab B revokes access and evicts storage, then closes.
+					const scopeKey = makeScopeKey('items', { board: 'b1' });
+					setAllow(false);
+					server.revokeScope(principal.principalId, scopeKey);
+					await expect.poll(() => hB.status()).toBe('revoked');
+					await expect.poll(async () => await store.load(key)).toBeUndefined();
+					hB.dispose();
+					if (adapterKind === 'load-only') {
+						await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+						setMeta('from-C');
+						setAllow(true);
+						hC = appB.items({ board: 'b1' }).window();
+						await expect.poll(() => hC!.status()).toBe('live');
+						await expect.poll(async () => (await store.load(key))?.meta).toBe('from-C');
+						expect((await store.load(key))?.accessGen).toBeGreaterThanOrEqual(1);
+						hC.dispose();
+						appB.$client.dispose();
+						await bus.locks.request(channel, {}, async () => {});
+					} else {
+						appB.$client.dispose();
+						await bus.locks.request(channel, {}, async () => {});
+
+						// 3) Reauthorized Tab C repopulates storage at accessGen 1 (replacing tombstone), then closes.
+						setMeta('from-C');
+						setAllow(true);
+						appC = connect(c, {
+							tabId: 'tab-c',
+							multiTab: { channelName: channel, port: bus.createTabPort('tab-c'), locks: bus.locks },
+							transport: makeTransport(),
+							cache: store,
+							cacheSaveDebounceMs: 10
+						});
+						hC = appC.items({ board: 'b1' }).window();
+						await expect.poll(() => hC!.status()).toBe('live');
+						await expect.poll(async () => (await store.load(key))?.meta).toBe('from-C');
+						expect((await store.load(key))?.accessGen).toBeGreaterThanOrEqual(1);
+						hC.dispose();
+						appC.$client.dispose();
+						await bus.locks.request(channel, {}, async () => {});
+					}
+
+					// 4) Tab A returns from BFCache, refreshes to 'from-A', and receives an authoritative delta.
+					setMeta('from-A');
+					targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+					await expect.poll(() => hA.status() === 'live' && hA.meta() === 'from-A').toBe(true);
+					await hA.refresh();
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'after-resume' });
+					});
+					await expect
+						.poll(async () => {
+							const rec = await store.load(key);
+							return rec?.meta === 'from-A' && rec.checkpoint === 1;
+						})
+						.toBe(true);
+					expect(readRowTitle((await store.load(key))?.rows['1']?.row)).toBe('after-resume');
+				} finally {
+					hA.dispose();
+					hB.dispose();
+					hC?.dispose();
+					appA.$client.dispose();
+					appB.$client.dispose();
+					appC?.$client.dispose();
+					server.dispose();
+				}
+			}
+		}, 35_000);
+
+		it('R5.13b (P1): teardown or re-suspend during pending permit renewal preserves captured authoritative updates', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const teardownKind of ['dispose', 'pagehide'] as const) {
+				for (const kind of ['http', 'ws'] as const) {
+					for (const busMode of modes) {
+						const { c, server, setMeta, setAllow } = makeMetaServer('old');
+						const store = memoryCacheAdapter();
+						const bus = createMemoryMultiTabBus();
+						const channel = `r513b-${teardownKind}-${kind}-${busMode}-${crypto.randomUUID()}`;
+						const targetA = new EventTarget();
+						const unrelatedEntered = gate();
+						const unrelatedRelease = gate();
+						let pauseUnrelated = false;
+						const saveResults: boolean[] = [];
+						const makePort = (tabId: string) =>
+							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
+						const makeTransport = () =>
+							kind === 'http'
+								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+						const cacheB: CacheAdapter = {
+							...store,
+							readForOpen: async (k, id) => {
+								const res = await store.readForOpen!(k, id);
+								if (pauseUnrelated && id.scopeKey.includes('"other"')) {
+									pauseUnrelated = false;
+									unrelatedEntered.resolve();
+									await unrelatedRelease.promise;
+								}
+								return res;
+							}
+						};
+						const countedB = countingCache(cacheB);
+						const cacheA: CacheAdapter = {
+							...store,
+							async saveAtomic(k, record, version, permit) {
+								const ok = await store.saveAtomic(k, record, version, permit);
+								saveResults.push(ok);
+								return ok;
+							}
+						};
+						const countedA = countingCache(cacheA);
+						const appB = connect(c, {
+							tabId: 'tab-b',
+							multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+							transport: makeTransport(),
+							cache: countedB.cache,
+							cacheSaveDebounceMs: 10
+						});
+						let appA!: ReturnType<typeof connect<typeof c.feeds>>;
+						{
+							using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
+							using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
+							appA = connect(c, {
+								tabId: 'tab-a',
+								multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+								transport: makeTransport(),
+								cache: countedA.cache,
+								cacheSaveDebounceMs: 5000
+							});
+						}
+						const hA = appA.items({ board: 'b1' }).window();
+						const hB = appB.items({ board: 'b1' }).window();
+						let hOther: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+						try {
+							await expect.poll(() => hA.status() === 'live' && hB.status() === 'live').toBe(true);
+							await expect.poll(() => countedA.keys().length + countedB.keys().length > 0).toBe(true);
+							const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
+							await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
+
+							// 1) Suspend Tab A via persisted pagehide.
+							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							await expect.poll(() => appA.$client.isConnected()).toBe(false);
+
+							// 2) Hold Tab B's eviction on evictLock behind an unrelated read, then revoke & close B.
+							pauseUnrelated = true;
+							hOther = appB.items({ board: 'other' }).window();
+							await unrelatedEntered.promise;
+
+							const scopeKey = makeScopeKey('items', { board: 'b1' });
+							setAllow(false);
+							server.revokeScope(principal.principalId, scopeKey);
+							await expect.poll(() => hB.status()).toBe('revoked');
+							hB.dispose();
+							appB.$client.dispose();
+							await bus.locks.request(channel, {}, async () => {});
+
+							// 3) Reauthorize and resume Tab A while B's eviction (and A's permit renewal) is still pending.
+							setMeta('new');
+							setAllow(true);
+							saveResults.length = 0;
+							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+							await expect.poll(() => hA.status() === 'live' && hA.meta() === 'new').toBe(true);
+
+							// 4) Deliver authoritative delta BEFORE eviction/renewal finishes.
+							await server.commit(
+								'items',
+								{ tenantId: principal.tenantId, params: { board: 'b1' } },
+								(emit) => {
+									emit.upsert({ id: '1', score: 1, title: 'before-teardown' });
+								}
+							);
+							await expect.poll(() => hA.row('1')?.title).toBe('before-teardown');
+
+							// 5) Dispose or re-enter BFCache BEFORE eviction/renewal finishes.
+							if (teardownKind === 'dispose') {
+								hA.dispose();
+								appA.$client.dispose();
+							} else {
+								targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							}
+
+							// 6) Release B's unrelated read so eviction + A's permit renewal + captured save all complete.
+							unrelatedRelease.resolve();
+							await expect
+								.poll(async () => {
+									const rec = await store.load(key);
+									return rec?.meta === 'new' && rec.checkpoint === 1;
+								})
+								.toBe(true);
+							const stored = await store.load(key);
+							expect(readRowTitle(stored?.rows['1']?.row)).toBe('before-teardown');
+							expect(saveResults.length).toBeGreaterThanOrEqual(1);
+							expect(saveResults.every(Boolean)).toBe(true);
+						} finally {
+							unrelatedRelease.resolve();
+							hA.dispose();
+							hOther?.dispose();
+							hB.dispose();
+							appA.$client.dispose();
+							appB.$client.dispose();
+							server.dispose();
+						}
+					}
+				}
+			}
+		}, 45_000);
 	});
 });

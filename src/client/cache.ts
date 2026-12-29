@@ -143,16 +143,24 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 		readForOpen: (key, identity) =>
 			transaction<CacheOpen>('readonly', (store, set) => {
 				store.get(scopeKey(identity), (scope) => {
-					store.get(key, (entry) =>
+					store.get(key, (entry) => {
+						const minimumAccessGen =
+							entry &&
+							('fenced' in entry ||
+								(entry.contractVersion === identity.contractVersion &&
+									entry.principalKey === identity.principalKey &&
+									entry.scopeKey === identity.scopeKey))
+								? entry.accessGen
+								: undefined;
 						set({
 							record: recordOf(entry),
 							permit: {
 								keyToken: tokenOf(entry),
 								scopeToken: tokenOf(scope),
-								minimumAccessGen: entry && 'fenced' in entry ? entry.accessGen : undefined
+								minimumAccessGen
 							}
-						})
-					);
+						});
+					});
 				});
 			}),
 		saveAtomic: (key, record, expected, permit) =>
