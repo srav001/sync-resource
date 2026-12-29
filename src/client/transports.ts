@@ -679,6 +679,7 @@ export function createWebLockAdapter(): LockAdapter | undefined {
 }
 
 interface MemoryLock {
+	readonly shared: boolean;
 	readonly run: () => void;
 }
 
@@ -689,8 +690,33 @@ export interface MemoryMultiTabBus {
 
 export function createMemoryMultiTabBus(): MemoryMultiTabBus {
 	const tabs = new Map<string, Set<(message: string) => void>>();
-	const held = new Map<string, MemoryLock>();
+	const held = new Map<string, Set<MemoryLock>>();
 	const queues = new Map<string, MemoryLock[]>();
+	const canGrant = (name: string, shared: boolean, queued: boolean): boolean => {
+		const active = held.get(name);
+		if (!active || active.size === 0) {
+			return true;
+		}
+		if (!shared || (!queued && (queues.get(name)?.length ?? 0) > 0)) {
+			return false;
+		}
+		for (const lock of active) {
+			if (!lock.shared) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const drain = (name: string): void => {
+		const queue = queues.get(name);
+		while (queue?.length && canGrant(name, queue[0]!.shared, true)) {
+			const next = queue.shift()!;
+			if (!queue.length) {
+				queues.delete(name);
+			}
+			next.run();
+		}
+	};
 	return {
 		createTabPort(tabId) {
 			const listeners = new Set<(message: string) => void>();
@@ -724,20 +750,25 @@ export function createMemoryMultiTabBus(): MemoryMultiTabBus {
 		locks: {
 			request(name, options, callback) {
 				return new Promise<void>((resolve, reject) => {
+					const shared = options.mode === 'shared';
 					const lock: MemoryLock = {
+						shared,
 						run() {
-							held.set(name, lock);
+							let active = held.get(name);
+							if (!active) {
+								active = new Set();
+								held.set(name, active);
+							}
+							active.add(lock);
 							const release = () => {
-								if (held.get(name) !== lock) {
+								const current = held.get(name);
+								if (!current?.delete(lock)) {
 									return;
 								}
-								held.delete(name);
-								const queue = queues.get(name);
-								const next = queue?.shift();
-								if (!queue?.length) {
-									queues.delete(name);
+								if (current.size === 0) {
+									held.delete(name);
 								}
-								next?.run();
+								drain(name);
 							};
 							Promise.resolve()
 								.then(() => callback(true))
@@ -753,7 +784,10 @@ export function createMemoryMultiTabBus(): MemoryMultiTabBus {
 								);
 						}
 					};
-					if (options.steal || !held.has(name)) {
+					if (options.steal) {
+						held.delete(name);
+						lock.run();
+					} else if (canGrant(name, shared, false)) {
 						lock.run();
 					} else if (options.ifAvailable) {
 						Promise.resolve()
