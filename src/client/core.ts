@@ -632,20 +632,28 @@ function recordFingerprint(record: CachedWindowRecord): string {
 	return `${record.epoch}\0${record.checkpoint}\0${record.accessGen ?? 0}\0${json.length}\0${hash.toString(36)}`;
 }
 
+let pendingFlush: Promise<void> | undefined;
+
 function flushMessages(): Promise<void> {
 	const Channel = globalThis.MessageChannel;
 	if (!Channel) {
 		return Promise.resolve();
 	}
-	return new Promise((resolve) => {
-		const channel = new Channel();
-		channel.port1.onmessage = () => {
-			channel.port1.close();
-			channel.port2.close();
-			resolve();
-		};
-		channel.port2.postMessage(undefined);
-	});
+	if (!pendingFlush) {
+		pendingFlush = new Promise((resolve) => {
+			const channel = new Channel();
+			channel.port1.onmessage = () => {
+				channel.port1.close();
+				channel.port2.close();
+				resolve();
+			};
+			channel.port2.postMessage(undefined);
+		});
+		queueMicrotask(() => {
+			pendingFlush = undefined;
+		});
+	}
+	return pendingFlush;
 }
 
 function safeRecordFingerprint(record: CachedWindowRecord, onError: (cause: unknown) => void): string | undefined {
@@ -1821,8 +1829,8 @@ class Client {
 		this.#remoteSavedAt.clear();
 		let repaired = false;
 		for (const [subId, owner] of this.#windows) {
-			this.#refreshPermit(owner, false);
 			if (owner.status() !== 'revoked') {
+				this.#refreshPermit(owner, false);
 				owner.hydratedSavedAt = undefined;
 				this.#kernel.requestRepair(subId);
 				repaired = true;
@@ -2644,7 +2652,7 @@ class Client {
 					const barrier = this.#cacheWork.barrier;
 					const evictionGen = owner.evictionGen;
 					let loaded = await this.#cacheWork.read(key, read);
-					if (this.#leader && loaded.record !== undefined) {
+					if (this.#leader) {
 						await flushMessages();
 					}
 					if (this.#disposed || owner.disposed) {
@@ -2664,7 +2672,7 @@ class Client {
 							await cache.delete(key);
 							return read();
 						});
-						if (this.#leader && loaded.record !== undefined) {
+						if (this.#leader) {
 							await flushMessages();
 						}
 					}
