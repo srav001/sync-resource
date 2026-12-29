@@ -634,24 +634,29 @@ function recordFingerprint(record: CachedWindowRecord): string {
 
 let pendingFlush: Promise<void> | undefined;
 
+function resetMessageFlush(): void {
+	pendingFlush = undefined;
+}
+
 function flushMessages(): Promise<void> {
 	const Channel = globalThis.MessageChannel;
 	if (!Channel) {
 		return Promise.resolve();
 	}
 	if (!pendingFlush) {
-		pendingFlush = new Promise((resolve) => {
+		const flush = new Promise<void>((resolve) => {
 			const channel = new Channel();
 			channel.port1.onmessage = () => {
+				if (pendingFlush === flush) {
+					pendingFlush = undefined;
+				}
 				channel.port1.close();
 				channel.port2.close();
 				resolve();
 			};
 			channel.port2.postMessage(undefined);
 		});
-		queueMicrotask(() => {
-			pendingFlush = undefined;
-		});
+		pendingFlush = flush;
 	}
 	return pendingFlush;
 }
@@ -794,6 +799,7 @@ interface CacheSchedulerDeps {
 	readonly captureAdvancer: (command: SaveCommand) => CacheRecordAdvancer | undefined;
 	readonly advanceRecord: (command: SaveCommand, base: CachedWindowRecord) => CacheAdvanceResult;
 	readonly onRemovalOverflow?: (command: SaveCommand) => void;
+	readonly beforeWrite?: (key: string) => Promise<void> | undefined;
 	readonly onPersisted?: (key: string, savedAt: number, snapshot: boolean) => void;
 	readonly onPersistedSnapshot?: (key: string, savedAt: number) => void;
 	readonly onError: (cause: unknown) => void;
@@ -1381,10 +1387,12 @@ class CacheSaveScheduler {
 				}
 			}
 		};
-		this.#deps.work
-			.write(key, () =>
+		const wait = this.#deps.beforeWrite?.(key);
+		const start = () =>
+			this.#deps.work.write(key, () =>
 				this.#deps.locks ? this.#deps.locks.request(`sync-resource:cache:${key}`, {}, () => run()) : run()
-			)
+			);
+		(wait ? wait.then(start) : start())
 			.catch((cause) => this.#deps.onError(cause))
 			.finally(() => {
 				const remaining = (this.#activeWrites.get(key) ?? 0) - 1;
@@ -1482,12 +1490,15 @@ class Client {
 	readonly #preferredOwners = new Map<string, { readonly tab: string; readonly savedAt: number }>();
 	readonly #ownedCacheKeys = new Set<string>();
 	readonly #remoteSavedAt = new Map<string, number>();
+	readonly #teardownAnnounced = new Map<string, number>();
 	readonly #windowFreshness = new Map<string, number>();
 	#snapshotSaveSource?: { readonly subId: string; readonly source: SaveSource };
 	#clock = 0;
 	readonly #windows = new Map<string, ClientWindow>();
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
+	readonly #localEvicting = new Map<string, number>();
+	readonly #permitRefreshes = new Map<string, Promise<void>>();
 	readonly #cacheKeys = new Map<string, Set<string>>();
 	readonly #readLifetime = new AbortController();
 	readonly #actorListeners = new Map<string, Set<Listener>>();
@@ -1618,8 +1629,19 @@ class Client {
 						this.drain();
 					});
 				},
+				beforeWrite: (key) => this.#awaitPermitRefresh(key),
 				onPersisted: this.#leader
-					? (key, savedAt, snapshot) => this.#leader?.publishCacheSaved(key, savedAt, snapshot)
+					? (key, savedAt, snapshot) => {
+							const announced = this.#teardownAnnounced.get(key);
+							if (announced !== undefined) {
+								this.#teardownAnnounced.delete(key);
+								if (announced >= savedAt) {
+									return;
+								}
+							}
+							resetMessageFlush();
+							this.#leader?.publishCacheSaved(key, savedAt, snapshot);
+						}
 					: undefined,
 				onPersistedSnapshot: this.#leader
 					? (key, savedAt) => {
@@ -1655,7 +1677,12 @@ class Client {
 					}
 				}
 				if (snapshot) {
-					this.#repairHydrated((owner) => owner.cacheKey === key && owner.hydratedSavedAt! < savedAt);
+					this.#repairWindows(
+						(owner) =>
+							owner.hydratedSavedAt !== undefined &&
+							owner.cacheKey === key &&
+							owner.hydratedSavedAt < savedAt
+					);
 				}
 			});
 			this.#leader.onCacheEvict((scopeKey) => {
@@ -1664,12 +1691,16 @@ class Client {
 				for (const owner of this.#windows.values()) {
 					if (
 						owner.scopeKey === scopeKey &&
-						(owner.hydratedSavedAt !== undefined || owner.status() === 'loading')
+						owner.hydratedSavedAt === undefined &&
+						owner.status() === 'loading'
 					) {
-						this.#refreshPermit(owner, true);
+						this.#refreshPermit(owner);
 					}
 				}
-				this.#repairHydrated((owner) => owner.scopeKey === scopeKey);
+				this.#repairWindows(
+					(owner) => owner.hydratedSavedAt !== undefined && owner.scopeKey === scopeKey,
+					true
+				);
 			});
 			this.#leader.onSessionReset(() => {
 				if (this.#session) {
@@ -1774,18 +1805,55 @@ class Client {
 		}
 	}
 
-	#repairHydrated(match: (owner: ClientWindow) => boolean): void {
+	#repairWindows(match: (owner: ClientWindow) => boolean, refreshPermit = false): void {
 		let repaired = false;
 		for (const [subId, owner] of this.#windows) {
-			if (owner.hydratedSavedAt !== undefined && match(owner)) {
-				owner.hydratedSavedAt = undefined;
-				this.#kernel.requestRepair(subId);
-				repaired = true;
+			if (!match(owner)) {
+				continue;
 			}
+			if (refreshPermit) {
+				this.#refreshPermit(owner);
+			}
+			owner.hydratedSavedAt = undefined;
+			this.#kernel.requestRepair(subId);
+			repaired = true;
 		}
 		if (repaired) {
 			this.drain();
 		}
+	}
+
+	#awaitPermitRefresh(key: string): Promise<void> | undefined {
+		const pending = this.#permitRefreshes.get(key);
+		if (!pending) {
+			return undefined;
+		}
+		return (async () => {
+			let current: Promise<void> | undefined = pending;
+			while (current) {
+				await current;
+				const next = this.#permitRefreshes.get(key);
+				current = next && next !== current ? next : undefined;
+			}
+		})();
+	}
+
+	async #barrierAndProbeWrite(scopeKey: string, key: string): Promise<boolean> {
+		const locks = this.#locks;
+		if (!locks) {
+			return false;
+		}
+		let busy = false;
+		const probe = () =>
+			locks.request(`sync-resource:cache:${key}`, { ifAvailable: true }, async (acquired) => {
+				busy = !acquired;
+			});
+		if (this.#localEvicting.has(scopeKey)) {
+			await probe();
+		} else {
+			await locks.request(`sync-resource:evict:${scopeKey}`, {}, probe);
+		}
+		return busy;
 	}
 
 	#rememberRemoteSavedAt(key: string, savedAt: number): void {
@@ -1803,7 +1871,7 @@ class Client {
 		}
 	}
 
-	#refreshPermit(owner: ClientWindow, waitEvict: boolean): void {
+	#refreshPermit(owner: ClientWindow): void {
 		const cache = this.#options.cache;
 		const key = owner.cacheKey;
 		const scopeKey = owner.scopeKey;
@@ -1811,34 +1879,39 @@ class Client {
 			return;
 		}
 		const identity = { contractVersion: this.#version, principalKey: this.#principal, scopeKey };
-		const refresh = () =>
-			this.#cacheWork.write(key, async () => {
+		const prev = this.#permitRefreshes.get(key);
+		const run = async () => {
+			await prev;
+			if (this.#disposed || owner.disposed) {
+				return;
+			}
+			if (this.#locks && !this.#localEvicting.has(scopeKey)) {
+				await this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+			}
+			if (this.#disposed || owner.disposed) {
+				return;
+			}
+			await this.#cacheWork.write(key, async () => {
 				const loaded = await cache.readForOpen!(key, identity);
 				if (!this.#disposed && !owner.disposed) {
 					owner.cachePermit = loaded.permit;
 				}
 			});
-		(waitEvict && this.#locks
-			? this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {}).then(refresh)
-			: refresh()
-		).catch((cause) => this.report(cause));
+		};
+		const pending = run()
+			.catch((cause) => this.report(cause))
+			.finally(() => {
+				if (this.#permitRefreshes.get(key) === pending) {
+					this.#permitRefreshes.delete(key);
+				}
+			});
+		this.#permitRefreshes.set(key, pending);
 	}
 
 	#revalidateOnResume(): void {
 		this.#cacheSaves?.clearAllPersisted();
 		this.#remoteSavedAt.clear();
-		let repaired = false;
-		for (const [subId, owner] of this.#windows) {
-			if (owner.status() !== 'revoked') {
-				this.#refreshPermit(owner, false);
-				owner.hydratedSavedAt = undefined;
-				this.#kernel.requestRepair(subId);
-				repaired = true;
-			}
-		}
-		if (repaired) {
-			this.drain();
-		}
+		this.#repairWindows((owner) => owner.status() !== 'revoked', true);
 	}
 
 	#canHydrate(owner: ClientWindow, record: CachedWindowRecord | undefined): record is CachedWindowRecord {
@@ -1856,6 +1929,8 @@ class Client {
 	#flushTeardown(): void {
 		this.#cacheSaves?.flushAll(true);
 		for (const [key, savedAt, snapshot] of this.#cacheSaves?.activeSavedAt() ?? []) {
+			this.#teardownAnnounced.set(key, savedAt);
+			resetMessageFlush();
 			this.#leader?.publishCacheSaved(key, savedAt, snapshot);
 		}
 		this.#flushOutbox();
@@ -1865,9 +1940,10 @@ class Client {
 		if (this.#leader && !event.persisted) {
 			return this.dispose();
 		}
-		if (!this.#leader) {
-			this.#invalidateOpening();
+		if (this.#locks) {
+			return;
 		}
+		this.#invalidateOpening();
 		this.#flushTeardown();
 	};
 
@@ -1902,6 +1978,7 @@ class Client {
 		this.#cacheKeys.clear();
 		this.#ownedCacheKeys.clear();
 		this.#remoteSavedAt.clear();
+		this.#teardownAnnounced.clear();
 		this.#preferredOwners.clear();
 		this.#windowFreshness.clear();
 		this.#lensMutations.clear();
@@ -2621,7 +2698,22 @@ class Client {
 					}
 				}
 			});
-		const work = this.#locks ? this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, runEvict) : runEvict();
+		const work = this.#locks
+			? this.#locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {
+					this.#localEvicting.set(scopeKey, (this.#localEvicting.get(scopeKey) ?? 0) + 1);
+					try {
+						await runEvict();
+					} finally {
+						const remaining = (this.#localEvicting.get(scopeKey) ?? 1) - 1;
+						if (remaining > 0) {
+							this.#localEvicting.set(scopeKey, remaining);
+						} else {
+							this.#localEvicting.delete(scopeKey);
+						}
+					}
+				})
+			: runEvict();
+		resetMessageFlush();
 		this.#leader?.publishCacheEvict(scopeKey);
 		work.catch((cause) => this.report(cause));
 	}
@@ -2646,12 +2738,19 @@ class Client {
 				(await cache.readForOpen?.(key, identity)) ?? { record: await cache.load(key), permit: undefined };
 			const expected = { ...identity, feedName: spec.feedName, queryKey };
 			const invalid = (cached?: CachedWindowRecord) => cached && cacheIdentityMismatch(cached, expected);
-			const evictLock = `sync-resource:evict:${scopeKey}`;
 			try {
 				while (!this.#disposed && !owner.disposed) {
+					const writeBusyBefore = await this.#barrierAndProbeWrite(scopeKey, key);
+					if (this.#disposed || owner.disposed) {
+						break;
+					}
 					const barrier = this.#cacheWork.barrier;
 					const evictionGen = owner.evictionGen;
 					let loaded = await this.#cacheWork.read(key, read);
+					let writeBusy = writeBusyBefore;
+					if (!writeBusy && loaded.record !== undefined) {
+						writeBusy = await this.#barrierAndProbeWrite(scopeKey, key);
+					}
 					if (this.#leader) {
 						await flushMessages();
 					}
@@ -2672,6 +2771,9 @@ class Client {
 							await cache.delete(key);
 							return read();
 						});
+						if (!writeBusy && loaded.record !== undefined) {
+							writeBusy = await this.#barrierAndProbeWrite(scopeKey, key);
+						}
 						if (this.#leader) {
 							await flushMessages();
 						}
@@ -2679,12 +2781,11 @@ class Client {
 					// SAFETY: Do not install a record or permit read before a local/cross-tab eviction or suspend/resume.
 					if (barrier === this.#cacheWork.barrier && evictionGen === owner.evictionGen) {
 						record =
-							this.#evictionFailed.has(scopeKey) || invalid(loaded.record) ? undefined : loaded.record;
+							writeBusy || this.#evictionFailed.has(scopeKey) || invalid(loaded.record)
+								? undefined
+								: loaded.record;
 						owner.cachePermit = loaded.permit;
 						break;
-					}
-					if (this.#locks && evictionGen !== owner.evictionGen) {
-						await this.#locks.request(evictLock, {}, async () => {});
 					}
 				}
 			} catch (cause) {

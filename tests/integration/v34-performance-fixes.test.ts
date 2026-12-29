@@ -6505,8 +6505,8 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					const lF = !speculativeRead ? follower.summary({ board: 'b1' }).window() : undefined;
 					try {
 						await expect.poll(() => wL.status() === 'live' && wF.status() === 'live').toBe(true);
-						await expect.poll(() => counted.keys().length > 0).toBe(true);
-						const key = counted.keys()[0]!;
+						await expect.poll(() => counted.keys().find((k) => k.includes('items'))).toBeDefined();
+						const key = counted.keys().find((k) => k.includes('items'))!;
 
 						// Non-speculative: slow check() runs BEFORE cut(), so follower reads null(S1), leader reads omitted(S2 > S1).
 						// Speculative: cut() runs at read entry BEFORE slow check(), so leader reads null(S1), follower reads omitted(S2 > S1).
@@ -6529,7 +6529,8 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						// Lens slow scopes() allocates snapshotSeq AFTER scopes() completes.
 						if (lL && lF) {
 							await expect.poll(() => lL.status() === 'live' && lF.status() === 'live').toBe(true);
-							const lensKey = counted.keys().find((k) => k !== key)!;
+							await expect.poll(() => counted.keys().find((k) => k.includes('summary'))).toBeDefined();
+							const lensKey = counted.keys().find((k) => k.includes('summary'))!;
 							delayScopes = true;
 							const delayedLens = lL.refresh();
 							await scopesEntered.promise;
@@ -10876,6 +10877,570 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				appA.$client.dispose();
 				appB.$client.dispose();
 				server.dispose();
+			}
+		}, 15_000);
+
+		it('R5.12a (P1): late-opening tab after cache_evict announcement waits for active eviction lock before reading record or permit', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const lateClient of [false, true] as const) {
+				for (const reauthorize of [false, true] as const) {
+					for (const kind of ['http', 'ws'] as const) {
+						for (const busMode of modes) {
+							const { c, server, setMeta, setAllow } = makeMetaServer('old');
+							const store = memoryCacheAdapter();
+							const bus = createMemoryMultiTabBus();
+							const channel = `r512a-${String(lateClient)}-${String(reauthorize)}-${kind}-${busMode}-${crypto.randomUUID()}`;
+							const unrelatedEntered = gate();
+							const unrelatedRelease = gate();
+							let pauseUnrelated = false;
+							const saveResults: boolean[] = [];
+							const makePort = (tabId: string) =>
+								busMode === 'broadcast'
+									? createBroadcastChannelPort(channel)
+									: bus.createTabPort(tabId);
+							const makeTransport = () =>
+								kind === 'http'
+									? httpSseTransport(base, {
+											fetch: (i, init) => server.fetch(new Request(i, init))
+										})
+									: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+							const cacheB: CacheAdapter = {
+								...store,
+								readForOpen: async (k, id) => {
+									const res = await store.readForOpen!(k, id);
+									if (pauseUnrelated && id.scopeKey.includes('"other"')) {
+										pauseUnrelated = false;
+										unrelatedEntered.resolve();
+										await unrelatedRelease.promise;
+									}
+									return res;
+								}
+							};
+							const countedB = countingCache(cacheB);
+							const cacheA: CacheAdapter = {
+								...store,
+								async saveAtomic(k, record, version, permit) {
+									const ok = await store.saveAtomic(k, record, version, permit);
+									saveResults.push(ok);
+									return ok;
+								}
+							};
+							const appB = connect(c, {
+								tabId: 'tab-b',
+								multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+								transport: makeTransport(),
+								cache: countedB.cache,
+								cacheSaveDebounceMs: 10
+							});
+							let appA: ReturnType<typeof connect<typeof c.feeds>> | undefined = lateClient
+								? undefined
+								: connect(c, {
+										tabId: 'tab-a',
+										multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+										transport: makeTransport(),
+										cache: cacheA,
+										cacheSaveDebounceMs: 10
+									});
+							const hB = appB.items({ board: 'b1' }).window();
+							let hOther: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+							let hA: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+							try {
+								await expect.poll(() => hB.status() === 'live').toBe(true);
+								await expect.poll(() => countedB.keys().length > 0).toBe(true);
+								const key = countedB.keys()[0]!;
+								await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
+
+								// Hold Tab B's CacheWorkQueue open with an unrelated cache read so B's eviction acquires evictLock and waits.
+								pauseUnrelated = true;
+								hOther = appB.items({ board: 'other' }).window();
+								await unrelatedEntered.promise;
+
+								// Synchronous logout disposal on revocation.
+								const revokedB = gate();
+								const unsubB = hB.subscribeIds(() => {
+									if (hB.status() === 'revoked') {
+										revokedB.resolve();
+										hB.dispose();
+										appB.$client.dispose();
+									}
+								});
+								const scopeKey = makeScopeKey('items', { board: 'b1' });
+								setAllow(false);
+								server.revokeScope(principal.principalId, scopeKey);
+								await revokedB.promise;
+								unsubB();
+
+								// Confirm B holds evictLock and storage still contains the pre-eviction record.
+								let evictLockFree = true;
+								await bus.locks.request(
+									`sync-resource:evict:${scopeKey}`,
+									{ ifAvailable: true },
+									async (acquired) => {
+										evictLockFree = acquired;
+									}
+								);
+								expect(evictLockFree).toBe(false);
+								expect((await store.load(key))?.meta).toBe('old');
+
+								if (reauthorize) {
+									setMeta('new');
+									setAllow(true);
+								}
+								saveResults.length = 0;
+
+								// Late opener A arrives AFTER cache_evict was broadcast while evictLock is still held.
+								if (!appA) {
+									appA = connect(c, {
+										tabId: 'tab-a',
+										multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+										transport: makeTransport(),
+										cache: cacheA,
+										cacheSaveDebounceMs: 10
+									});
+								}
+								hA = appA.items({ board: 'b1' }).window();
+								const observedMetas: unknown[] = [hA.meta()];
+								const unsubA = hA.subscribeIds(() => {
+									observedMetas.push(hA!.meta());
+								});
+								await new Promise((r) => setTimeout(r, 15));
+								expect(observedMetas).not.toContain('old');
+
+								// Release unrelated read so B completes eviction and releases evictLock.
+								unrelatedRelease.resolve();
+								if (!reauthorize) {
+									await expect.poll(() => hA!.status()).toBe('revoked');
+									expect(hA.meta()).toBeUndefined();
+									expect(await store.load(key)).toBeUndefined();
+								} else {
+									await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
+									await hA.refresh();
+									await server.commit(
+										'items',
+										{ tenantId: principal.tenantId, params: { board: 'b1' } },
+										(emit) => {
+											emit.upsert({ id: '1', score: 1, title: 'v1' });
+										}
+									);
+									await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+									const stored = await store.load(key);
+									expect(stored?.meta).toBe('new');
+									expect(readRowTitle(stored?.rows['1']?.row)).toBe('v1');
+									expect(saveResults.length).toBeGreaterThanOrEqual(2);
+									expect(saveResults.every(Boolean)).toBe(true);
+								}
+								expect(observedMetas).not.toContain('old');
+								unsubA();
+							} finally {
+								unrelatedRelease.resolve();
+								hA?.dispose();
+								hOther?.dispose();
+								hB.dispose();
+								appA?.$client.dispose();
+								appB.$client.dispose();
+								server.dispose();
+							}
+						}
+					}
+				}
+			}
+		}, 45_000);
+
+		it('R5.12b (P1): BFCache restoration during unfinished cross-tab eviction waits for eviction before renewing permit and persisting', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const initialSource of ['hydrated', 'server'] as const) {
+				for (const closeB of [false, true] as const) {
+					for (const kind of ['http', 'ws'] as const) {
+						for (const busMode of modes) {
+							const { c, server, setMeta, setAllow } = makeMetaServer('old');
+							const store = memoryCacheAdapter();
+							const bus = createMemoryMultiTabBus();
+							const channel = `r512b-${initialSource}-${String(closeB)}-${kind}-${busMode}-${crypto.randomUUID()}`;
+							const targetA = new EventTarget();
+							const unrelatedEntered = gate();
+							const unrelatedRelease = gate();
+							let pauseUnrelated = false;
+							const saveResults: boolean[] = [];
+							const makePort = (tabId: string) =>
+								busMode === 'broadcast'
+									? createBroadcastChannelPort(channel)
+									: bus.createTabPort(tabId);
+							const makeTransport = () =>
+								kind === 'http'
+									? httpSseTransport(base, {
+											fetch: (i, init) => server.fetch(new Request(i, init))
+										})
+									: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+							const cacheB: CacheAdapter = {
+								...store,
+								readForOpen: async (k, id) => {
+									const res = await store.readForOpen!(k, id);
+									if (pauseUnrelated && id.scopeKey.includes('"other"')) {
+										pauseUnrelated = false;
+										unrelatedEntered.resolve();
+										await unrelatedRelease.promise;
+									}
+									return res;
+								}
+							};
+							const countedB = countingCache(cacheB);
+							const cacheA: CacheAdapter = {
+								...store,
+								async saveAtomic(k, record, version, permit) {
+									const ok = await store.saveAtomic(k, record, version, permit);
+									saveResults.push(ok);
+									return ok;
+								}
+							};
+							const countedA = countingCache(cacheA);
+							const appB = connect(c, {
+								tabId: 'tab-b',
+								multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+								transport: makeTransport(),
+								cache: countedB.cache,
+								cacheSaveDebounceMs: 10
+							});
+							let appA!: ReturnType<typeof connect<typeof c.feeds>>;
+							{
+								using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
+								using _rem = stubGlobal(
+									'removeEventListener',
+									targetA.removeEventListener.bind(targetA)
+								);
+								appA = connect(c, {
+									tabId: 'tab-a',
+									multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+									transport: makeTransport(),
+									cache: countedA.cache,
+									cacheSaveDebounceMs: 10
+								});
+							}
+							let hA: ReturnType<ReturnType<typeof appA.items>['window']> | undefined;
+							let hB: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+							let hOther: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+							try {
+								if (initialSource === 'hydrated') {
+									const seeder = connect(c, {
+										tabId: 'seeder',
+										multiTab: false,
+										transport: makeTransport(),
+										cache: countedB.cache,
+										cacheSaveDebounceMs: 10
+									});
+									const hs = seeder.items({ board: 'b1' }).window();
+									await expect.poll(() => hs.status()).toBe('live');
+									await expect.poll(() => countedB.keys().length > 0).toBe(true);
+									hs.dispose();
+									seeder.$client.dispose();
+								}
+
+								hA = appA.items({ board: 'b1' }).window();
+								hB = appB.items({ board: 'b1' }).window();
+								await expect.poll(() => hA!.status() === 'live' && hB!.status() === 'live').toBe(true);
+								await expect.poll(() => countedA.keys().length + countedB.keys().length > 0).toBe(true);
+								const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
+								await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
+
+								// 1) Suspend mounted Tab A via persisted pagehide.
+								targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+								await expect.poll(() => appA.$client.isConnected()).toBe(false);
+
+								// 2) Hold B's eviction on evictLock behind an unrelated read.
+								pauseUnrelated = true;
+								hOther = appB.items({ board: 'other' }).window();
+								await unrelatedEntered.promise;
+
+								const scopeKey = makeScopeKey('items', { board: 'b1' });
+								setAllow(false);
+								server.revokeScope(principal.principalId, scopeKey);
+								await expect.poll(() => hB!.status()).toBe('revoked');
+
+								let evictLockFree = true;
+								await bus.locks.request(
+									`sync-resource:evict:${scopeKey}`,
+									{ ifAvailable: true },
+									async (acquired) => {
+										evictLockFree = acquired;
+									}
+								);
+								expect(evictLockFree).toBe(false);
+								expect((await store.load(key))?.meta).toBe('old');
+
+								if (closeB) {
+									hB.dispose();
+									appB.$client.dispose();
+								}
+								setMeta('new');
+								setAllow(true);
+								saveResults.length = 0;
+
+								// 3) Resume Tab A BEFORE B's eviction finishes.
+								targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+								await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
+
+								// 4) Release B's unrelated read so eviction completes, then refresh & commit delta on A.
+								unrelatedRelease.resolve();
+								await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
+
+								await hA.refresh();
+								await server.commit(
+									'items',
+									{ tenantId: principal.tenantId, params: { board: 'b1' } },
+									(emit) => {
+										emit.upsert({ id: '1', score: 1, title: 'v1' });
+									}
+								);
+								await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+								const stored = await store.load(key);
+								expect(stored?.meta).toBe('new');
+								expect(readRowTitle(stored?.rows['1']?.row)).toBe('v1');
+								expect(saveResults.length).toBeGreaterThanOrEqual(2);
+								expect(saveResults.every(Boolean)).toBe(true);
+							} finally {
+								unrelatedRelease.resolve();
+								hA?.dispose();
+								hOther?.dispose();
+								hB?.dispose();
+								appA.$client.dispose();
+								appB.$client.dispose();
+								server.dispose();
+							}
+						}
+					}
+				}
+			}
+		}, 45_000);
+
+		it('R5.12c (P1): newly created client A opening after Tab B disposed during unfinished saveAtomic never retains stale metadata', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const adapterMode of ['delayed-readForOpen', 'delayed-load', 'unmodified-memory'] as const) {
+				for (const busMode of modes) {
+					const { c, server, setMeta } = makeMetaServer('old');
+					const store = memoryCacheAdapter();
+					const bus = createMemoryMultiTabBus();
+					const channel = `r512c-${adapterMode}-${busMode}-${crypto.randomUUID()}`;
+					let pauseSaveB = false;
+					let pauseReadA = false;
+					const saveEntered = gate();
+					const saveRelease = gate();
+					const readEntered = gate();
+					const readRelease = gate();
+					const cacheB: CacheAdapter = {
+						...store,
+						async saveAtomic(k, record, version, permit) {
+							if (pauseSaveB) {
+								pauseSaveB = false;
+								saveEntered.resolve();
+								await saveRelease.promise;
+							}
+							return store.saveAtomic(k, record, version, permit);
+						}
+					};
+					const countedB = countingCache(cacheB);
+					const cacheA: CacheAdapter =
+						adapterMode === 'unmodified-memory'
+							? store
+							: {
+									load: async (k) => {
+										const rec = await store.load(k);
+										if (adapterMode === 'delayed-load' && pauseReadA) {
+											pauseReadA = false;
+											readEntered.resolve();
+											await readRelease.promise;
+										}
+										return rec;
+									},
+									saveAtomic: (k, rec, ver, permit) => store.saveAtomic(k, rec, ver, permit),
+									delete: (k) => store.delete(k),
+									clearAll: () => store.clearAll(),
+									...(adapterMode === 'delayed-readForOpen'
+										? {
+												readForOpen: async (k, id) => {
+													const res = await store.readForOpen!(k, id);
+													if (pauseReadA) {
+														pauseReadA = false;
+														readEntered.resolve();
+														await readRelease.promise;
+													}
+													return res;
+												}
+											}
+										: {})
+								};
+					const makePort = (tabId: string) =>
+						busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
+					const makeTransport = () =>
+						httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+
+					const appB = connect(c, {
+						tabId: 'tab-b',
+						multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+						transport: makeTransport(),
+						cache: countedB.cache,
+						cacheSaveDebounceMs: 10
+					});
+					const hB = appB.items({ board: 'b1' }).window();
+					let appA: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let hA: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+					try {
+						await expect.poll(() => hB.status()).toBe('live');
+						await expect.poll(() => countedB.keys().length > 0).toBe(true);
+						const key = countedB.keys()[0]!;
+						await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
+
+						// 1) B refreshes old -> new with storage commit paused.
+						pauseSaveB = true;
+						setMeta('new');
+						await hB.refresh();
+						await saveEntered.promise;
+
+						// 2) Dispose B BEFORE A is even constructed (A never receives teardown cache_saved).
+						hB.dispose();
+						appB.$client.dispose();
+						await bus.locks.request(channel, {}, async () => {});
+
+						// 3) Create brand-new client A and open the cached window while B's saveAtomic holds cacheLock.
+						pauseReadA = adapterMode !== 'unmodified-memory';
+						appA = connect(c, {
+							tabId: 'tab-a',
+							multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+							transport: makeTransport(),
+							cache: cacheA,
+							cacheSaveDebounceMs: 10
+						});
+						hA = appA.items({ board: 'b1' }).window();
+						if (adapterMode !== 'unmodified-memory') {
+							await readEntered.promise;
+						} else {
+							await new Promise((r) => setTimeout(r, 15));
+						}
+
+						// 4) Complete B's commit and release A's read (if delayed).
+						saveRelease.resolve();
+						await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
+						readRelease.resolve();
+
+						// 5) Deliver authoritative row delta; A must show 'new' metadata and persist checkpoint 1.
+						await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
+						await server.commit(
+							'items',
+							{ tenantId: principal.tenantId, params: { board: 'b1' } },
+							(emit) => {
+								emit.upsert({ id: '1', score: 1, title: 'v1' });
+							}
+						);
+						await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+						expect(hA.meta()).toBe('new');
+						expect((await store.load(key))?.meta).toBe('new');
+					} finally {
+						saveRelease.resolve();
+						readRelease.resolve();
+						hA?.dispose();
+						hB.dispose();
+						appA?.$client.dispose();
+						appB.$client.dispose();
+						server.dispose();
+					}
+				}
+			}
+		}, 35_000);
+
+		it('R5.12d: persisted pagehide emits a single teardown cache_saved broadcast with zero duplicates in multi-tab and flushes once in standalone', async () => {
+			// Part A: Multi-tab persisted pagehide emits 1 teardown cache_saved (never 2 identical) and zero duplicates.
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const store = memoryCacheAdapter();
+				const bus = createMemoryMultiTabBus();
+				const target = new EventTarget();
+				const savedAts: number[] = [];
+				const rawPort = bus.createTabPort('tab-a');
+				const port = {
+					send(message: string) {
+						if (message.startsWith('C\t')) {
+							const parsed: unknown = JSON.parse(message.slice(2));
+							if (
+								isJsonObject(parsed) &&
+								parsed.type === 'cache_saved' &&
+								typeof parsed.savedAt === 'number'
+							) {
+								savedAts.push(parsed.savedAt);
+							}
+						}
+						rawPort.send(message);
+					},
+					onMessage: (listener: (message: string) => void) => rawPort.onMessage(listener),
+					dispose: () => rawPort.dispose()
+				};
+				const counted = countingCache(store);
+				let app!: ReturnType<typeof connect<typeof c.feeds>>;
+				{
+					using _add = stubGlobal('addEventListener', target.addEventListener.bind(target));
+					using _rem = stubGlobal('removeEventListener', target.removeEventListener.bind(target));
+					app = connect(c, {
+						tabId: 'tab-a',
+						multiTab: { port, locks: bus.locks },
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 5000
+					});
+				}
+				const h = app.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => h.status() === 'live' && counted.writes() === 1).toBe(true);
+					await publish({ id: 'r1', score: 2, title: 'before-hide' });
+					await expect.poll(() => h.row('r1')?.title).toBe('before-hide');
+					savedAts.length = 0;
+
+					target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+					// Exactly 1 teardown notification synchronously (role-change alone, not doubled by #pageHide).
+					expect(savedAts.length).toBe(1);
+					await expect.poll(() => counted.writes()).toBe(2);
+					await new Promise((r) => setTimeout(r, 20));
+					// Never emits identical duplicate cache_saved notifications for the same savedAt.
+					expect(new Set(savedAts).size).toBe(savedAts.length);
+				} finally {
+					h.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// Part B: Standalone persisted pagehide flushes pending debounced save once.
+			{
+				const { c, server, publish } = makeSimpleServer();
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const target = new EventTarget();
+				let app!: ReturnType<typeof connect<typeof c.feeds>>;
+				{
+					using _add = stubGlobal('addEventListener', target.addEventListener.bind(target));
+					using _rem = stubGlobal('removeEventListener', target.removeEventListener.bind(target));
+					app = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: counted.cache,
+						cacheSaveDebounceMs: 5000
+					});
+				}
+				const h = app.items({ board: 'b1' }).window();
+				try {
+					await expect.poll(() => h.status() === 'live' && counted.writes() === 1).toBe(true);
+					await publish({ id: 'r1', score: 2, title: 'standalone-hide' });
+					await expect.poll(() => h.row('r1')?.title).toBe('standalone-hide');
+					expect(counted.writes()).toBe(1);
+
+					target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+					await expect.poll(() => counted.writes()).toBe(2);
+				} finally {
+					h.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
 			}
 		}, 15_000);
 	});
