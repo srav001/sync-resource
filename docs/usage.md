@@ -270,7 +270,7 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   Any transactional backend (such as SQLite on OPFS) can implement `CacheTransaction` with `get`, `put`, and `each`.
   Keep callbacks and their follow-up operations in the same transaction, and resolve with the value passed to `set`
   only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Custom `CacheAdapter`
-  implementations may also provide optional `touchSavedAt(key, touch)` (already implemented by
+  implementations may also provide optional `touchSavedAt(key, touch, permit?)` (already implemented by
   `transactionalCacheAdapter` and `memoryCacheAdapter`) to advance stored snapshot freshness in place when deduplicating
   identical-content snapshots. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache

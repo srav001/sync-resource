@@ -861,14 +861,15 @@ export class ClientKernel {
 			rows: new Map(replica.rows),
 			tombstones: new Map(replica.tombstones),
 			valueRow: replica.valueRow,
-			attached: new Map([...replica.attached].map(([kind, map]) => [kind, new Map(map)]))
+			attached: new Map([...replica.attached].map(([kind, map]) => [kind, new Map(map)])),
+			prunedThrough: replica.prunedThrough
 		};
 		return (base) => this.#advanceRecord(snapWindow, snapReplica, principalKey, epoch, accessGen, base);
 	}
 
 	#advanceRecord(
 		window: WindowState,
-		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached' | 'prunedThrough'>,
 		principalKey: string,
 		epoch: string,
 		accessGen: number,

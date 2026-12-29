@@ -33,9 +33,7 @@ interface CacheOpen {
 	readonly permit: CachePermit;
 }
 
-export interface CacheFreshnessTouch {
-	readonly contractVersion: string;
-	readonly principalKey: string;
+export interface CacheFreshnessTouch extends CacheIdentity {
 	readonly epoch: string;
 	readonly accessGen: number;
 	readonly checkpoint: number;
@@ -46,7 +44,7 @@ export interface CacheFreshnessTouch {
 export interface CacheAdapter extends KernelCacheAdapter {
 	saveAtomic(...args: [...Parameters<KernelCacheAdapter['saveAtomic']>, permit?: CachePermit]): Promise<boolean>;
 	readForOpen?(key: string, identity: CacheIdentity): Promise<CacheOpen>;
-	touchSavedAt?(key: string, touch: CacheFreshnessTouch): Promise<boolean>;
+	touchSavedAt?(key: string, touch: CacheFreshnessTouch, permit?: CachePermit): Promise<boolean>;
 	fence?(key: string, fence: CacheFence): Promise<void>;
 	revokeScope?(identity: CacheIdentity): Promise<void>;
 }
@@ -178,23 +176,27 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 					});
 				});
 			}),
-		touchSavedAt: (key, touch) =>
+		touchSavedAt: (key, touch, permit) =>
 			transaction<boolean>('readwrite', (store, set) => {
-				store.get(key, (entry) => {
-					const record = recordOf(entry);
-					const accepted =
-						record !== undefined &&
-						record.contractVersion === touch.contractVersion &&
-						record.principalKey === touch.principalKey &&
-						record.epoch === touch.epoch &&
-						(record.accessGen ?? 0) === touch.accessGen &&
-						record.checkpoint === touch.checkpoint &&
-						(record.savedAt ?? 0) === touch.fromSavedAt &&
-						touch.savedAt > touch.fromSavedAt;
-					if (accepted) {
-						store.put(key, { ...record, savedAt: touch.savedAt });
-					}
-					set(accepted);
+				store.get(scopeKey(touch), (scope) => {
+					store.get(key, (entry) => {
+						const record = recordOf(entry);
+						const accepted =
+							tokenOf(scope) === permit?.scopeToken &&
+							record !== undefined &&
+							record.contractVersion === touch.contractVersion &&
+							record.principalKey === touch.principalKey &&
+							record.scopeKey === touch.scopeKey &&
+							record.epoch === touch.epoch &&
+							(record.accessGen ?? 0) === touch.accessGen &&
+							record.checkpoint === touch.checkpoint &&
+							(record.savedAt ?? 0) === touch.fromSavedAt &&
+							touch.savedAt > touch.fromSavedAt;
+						if (accepted) {
+							store.put(key, { ...record, savedAt: touch.savedAt });
+						}
+						set(accepted);
+					});
 				});
 			}),
 		fence,

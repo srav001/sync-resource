@@ -960,7 +960,7 @@ export class ReplicaStore {
 
 	advanceCachedWindow(
 		window: WindowState,
-		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached' | 'prunedThrough'>,
 		base: {
 			readonly checkpoint: number;
 			readonly ids: readonly string[];
@@ -974,6 +974,7 @@ export class ReplicaStore {
 		if (
 			window.at <= base.checkpoint ||
 			window.pageAt > base.checkpoint ||
+			replica.prunedThrough > base.checkpoint ||
 			(window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint)
 		) {
 			return undefined;
@@ -1002,10 +1003,7 @@ export class ReplicaStore {
 				if (this.#fits(baseTarget, chosen, config, true)) {
 					merged.set(key, chosen);
 				}
-			} else if (
-				(replica.tombstones.get(key)?.rev ?? -Infinity) < stored.rev &&
-				!this.#fits(window, baseRow, config, true)
-			) {
+			} else if ((replica.tombstones.get(key)?.rev ?? -Infinity) < stored.rev) {
 				merged.set(key, baseRow);
 			}
 		}

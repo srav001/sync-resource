@@ -961,6 +961,7 @@ class CacheSaveScheduler {
 
 	async #touchFreshness(
 		key: string,
+		scopeKey: string,
 		existing: CachedWindowRecord | undefined,
 		existingPos: CachePosition,
 		existingFp: string,
@@ -969,15 +970,20 @@ class CacheSaveScheduler {
 	): Promise<void> {
 		const cache = this.#deps.cache;
 		const touched = cache.touchSavedAt
-			? await cache.touchSavedAt(key, {
-					contractVersion: this.#deps.version,
-					principalKey: this.#deps.principalKey,
-					epoch: existingPos.epoch,
-					accessGen: existingPos.accessGen,
-					checkpoint: existingPos.checkpoint,
-					fromSavedAt: existingPos.savedAt,
-					savedAt: incomingPos.savedAt
-				})
+			? await cache.touchSavedAt(
+					key,
+					{
+						contractVersion: this.#deps.version,
+						principalKey: this.#deps.principalKey,
+						scopeKey,
+						epoch: existingPos.epoch,
+						accessGen: existingPos.accessGen,
+						checkpoint: existingPos.checkpoint,
+						fromSavedAt: existingPos.savedAt,
+						savedAt: incomingPos.savedAt
+					},
+					permit
+				)
 			: existing
 				? await cache.saveAtomic(key, { ...existing, savedAt: incomingPos.savedAt }, this.#deps.version, permit)
 				: true;
@@ -1058,7 +1064,6 @@ class CacheSaveScheduler {
 			if (stored !== undefined) {
 				this.#deps.observeClock(stored.savedAt);
 				existingPos = recordPosition(stored);
-				existingFp = safeRecordFingerprint(stored, this.#deps.onError);
 				regressed =
 					persisted !== undefined &&
 					existingPos.epoch === persisted.position.epoch &&
@@ -1093,6 +1098,15 @@ class CacheSaveScheduler {
 					return;
 				}
 				if (
+					stored !== undefined &&
+					existingPos.accessGen === incomingPos.accessGen &&
+					existingPos.epoch === incomingPos.epoch &&
+					existingPos.checkpoint === incomingPos.checkpoint &&
+					existingPos.rowCount === incomingPos.rowCount
+				) {
+					existingFp = safeRecordFingerprint(stored, this.#deps.onError);
+				}
+				if (
 					shouldSkipPersist(
 						existingPos,
 						existingFp,
@@ -1105,6 +1119,7 @@ class CacheSaveScheduler {
 						if (existingFp === fingerprint && incomingPos.savedAt > existingPos.savedAt) {
 							await this.#touchFreshness(
 								key,
+								record.scopeKey,
 								stored,
 								existingPos,
 								existingFp,
