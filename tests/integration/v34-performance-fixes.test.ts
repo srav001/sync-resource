@@ -290,6 +290,7 @@ function countingCache(
 		delete: (key) => inner.delete(key),
 		clearAll: () => inner.clearAll(),
 		readForOpen: inner.readForOpen?.bind(inner),
+		touchSavedAt: inner.touchSavedAt?.bind(inner),
 		fence: inner.fence?.bind(inner),
 		revokeScope: inner.revokeScope
 			? async (fence) => {
@@ -7512,19 +7513,28 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					await expect.poll(() => tabC!.$client.role()).toBe('leader');
 					await expect.poll(() => wC!.status()).toBe('live');
 
-					// Post-handoff live delta on stale snapshot window C MUST NOT regress meta or savedAt.
-					rowTitle = 'post-handoff';
+					// Post-handoff live deltas (cp=1, cp=2) on stale snapshot window C MUST advance storage checkpoint & row while preserving newer meta & savedAt!
+					rowTitle = 'v1';
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
-						emit.upsert({ id: '1', score: 1, title: 'post-handoff' });
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
 					});
-					await expect.poll(() => wC!.row('1')?.title).toBe('post-handoff');
+					await expect.poll(() => wC!.row('1')?.title).toBe('v1');
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
 
-					const wBarrier = tabC.items({ board: 'barrier' }).window();
-					await expect.poll(() => wBarrier.status()).toBe('live');
-					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
-					wBarrier.dispose();
+					rowTitle = 'v2';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v2' });
+					});
+					await expect.poll(() => wC!.row('1')?.title).toBe('v2');
+
+					// Dispose surviving client and inspect storage BEFORE online reopen/replay.
+					wC!.dispose();
+					tabC!.$client.dispose();
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
 
 					const stored = await store.load(key);
+					expect(stored?.checkpoint).toBe(2);
+					expect(readRowTitle(stored?.rows['1']?.row)).toBe('v2');
 					expect(stored?.meta).toBeNull();
 					expect(stored?.savedAt).toBe(savedBeforeHandoff);
 
@@ -7532,7 +7542,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					wReopen = reopened.items({ board: 'b1' }).window();
 					await expect.poll(() => wReopen!.status()).toBe('live');
 					expect(wReopen.meta()).toBeNull();
-					expect(wReopen.row('1')?.title).toBe('post-handoff');
+					expect(wReopen.row('1')?.title).toBe('v2');
 				} finally {
 					wReopen?.dispose();
 					reopened?.$client.dispose();
@@ -7620,9 +7630,11 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					await expect.poll(() => wC!.status()).toBe('live');
 
 					await wC.refresh();
+					await expect.poll(async () => (await store.load(key))?.next).toBe('cursor-1');
 					await wB.refresh();
 					await wB.extend();
 					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
+					const savedBeforeHandoff = (await store.load(key))?.savedAt ?? 0;
 
 					if (handoff === 'A->B->C') {
 						wA.dispose();
@@ -7639,18 +7651,28 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					await expect.poll(() => tabC!.$client.role()).toBe('leader');
 					await expect.poll(() => wC!.status()).toBe('live');
 
-					rowTitle = 'two';
+					rowTitle = 'v1';
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
-						emit.upsert({ id: '1', score: 1, title: 'two' });
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
 					});
-					await expect.poll(() => wC!.row('1')?.title).toBe('two');
+					await expect.poll(() => wC!.row('1')?.title).toBe('v1');
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
 
-					const wBarrier = tabC.items({ board: 'barrier' }).window({ limit: 1 });
-					await expect.poll(() => wBarrier.status()).toBe('live');
-					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
-					wBarrier.dispose();
+					rowTitle = 'v2';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v2' });
+					});
+					await expect.poll(() => wC!.row('1')?.title).toBe('v2');
 
-					expect((await store.load(key))?.next).toBe('end');
+					wC!.dispose();
+					tabC!.$client.dispose();
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
+
+					const stored = await store.load(key);
+					expect(stored?.checkpoint).toBe(2);
+					expect(readRowTitle(stored?.rows['1']?.row)).toBe('v2');
+					expect(stored?.next).toBe('end');
+					expect(stored?.savedAt).toBe(savedBeforeHandoff);
 				} finally {
 					wA.dispose();
 					wB?.dispose();
@@ -7709,18 +7731,29 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					currentMeta = undefined;
 					await h2.refresh();
 					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+					const savedBeforeDispose = (await store.load(key))?.savedAt ?? 0;
 					h2.dispose();
 
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
-						emit.upsert({ id: '1', score: 1, title: 'delta' });
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
 					});
-					await expect.poll(() => h1.row('1')?.title).toBe('delta');
-					const wBarrier = app.items({ board: 'barrier' }).window();
-					await expect.poll(() => wBarrier.status()).toBe('live');
-					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
-					wBarrier.dispose();
+					await expect.poll(() => h1.row('1')?.title).toBe('v1');
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
 
-					expect((await store.load(key))?.meta).toBeUndefined();
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v2' });
+					});
+					await expect.poll(() => h1.row('1')?.title).toBe('v2');
+
+					h1.dispose();
+					app.$client.dispose();
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
+
+					const stored = await store.load(key);
+					expect(stored?.checkpoint).toBe(2);
+					expect(readRowTitle(stored?.rows['1']?.row)).toBe('v2');
+					expect(stored?.meta).toBeUndefined();
+					expect(stored?.savedAt).toBe(savedBeforeDispose);
 				} finally {
 					h1.dispose();
 					h2.dispose();
@@ -7797,23 +7830,33 @@ describe('v3.4.0 performance and protocol fixes', () => {
 					page1Meta = undefined;
 					await wA.refresh();
 					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+					const savedBeforeHandoff = (await store.load(key))?.savedAt ?? 0;
 
 					wA.dispose();
 					tabA.$client.dispose();
 					await expect.poll(() => tabB.$client.role()).toBe('leader');
 
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
-						emit.upsert({ id: '1', score: 1, title: 'after-handoff' });
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
 					});
-					await expect.poll(() => wB.row('1')?.title).toBe('after-handoff');
-					const wBarrier = tabB.items({ board: 'barrier' }).window({ limit: 1 });
-					await expect.poll(() => wBarrier.status()).toBe('live');
-					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
-					wBarrier.dispose();
+					await expect.poll(() => wB.row('1')?.title).toBe('v1');
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v2' });
+					});
+					await expect.poll(() => wB.row('1')?.title).toBe('v2');
+
+					wB.dispose();
+					tabB.$client.dispose();
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
 
 					const finalRecord = await store.load(key);
+					expect(finalRecord?.checkpoint).toBe(2);
+					expect(readRowTitle(finalRecord?.rows['1']?.row)).toBe('v2');
 					expect(finalRecord?.meta).toBeUndefined();
 					expect(finalRecord?.next).toBe('cursor-1');
+					expect(finalRecord?.savedAt).toBe(savedBeforeHandoff);
 				} finally {
 					wA.dispose();
 					wB.dispose();
@@ -7824,137 +7867,156 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 		}, 15_000);
 
-		it('R5.6 #2 (P1): identical-content joiner deduplication preserves confirmed freshness against slow speculative refresh after joiner closes', async () => {
+		it('R5.6 #2 (P1): identical-content joiner deduplication durably touches savedAt against slow speculative refresh whether joiner closes after or while queued', async () => {
 			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
-			for (const [initialMeta, staleMeta] of [
-				[null, undefined],
-				[undefined, null]
-			] as const) {
-				let currentMeta: JsonValue | undefined = initialMeta;
-				const items = collection('items', {
-					params: paramsCodec,
-					item: rowCodec,
-					key: (r) => r.id,
-					sort: (r) => [r.score, r.id],
-					meta: metaCodec
-				});
-				const c = contract({ items });
-				const log = txLog();
-				let delayCheck = false;
-				const checkEntered = gate();
-				const checkRelease = gate();
-				const server = serve(
-					c,
-					{
-						items: {
-							speculativeRead: true,
-							check: async () => {
-								if (delayCheck) {
-									delayCheck = false;
-									checkEntered.resolve();
-									await checkRelease.promise;
-								}
-							},
-							snapshot: () => ({
-								at: log.head(principal.tenantId),
-								items: [{ id: '1', score: 1, title: 'one' }],
-								range: {},
-								next: 'end',
-								meta: currentMeta
-							})
+			for (const closeWhileQueued of [false, true]) {
+				for (const [initialMeta, staleMeta] of [
+					[null, undefined],
+					[undefined, null]
+				] as const) {
+					let currentMeta: JsonValue | undefined = initialMeta;
+					const items = collection('items', {
+						params: paramsCodec,
+						item: rowCodec,
+						key: (r) => r.id,
+						sort: (r) => [r.score, r.id],
+						meta: metaCodec
+					});
+					const c = contract({ items });
+					const log = txLog();
+					let delayCheck = false;
+					const checkEntered = gate();
+					const checkRelease = gate();
+					const server = serve(
+						c,
+						{
+							items: {
+								speculativeRead: true,
+								check: async () => {
+									if (delayCheck) {
+										delayCheck = false;
+										checkEntered.resolve();
+										await checkRelease.promise;
+									}
+								},
+								snapshot: () => ({
+									at: log.head(principal.tenantId),
+									items: [{ id: '1', score: 1, title: 'one' }],
+									range: {},
+									next: 'end',
+									meta: currentMeta
+								})
+							}
+						},
+						{ log, authenticate: () => principal }
+					);
+					const makeTransport = () =>
+						httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+					const bus = createAsyncMultiTabBus();
+					const store = memoryCacheAdapter();
+					const saveStarted = gate();
+					const saveRelease = gate();
+					let blockInitial = true;
+					let initialSavedAt = 0;
+					const counted = countingCache(store, {
+						async beforeSave(_key, record) {
+							if (blockInitial) {
+								blockInitial = false;
+								initialSavedAt = record.savedAt ?? 0;
+								saveStarted.resolve();
+								await saveRelease.promise;
+							}
 						}
-					},
-					{ log, authenticate: () => principal }
-				);
-				const makeTransport = () =>
-					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
-				const bus = createAsyncMultiTabBus();
-				const store = memoryCacheAdapter();
-				const saveStarted = gate();
-				const saveRelease = gate();
-				let blockInitial = true;
-				const counted = countingCache(store, {
-					async beforeSave() {
-						if (blockInitial) {
-							blockInitial = false;
-							saveStarted.resolve();
-							await saveRelease.promise;
-						}
-					}
-				});
-				const tabA = connect(c, {
-					tabId: 'tab-a',
-					transport: makeTransport(),
-					cache: counted.cache,
-					cacheSaveDebounceMs: 10,
-					multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
-				});
-				const wA = tabA.items({ board: 'b1' }).window();
-				let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
-				let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
-				let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
-				try {
-					await saveStarted.promise;
-
-					// A starts a slow speculative refresh reading staleMeta (snapshotSeq = 2).
-					currentMeta = staleMeta;
-					delayCheck = true;
-					const staleRefresh = wA.refresh();
-					await checkEntered.promise;
-
-					// B joins and reads initialMeta (snapshotSeq = 3), identical content to A's blocked initial write (1).
-					currentMeta = initialMeta;
-					tabB = connect(c, {
-						tabId: 'tab-b',
+					});
+					const tabA = connect(c, {
+						tabId: 'tab-a',
 						transport: makeTransport(),
 						cache: counted.cache,
 						cacheSaveDebounceMs: 10,
-						multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+						multiTab: { port: bus.createTabPort('tab-a'), locks: bus.locks }
 					});
-					wB = tabB.items({ board: 'b1' }).window();
-					await expect.poll(() => wB!.status()).toBe('live');
+					const wA = tabA.items({ board: 'b1' }).window();
+					let tabB: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wB: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+					let reopened: ReturnType<typeof connect<typeof c.feeds>> | undefined;
+					let wReopen: ReturnType<ReturnType<typeof tabA.items>['window']> | undefined;
+					let staleRefresh: Promise<void> | undefined;
+					try {
+						await saveStarted.promise;
 
-					// Release A's initial write (1); B deduplicates (0 extra writes for key) and broadcasts cache_confirm(1 -> 3).
-					saveRelease.resolve();
-					await expect.poll(() => counted.writes()).toBe(1);
-					const key = counted.keys()[0]!;
+						// A starts a slow speculative refresh reading staleMeta (snapshotSeq = 2).
+						currentMeta = staleMeta;
+						delayCheck = true;
+						staleRefresh = wA.refresh();
+						await checkEntered.promise;
 
-					// Flush barrier on B so B's deduplication & cache_confirm settle before B closes.
-					const wBarrierB = tabB.items({ board: 'barrier-b' }).window();
-					await expect.poll(() => wBarrierB.status()).toBe('live');
-					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
-					wBarrierB.dispose();
-					expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
+						// B joins and reads initialMeta (snapshotSeq = 3), identical content to A's blocked initial write (1).
+						currentMeta = initialMeta;
+						tabB = connect(c, {
+							tabId: 'tab-b',
+							transport: makeTransport(),
+							cache: counted.cache,
+							cacheSaveDebounceMs: 10,
+							multiTab: { port: bus.createTabPort('tab-b'), locks: bus.locks }
+						});
+						wB = tabB.items({ board: 'b1' }).window();
+						await expect.poll(() => wB!.status()).toBe('live');
 
-					// Close B, then release A's slow speculative refresh (2) — must be rejected by confirmed freshness (3)!
-					wB.dispose();
-					tabB.$client.dispose();
-					checkRelease.resolve();
-					await staleRefresh;
+						if (closeWhileQueued) {
+							// Case (b): Close B WHILE B's deduplication is still queued behind A's blocked save!
+							wB.dispose();
+							tabB.$client.dispose();
+							saveRelease.resolve();
+							await expect.poll(() => counted.writes()).toBe(1);
+						} else {
+							// Case (a): Release A's initial write (1); B deduplicates via touchSavedAt (0 extra saveAtomic writes), then B closes.
+							saveRelease.resolve();
+							await expect.poll(() => counted.writes()).toBe(1);
+							const keyBeforeClose = counted.keys()[0]!;
+							const wBarrierB = tabB.items({ board: 'barrier-b' }).window();
+							await expect.poll(() => wBarrierB.status()).toBe('live');
+							await expect.poll(() => counted.keys().some((k) => k !== keyBeforeClose)).toBe(true);
+							wBarrierB.dispose();
+							wB.dispose();
+							tabB.$client.dispose();
+						}
 
-					const wBarrierA = tabA.items({ board: 'barrier-a' }).window();
-					await expect.poll(() => wBarrierA.status()).toBe('live');
-					await expect.poll(() => counted.keys().filter((k) => k !== key).length).toBeGreaterThanOrEqual(2);
-					wBarrierA.dispose();
+						const key = counted.keys()[0]!;
+						// Wait for B's touchSavedAt to durably bump storage savedAt past A's initial write (1 -> 3).
+						await expect
+							.poll(async () => (await store.load(key))?.savedAt ?? 0)
+							.toBeGreaterThan(initialSavedAt);
 
-					expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
-					expect((await store.load(key))?.meta).toBe(initialMeta);
+						// Release A's slow speculative refresh (2) — must be rejected by storage's durably touched savedAt (3)!
+						checkRelease.resolve();
+						await staleRefresh;
 
-					reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
-					wReopen = reopened.items({ board: 'b1' }).window();
-					await expect.poll(() => wReopen!.status()).toBe('live');
-					expect(wReopen.meta()).toBe(initialMeta);
-				} finally {
-					saveRelease.resolve();
-					checkRelease.resolve();
-					wReopen?.dispose();
-					reopened?.$client.dispose();
-					wB?.dispose();
-					wA.dispose();
-					tabB?.$client.dispose();
-					tabA.$client.dispose();
-					server.dispose();
+						const wBarrierA = tabA.items({ board: 'barrier-a' }).window();
+						await expect.poll(() => wBarrierA.status()).toBe('live');
+						await expect
+							.poll(() => counted.keys().filter((k) => k !== key).length)
+							.toBeGreaterThanOrEqual(closeWhileQueued ? 1 : 2);
+						wBarrierA.dispose();
+
+						expect(counted.keys().filter((k) => k === key)).toHaveLength(1);
+						expect((await store.load(key))?.meta).toBe(initialMeta);
+
+						reopened = connect(c, { multiTab: false, transport: makeTransport(), cache: store });
+						wReopen = reopened.items({ board: 'b1' }).window();
+						await expect.poll(() => wReopen!.status()).toBe('live');
+						expect(wReopen.meta()).toBe(initialMeta);
+					} finally {
+						saveRelease.resolve();
+						checkRelease.resolve();
+						await staleRefresh?.catch(() => {});
+						wReopen?.dispose();
+						reopened?.$client.dispose();
+						wB?.dispose();
+						wA.dispose();
+						tabB?.$client.dispose();
+						tabA.$client.dispose();
+						server.dispose();
+					}
 				}
 			}
 		});
@@ -8039,6 +8101,12 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						// Start h2 whose readForOpen captures the older record (or undefined) and pauses.
 						pauseNextRead = true;
 						h2 = app.items({ board: 'b1' }).window();
+						let h2SawStaleMeta = false;
+						const stopH2 = h2.subscribeIds(() => {
+							if (h2!.meta() === null) {
+								h2SawStaleMeta = true;
+							}
+						});
 						await readPaused.promise;
 
 						// Start slow older speculative refresh on h1 (stale null), then complete newer refresh on h3 (omitted).
@@ -8052,9 +8120,12 @@ describe('v3.4.0 performance and protocol fixes', () => {
 						await h3.refresh();
 						await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
 
-						// Release h2's delayed readForOpen (older record / undefined) — must NOT clobber #persisted!
+						// Release h2's delayed readForOpen (older record / undefined) — must neither hydrate stale meta nor clobber #persisted!
 						readRelease.resolve();
 						await expect.poll(() => h2!.status()).toBe('live');
+						stopH2();
+						expect(h2SawStaleMeta).toBe(false);
+						expect(h2.meta()).toBeUndefined();
 
 						// Now release older speculative refresh — must still be rejected!
 						checkRelease.resolve();
@@ -8154,6 +8225,24 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				const sFrozen1 = kFrozen1.nextSnapshotSeq();
 				const sFrozen2 = kFrozen2.nextSnapshotSeq();
 				expect(sFrozen2).toBeGreaterThan(sFrozen1);
+
+				// Freezing customSyncLog & customTxAdapter AFTER first allocation must remain strictly monotonic across fresh ESM imports!
+				const lateFrozenLog = { ...customSyncLog };
+				const lateFrozenTx = { ...customTxAdapter };
+				const skMod3 = (await import(freshUrl('../../src/core/server-kernel.ts', 'r56-3'))) as {
+					ServerKernel: typeof ServerKernel;
+				};
+				const logMod3 = (await import(freshUrl('../../src/core/log.ts', 'r56-3'))) as { txLog: typeof txLog };
+				const sLateLog1 = new skMod1.ServerKernel(c, lateFrozenLog).nextSnapshotSeq();
+				const sLateTx1 = new skMod1.ServerKernel(c, logMod1.txLog(lateFrozenTx)).nextSnapshotSeq();
+				Object.freeze(lateFrozenLog);
+				Object.freeze(lateFrozenTx);
+				const sLateLog2 = new skMod3.ServerKernel(c, lateFrozenLog).nextSnapshotSeq();
+				const sLateTx2 = new skMod3.ServerKernel(c, logMod3.txLog(lateFrozenTx)).nextSnapshotSeq();
+				expect(sLateLog2).toBeGreaterThan(sLateLog1);
+				expect(sLateTx2).toBeGreaterThan(sLateTx1);
+				expect(lateFrozenLog.head(principal.tenantId)).toBe(0);
+				expect(lateFrozenTx.head(principal.tenantId)).toBe(0);
 
 				const kTx1 = new skMod1.ServerKernel(c, logMod1.txLog(customTxAdapter));
 				const kTx2 = new skMod2.ServerKernel(c, logMod2.txLog(customTxAdapter));

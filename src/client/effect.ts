@@ -35,6 +35,7 @@ export type {
 	CacheAdapter,
 	CachedWindowRecord,
 	CacheEntry,
+	CacheFreshnessTouch,
 	CachePermit,
 	CacheStore,
 	CacheTransaction,

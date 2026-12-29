@@ -29,7 +29,7 @@ import { EventPresenter } from './leader.ts';
 import { PendingLedger } from './ledger.ts';
 import type { LedgerChanges, MutationSpec, PendingMutation } from './ledger.ts';
 import { authoritativeRow, createWindow, flattenRow, markLive, ReplicaStore, sameIds, VALUE_KEY } from './replica.ts';
-import type { ReplicaChanges, ReplicaFeedConfig, RowRecord, Snapshot, WindowState } from './replica.ts';
+import type { ReplicaChanges, ReplicaFeedConfig, RowRecord, ScopeReplica, Snapshot, WindowState } from './replica.ts';
 
 interface CachedRow {
 	readonly row: JsonValue;
@@ -820,6 +820,82 @@ export class ClientKernel {
 			meta: window.meta,
 			attached: Object.fromEntries(attached)
 		};
+	}
+
+	advanceCachedRecord(
+		subId: string,
+		principalKey: string,
+		base: CachedWindowRecord,
+		expected?: CacheCheckpoint
+	): CachedWindowRecord | undefined {
+		const resolved = this.#cacheWindow(subId, expected, principalKey);
+		return (
+			resolved &&
+			this.#advanceRecord(
+				resolved.window,
+				resolved.replica,
+				principalKey,
+				resolved.epoch,
+				resolved.accessGen,
+				base
+			)
+		);
+	}
+
+	captureCacheAdvancer(
+		subId: string,
+		principalKey: string,
+		expected?: CacheCheckpoint
+	): ((base: CachedWindowRecord) => CachedWindowRecord | undefined) | undefined {
+		const resolved = this.#cacheWindow(subId, expected, principalKey);
+		if (!resolved) {
+			return undefined;
+		}
+		const { window, replica, epoch, accessGen } = resolved;
+		const snapWindow = {
+			...window,
+			ids: [...window.ids],
+			attachedRefs: new Map([...window.attachedRefs].map(([kind, refs]) => [kind, new Set(refs)]))
+		};
+		const snapReplica = {
+			rows: new Map(replica.rows),
+			tombstones: new Map(replica.tombstones),
+			valueRow: replica.valueRow,
+			attached: new Map([...replica.attached].map(([kind, map]) => [kind, new Map(map)]))
+		};
+		return (base) => this.#advanceRecord(snapWindow, snapReplica, principalKey, epoch, accessGen, base);
+	}
+
+	#advanceRecord(
+		window: WindowState,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
+		principalKey: string,
+		epoch: string,
+		accessGen: number,
+		base: CachedWindowRecord
+	): CachedWindowRecord | undefined {
+		if (
+			base.contractVersion !== this.contract.version ||
+			base.principalKey !== principalKey ||
+			base.feedName !== window.feedName ||
+			base.scopeKey !== window.scopeKey ||
+			base.queryKey !== window.queryKey ||
+			base.epoch !== epoch ||
+			(base.accessGen ?? 0) < accessGen
+		) {
+			return undefined;
+		}
+		const advanced = this.replica.advanceCachedWindow(window, replica, base);
+		return (
+			advanced && {
+				...base,
+				checkpoint: advanced.checkpoint,
+				accessGen: Math.max(base.accessGen ?? 0, accessGen),
+				ids: advanced.ids,
+				rows: Object.fromEntries(advanced.ids.map((key) => [key, cacheRow(advanced.rows.get(key)!)])),
+				attached: advanced.attached
+			}
+		);
 	}
 
 	#manifestEntry({ window, params, events, pendingGrant }: Subscription): SubAddSpec {

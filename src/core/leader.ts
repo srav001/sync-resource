@@ -41,14 +41,6 @@ type Control =
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string; readonly savedAt?: number }
 	| {
-			readonly type: 'cache_confirm';
-			readonly key: string;
-			readonly epoch: string;
-			readonly accessGen: number;
-			readonly fromSavedAt: number;
-			readonly savedAt: number;
-	  }
-	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
 			readonly subId: string;
@@ -162,9 +154,6 @@ export class TransportLeader {
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
 	readonly #cacheOwnerClaims = new Set<(key: string, owner: string, savedAt: number) => void>();
-	readonly #cacheConfirmations = new Set<
-		(key: string, epoch: string, accessGen: number, fromSavedAt: number, savedAt: number) => void
-	>();
 	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
@@ -295,19 +284,6 @@ export class TransportLeader {
 	claimCacheOwner(key: string, savedAt: number): void {
 		if (this.#state === 'follower' || this.#state === 'electing') {
 			this.#sendControl({ type: 'cache_owner', key, owner: this.options.tabId, savedAt });
-		}
-	}
-
-	onCacheConfirm(
-		listener: (key: string, epoch: string, accessGen: number, fromSavedAt: number, savedAt: number) => void
-	): () => void {
-		this.#cacheConfirmations.add(listener);
-		return () => this.#cacheConfirmations.delete(listener);
-	}
-
-	broadcastCacheConfirm(key: string, epoch: string, accessGen: number, fromSavedAt: number, savedAt: number): void {
-		if (this.#locks && this.#state !== 'paused' && this.#state !== 'disposed' && savedAt > fromSavedAt) {
-			this.#sendControl({ type: 'cache_confirm', key, epoch, accessGen, fromSavedAt, savedAt });
 		}
 	}
 
@@ -628,26 +604,6 @@ export class TransportLeader {
 			this.observeClock(value.c);
 		}
 		if (type === 'clock') {
-			return;
-		}
-		if (type === 'cache_confirm') {
-			if (
-				isString(value.key) &&
-				isString(value.epoch) &&
-				isFiniteNumber(value.accessGen) &&
-				Number.isSafeInteger(value.accessGen) &&
-				value.accessGen >= 0 &&
-				isFiniteNumber(value.fromSavedAt) &&
-				Number.isSafeInteger(value.fromSavedAt) &&
-				value.fromSavedAt >= 0 &&
-				isFiniteNumber(value.savedAt) &&
-				Number.isSafeInteger(value.savedAt) &&
-				value.savedAt > value.fromSavedAt
-			) {
-				for (const listener of this.#cacheConfirmations) {
-					listener(value.key, value.epoch, value.accessGen, value.fromSavedAt, value.savedAt);
-				}
-			}
 			return;
 		}
 		if (type === 'close') {

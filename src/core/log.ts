@@ -745,39 +745,20 @@ export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStora
 	return adapter;
 }
 
-const SNAPSHOT_SEQ = Symbol.for('sync-resource.snapshotSeq');
 const SNAPSHOT_SEQ_MAP = Symbol.for('sync-resource.snapshotSeqMap');
 
 function getFallbackSnapshotSeqs(): WeakMap<object, number> {
 	const root = globalThis as { [SNAPSHOT_SEQ_MAP]?: WeakMap<object, number> };
-	let map = root[SNAPSHOT_SEQ_MAP];
-	if (!map) {
-		map = new WeakMap<object, number>();
-		root[SNAPSHOT_SEQ_MAP] = map;
-	}
-	return map;
+	return (root[SNAPSHOT_SEQ_MAP] ??= new WeakMap<object, number>());
 }
 
 export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?: () => number }): number {
 	if (source.nextSnapshotSeq) {
 		return source.nextSnapshotSeq();
 	}
-	const tagged = source as { [SNAPSHOT_SEQ]?: number };
 	const fallback = getFallbackSnapshotSeqs();
-	const prev = tagged[SNAPSHOT_SEQ] ?? fallback.get(source) ?? 0;
-	const next = Math.max(prev + 1, Date.now() * 1024);
-	if (SNAPSHOT_SEQ in source) {
-		tagged[SNAPSHOT_SEQ] = next;
-	} else if (Object.isExtensible(source)) {
-		Object.defineProperty(source, SNAPSHOT_SEQ, {
-			value: next,
-			writable: true,
-			configurable: true,
-			enumerable: false
-		});
-	} else {
-		fallback.set(source, next);
-	}
+	const next = Math.max((fallback.get(source) ?? 0) + 1, Date.now() * 1024);
+	fallback.set(source, next);
 	return next;
 }
 

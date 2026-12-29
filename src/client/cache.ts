@@ -33,9 +33,20 @@ interface CacheOpen {
 	readonly permit: CachePermit;
 }
 
+export interface CacheFreshnessTouch {
+	readonly contractVersion: string;
+	readonly principalKey: string;
+	readonly epoch: string;
+	readonly accessGen: number;
+	readonly checkpoint: number;
+	readonly fromSavedAt: number;
+	readonly savedAt: number;
+}
+
 export interface CacheAdapter extends KernelCacheAdapter {
 	saveAtomic(...args: [...Parameters<KernelCacheAdapter['saveAtomic']>, permit?: CachePermit]): Promise<boolean>;
 	readForOpen?(key: string, identity: CacheIdentity): Promise<CacheOpen>;
+	touchSavedAt?(key: string, touch: CacheFreshnessTouch): Promise<boolean>;
 	fence?(key: string, fence: CacheFence): Promise<void>;
 	revokeScope?(identity: CacheIdentity): Promise<void>;
 }
@@ -165,6 +176,25 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						}
 						set(accepted);
 					});
+				});
+			}),
+		touchSavedAt: (key, touch) =>
+			transaction<boolean>('readwrite', (store, set) => {
+				store.get(key, (entry) => {
+					const record = recordOf(entry);
+					const accepted =
+						record !== undefined &&
+						record.contractVersion === touch.contractVersion &&
+						record.principalKey === touch.principalKey &&
+						record.epoch === touch.epoch &&
+						(record.accessGen ?? 0) === touch.accessGen &&
+						record.checkpoint === touch.checkpoint &&
+						(record.savedAt ?? 0) === touch.fromSavedAt &&
+						touch.savedAt > touch.fromSavedAt;
+					if (accepted) {
+						store.put(key, { ...record, savedAt: touch.savedAt });
+					}
+					set(accepted);
 				});
 			}),
 		fence,

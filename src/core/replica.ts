@@ -50,6 +50,7 @@ export interface WindowState {
 	epoch?: string;
 	at: number;
 	pageAt: number;
+	ignoredDeltaAt?: number;
 	readonly debt: boolean;
 	status: WindowStatus;
 	dataState: WindowDataState;
@@ -186,11 +187,13 @@ function discardWindowData(window: WindowState): void {
 	window.range = {};
 	window.next = 'end';
 	window.dataState = 'none';
+	window.ignoredDeltaAt = undefined;
 }
 
 function repair(window: WindowState): void {
 	window.repairGen++;
 	window.status = 'repairing';
+	window.ignoredDeltaAt = undefined;
 }
 
 export function createWindow(spec: WindowSpec): WindowState {
@@ -513,6 +516,7 @@ export class ReplicaStore {
 		// EDGE_CASE: A newer suffix does not prove the loaded prefix through that cut.
 		if (!extend) {
 			window.at = page.at;
+			window.ignoredDeltaAt = undefined;
 		}
 		replica.at = Math.max(replica.at, page.at);
 		if (cached) {
@@ -556,6 +560,7 @@ export class ReplicaStore {
 			return c;
 		}
 		const config = feedConfig ?? window.config ?? {};
+		const bounded = window.range.from !== undefined || window.range.to !== undefined;
 		const tombstones = replica.tombstones;
 		const staged = new Map<string, RowRecord | null>();
 		const removals = new Map<string, number>();
@@ -578,12 +583,11 @@ export class ReplicaStore {
 			const current = staged.has(key) ? staged.get(key) : authoritativeRow(replica, key);
 			const tombstone = removals.get(key) ?? tombstones.get(key)?.rev ?? -Infinity;
 			if (op.op === 'remove') {
-				if (
-					!replica.isValue &&
-					op.rev >= tombstone &&
-					op.rev >= (current?.rev ?? -Infinity) &&
-					(ids ?? windowMembers(window.ids)).has(key)
-				) {
+				const hadKey = (ids ?? windowMembers(window.ids)).has(key);
+				if (!replica.isValue && !current && !hadKey && bounded) {
+					window.ignoredDeltaAt = delta.throughInclusive;
+				}
+				if (!replica.isValue && op.rev >= tombstone && op.rev >= (current?.rev ?? -Infinity) && hadKey) {
 					(ids ??= new Set(window.ids)).delete(key);
 					(unretained ??= new Set()).add(key);
 				}
@@ -599,6 +603,8 @@ export class ReplicaStore {
 				const belongs = replica.isValue || this.#fits(window, row, config, true);
 				if (belongs || current) {
 					staged.set(key, row);
+				} else if (bounded) {
+					window.ignoredDeltaAt = delta.throughInclusive;
 				}
 				if (!replica.isValue && (belongs || current)) {
 					checkOrder = true;
@@ -614,6 +620,9 @@ export class ReplicaStore {
 				}
 			} else {
 				if (!current && !replica.isValue && !(ids ?? windowMembers(window.ids)).has(key)) {
+					if (bounded) {
+						window.ignoredDeltaAt = delta.throughInclusive;
+					}
 					continue;
 				}
 				if (op.rev < (current?.rev ?? -Infinity)) {
@@ -658,6 +667,7 @@ export class ReplicaStore {
 				if (op.op === 'attachUpsert') {
 					this.#attach(replica, window, op.kind, op, c);
 				} else if (op.op === 'attachRemove') {
+					window.ignoredDeltaAt = delta.throughInclusive;
 					const row = replica.attached.get(op.kind)?.get(op.key);
 					if (row && op.rev >= row.rev) {
 						this.#detach(replica, window, op.kind, op.key, c);
@@ -948,7 +958,99 @@ export class ReplicaStore {
 		return key;
 	}
 
-	#fits(window: WindowState, row: RowRecord, config: ReplicaFeedConfig, trusted: boolean): boolean {
+	advanceCachedWindow(
+		window: WindowState,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
+		base: {
+			readonly checkpoint: number;
+			readonly ids: readonly string[];
+			readonly rows: Readonly<Record<string, Omit<RowRecord, 'key'>>>;
+			readonly range: SortRange;
+			readonly attached?: Readonly<
+				Record<string, Readonly<Record<string, { readonly row: JsonValue; readonly rev: number }>>>
+			>;
+		}
+	) {
+		if (
+			window.at <= base.checkpoint ||
+			window.pageAt > base.checkpoint ||
+			(window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint)
+		) {
+			return undefined;
+		}
+		if (window.isValue) {
+			const rows = new Map<string, RowRecord>(replica.valueRow ? [[VALUE_KEY, replica.valueRow]] : []);
+			return {
+				checkpoint: window.at,
+				ids: replica.valueRow ? [VALUE_KEY] : [],
+				rows,
+				attached: base.attached ?? {}
+			};
+		}
+		const config = window.config ?? {};
+		const baseTarget = { query: window.query, range: base.range };
+		const merged = new Map<string, RowRecord>();
+		for (const key of base.ids) {
+			if (!Object.hasOwn(base.rows, key)) {
+				return undefined;
+			}
+			const stored = base.rows[key]!;
+			const live = replica.rows.get(key);
+			const baseRow: RowRecord = { ...stored, key };
+			if (live) {
+				const chosen = live.rev >= stored.rev ? live : baseRow;
+				if (this.#fits(baseTarget, chosen, config, true)) {
+					merged.set(key, chosen);
+				}
+			} else if (
+				(replica.tombstones.get(key)?.rev ?? -Infinity) < stored.rev &&
+				!this.#fits(window, baseRow, config, true)
+			) {
+				merged.set(key, baseRow);
+			}
+		}
+		for (const key of window.ids) {
+			if (merged.has(key)) {
+				continue;
+			}
+			const live = replica.rows.get(key);
+			if (!live) {
+				return undefined;
+			}
+			if (this.#fits(baseTarget, live, config, true)) {
+				merged.set(key, live);
+			}
+		}
+		const ids = this.#sorted(new Set(merged.keys()), undefined, config, false, (key) => merged.get(key));
+		const attached = new Map<string, Map<string, { readonly row: JsonValue; readonly rev: number }>>(
+			Object.entries(base.attached ?? {}).map(([kind, entries]) => [kind, new Map(Object.entries(entries))])
+		);
+		for (const [kind, refs] of window.attachedRefs) {
+			const map = attached.get(kind) ?? new Map<string, { readonly row: JsonValue; readonly rev: number }>();
+			attached.set(kind, map);
+			const byKind = replica.attached.get(kind);
+			for (const key of refs) {
+				const row = byKind?.get(key);
+				const existing = map.get(key);
+				if (row && (!existing || row.rev > existing.rev)) {
+					map.set(key, { row: row.row, rev: row.rev });
+				}
+			}
+		}
+		return {
+			checkpoint: window.at,
+			ids,
+			rows: merged,
+			attached: Object.fromEntries([...attached].map(([kind, map]) => [kind, Object.fromEntries(map)]))
+		};
+	}
+
+	#fits(
+		window: Pick<WindowState, 'query' | 'range'>,
+		row: RowRecord,
+		config: ReplicaFeedConfig,
+		trusted: boolean
+	): boolean {
 		let flattened: JsonValue | undefined;
 		if (config.match) {
 			flattened = flattenRow(row);
@@ -979,7 +1081,13 @@ export class ReplicaStore {
 		return true;
 	}
 
-	#sorted(ids: ReadonlySet<string>, replica: ScopeReplica, config: ReplicaFeedConfig, optimistic: boolean): string[] {
+	#sorted(
+		ids: ReadonlySet<string>,
+		replica: ScopeReplica | undefined,
+		config: ReplicaFeedConfig,
+		optimistic: boolean,
+		resolveRow?: (key: string) => RowRecord | undefined
+	): string[] {
 		const keys = [...ids];
 		const { sort } = config;
 		if (!sort) {
@@ -987,7 +1095,7 @@ export class ReplicaStore {
 		}
 		const sortKeys = new Map(
 			keys.map((key) => {
-				const row = this.#row(replica, key, optimistic);
+				const row = resolveRow ? resolveRow(key) : replica && this.#row(replica, key, optimistic);
 				return [key, row && this.#sortKey(row, sort)] as const;
 			})
 		);
