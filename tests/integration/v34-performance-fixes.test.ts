@@ -8938,5 +8938,465 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 			}
 		}, 15_000);
+
+		it('R5.8 (P1): guards out-of-range append, cross-tab queued snapshot deltas, delayed hydration freshness, and >256 removal overflow repair', async () => {
+			const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
+
+			// 1) Out-of-range append with wider sibling closed before update (10 ms & 250 ms debounce).
+			for (const debounceMs of [10, 250]) {
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id]
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const backing = [
+					{ id: '1', score: 1, title: 'r1' },
+					{ id: '2', score: 2, title: 'r2' }
+				];
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ limit, after }) => {
+								const at = log.head(principal.tenantId);
+								if (limit === 1) {
+									if (after === 'cursor-1') {
+										return {
+											at,
+											items: [backing[1]!],
+											range: { from: [1, '1'], fromInclusive: false },
+											next: 'end'
+										};
+									}
+									return {
+										at,
+										items: [backing[0]!],
+										range: { to: [1, '1'] },
+										bound: [1, '1'],
+										next: 'cursor-1'
+									};
+								}
+								return { at, items: [...backing], range: {}, next: 'end' };
+							}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const app = connect(c, {
+					multiTab: false,
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: counted.cache,
+					cacheSaveDebounceMs: debounceMs
+				});
+				const wide = app.items({ board: 'b1' }).window();
+				const narrow = app.items({ board: 'b1' }).window({ limit: 1 });
+				const narrowExt = app.items({ board: 'b1' }).window({ limit: 1 });
+				try {
+					await expect
+						.poll(
+							() =>
+								wide.status() === 'live' && narrow.status() === 'live' && narrowExt.status() === 'live'
+						)
+						.toBe(true);
+					await narrowExt.extend();
+					const narrowKey = counted.keys().find((k) => k.includes('[null,1,null]'))!;
+					await expect.poll(async () => (await store.load(narrowKey))?.ids).toEqual(['1', '2']);
+					narrowExt.dispose();
+
+					backing[1] = { id: '2', score: 2, title: 'r2!' };
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.append({ key: '2', field: 'title', textGen: 0, baseOffset: 2, chunk: '!' });
+					});
+					await expect.poll(() => wide.row('2')?.title).toBe('r2!');
+					wide.dispose();
+
+					backing[0] = { id: '1', score: 1, title: 'r1-updated' };
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'r1-updated' });
+					});
+					await expect.poll(() => narrow.row('1')?.title).toBe('r1-updated');
+					await new Promise((resolve) => setTimeout(resolve, debounceMs + 40));
+					narrow.dispose();
+					app.$client.dispose();
+
+					const beforeReplay = await store.load(narrowKey);
+					expect(beforeReplay?.checkpoint).toBe(0);
+					expect(readRowTitle(beforeReplay?.rows['2']?.row)).toBe('r2');
+
+					const app2 = connect(c, {
+						multiTab: false,
+						transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+						cache: store,
+						cacheSaveDebounceMs: debounceMs
+					});
+					const reopened = app2.items({ board: 'b1' }).window({ limit: 1 });
+					try {
+						await expect.poll(() => reopened.status()).toBe('live');
+						await expect.poll(() => reopened.row('2')?.title).toBe('r2!');
+						expect(reopened.row('1')?.title).toBe('r1-updated');
+					} finally {
+						reopened.dispose();
+						app2.$client.dispose();
+					}
+				} finally {
+					wide.dispose();
+					narrow.dispose();
+					narrowExt.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// 2) Cross-tab newer snapshot queued under same lock while A has captured snapshot + 2 deltas.
+			{
+				let currentMeta: JsonValue | undefined = 'm0';
+				let currentTitle = 'v0';
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: currentTitle }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const store = memoryCacheAdapter();
+				const bus = createMemoryMultiTabBus();
+				let pauseA = false;
+				const aEntered = gate();
+				const aRelease = gate();
+				const cacheA: CacheAdapter = {
+					...store,
+					async saveAtomic(key, record, version, permit) {
+						if (pauseA) {
+							pauseA = false;
+							aEntered.resolve();
+							await aRelease.promise;
+						}
+						return store.saveAtomic(key, record, version, permit);
+					}
+				};
+				const countedA = countingCache(cacheA);
+				const appA = connect(c, {
+					tabId: 'tab-a',
+					multiTab: { channelName: 'r58-cross-tab', port: bus.createTabPort('tab-a'), locks: bus.locks },
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: countedA.cache,
+					cacheSaveDebounceMs: 10
+				});
+				const appB = connect(c, {
+					tabId: 'tab-b',
+					multiTab: { channelName: 'r58-cross-tab', port: bus.createTabPort('tab-b'), locks: bus.locks },
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: store,
+					cacheSaveDebounceMs: 10
+				});
+				const hA = appA.items({ board: 'b1' }).window();
+				const hA2 = appA.items({ board: 'b1' }).window();
+				const hB = appB.items({ board: 'b1' }).window();
+				try {
+					await expect
+						.poll(() => hA.status() === 'live' && hA2.status() === 'live' && hB.status() === 'live')
+						.toBe(true);
+					await expect.poll(() => countedA.keys().length > 0).toBe(true);
+					const key = countedA.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.meta).toBe('m0');
+
+					pauseA = true;
+					currentMeta = 'm-pred';
+					await hA.refresh();
+					await aEntered.promise;
+
+					currentMeta = 'mA';
+					await hA2.refresh();
+					hA2.dispose();
+
+					currentMeta = undefined;
+					await hB.refresh();
+					hB.dispose();
+
+					currentTitle = 'v1';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
+					});
+					currentTitle = 'v2';
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v2' });
+					});
+					await expect.poll(() => hA.row('1')?.title).toBe('v2');
+
+					aRelease.resolve();
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
+					const stored = await store.load(key);
+					expect(stored?.meta).toBeUndefined();
+					expect(readRowTitle(stored?.rows['1']?.row)).toBe('v2');
+				} finally {
+					aRelease.resolve();
+					hA.dispose();
+					hA2.dispose();
+					hB.dispose();
+					appA.$client.dispose();
+					appB.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// 3) Delayed readForOpen() while (a) local newer save is still completing and (b) another tab already persisted newer metadata.
+			for (const mode of ['local-in-flight', 'cross-tab'] as const) {
+				let currentMeta: JsonValue | undefined = null;
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id],
+					meta: metaCodec
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: () => ({
+								at: log.head(principal.tenantId),
+								items: [{ id: '1', score: 1, title: 'v0' }],
+								range: {},
+								next: 'end',
+								meta: currentMeta
+							})
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const store = memoryCacheAdapter();
+				const bus = createMemoryMultiTabBus();
+				let pauseRead = false;
+				let pauseSave = false;
+				const readEntered = gate();
+				const readRelease = gate();
+				const saveEntered = gate();
+				const saveRelease = gate();
+				const gatedCache: CacheAdapter = {
+					...store,
+					async readForOpen(key, identity) {
+						const res = store.readForOpen
+							? await store.readForOpen(key, identity)
+							: { record: await store.load(key), permit: { scopeToken: 't' } };
+						if (pauseRead) {
+							pauseRead = false;
+							readEntered.resolve();
+							await readRelease.promise;
+						}
+						return res;
+					},
+					async saveAtomic(key, record, version, permit) {
+						if (pauseSave) {
+							pauseSave = false;
+							saveEntered.resolve();
+							await saveRelease.promise;
+						}
+						return store.saveAtomic(key, record, version, permit);
+					}
+				};
+				const counted = countingCache(gatedCache);
+				const appA = connect(c, {
+					tabId: 'tab-a',
+					multiTab:
+						mode === 'cross-tab'
+							? { channelName: `r58-hyd-${mode}`, port: bus.createTabPort('tab-a'), locks: bus.locks }
+							: false,
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10
+				});
+				const appB =
+					mode === 'cross-tab'
+						? connect(c, {
+								tabId: 'tab-b',
+								multiTab: {
+									channelName: `r58-hyd-${mode}`,
+									port: bus.createTabPort('tab-b'),
+									locks: bus.locks
+								},
+								transport: httpSseTransport(base, {
+									fetch: (i, init) => server.fetch(new Request(i, init))
+								}),
+								cache: store,
+								cacheSaveDebounceMs: 10
+							})
+						: undefined;
+				const h1 = appA.items({ board: 'b1' }).window();
+				let h2: ReturnType<ReturnType<typeof appA.items>['window']> | undefined;
+				let h3: ReturnType<ReturnType<typeof appA.items>['window']> | undefined;
+				try {
+					await expect.poll(() => h1.status()).toBe('live');
+					await expect.poll(() => counted.keys().length > 0).toBe(true);
+					const key = counted.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
+					h1.dispose();
+
+					pauseRead = true;
+					h2 = appA.items({ board: 'b1' }).window();
+					await readEntered.promise;
+
+					currentMeta = undefined;
+					if (mode === 'local-in-flight') {
+						h3 = appA.items({ board: 'b1' }).window();
+						await expect.poll(() => h3!.status()).toBe('live');
+						pauseSave = true;
+						await h3.refresh();
+						await saveEntered.promise;
+					} else {
+						h3 = appB!.items({ board: 'b1' }).window();
+						await expect.poll(() => h3!.status()).toBe('live');
+						await h3.refresh();
+						await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+						h3.dispose();
+					}
+
+					readRelease.resolve();
+					await expect.poll(() => h2!.status()).toBe('live');
+					expect(h2.meta()).toBeUndefined();
+
+					saveRelease.resolve();
+					if (mode === 'local-in-flight') {
+						await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
+						h3.dispose();
+					}
+
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '1', score: 1, title: 'v1' });
+					});
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+					expect(h2.meta()).toBeUndefined();
+					expect((await store.load(key))?.meta).toBeUndefined();
+				} finally {
+					readRelease.resolve();
+					saveRelease.resolve();
+					h1.dispose();
+					h2?.dispose();
+					h3?.dispose();
+					appA.$client.dispose();
+					appB?.$client.dispose();
+					server.dispose();
+				}
+			}
+
+			// 4) 257 removals + update on mismatched pagination (129-row pages, 258-row extended record) triggers repair and persists cleanly.
+			{
+				const items = collection('items', {
+					params: paramsCodec,
+					item: rowCodec,
+					key: (r) => r.id,
+					sort: (r) => [r.score, r.id]
+				});
+				const c = contract({ items });
+				const log = txLog();
+				const backing = new Map<string, { id: string; score: number; title: string }>(
+					Array.from({ length: 258 }, (_, i) => {
+						const n = i + 1;
+						const id = String(n).padStart(3, '0');
+						return [id, { id, score: n, title: `row-${id}` }];
+					})
+				);
+				const server = serve(
+					c,
+					{
+						items: {
+							check: () => {},
+							snapshot: ({ limit, after }) => {
+								const at = log.head(principal.tenantId);
+								const all = [...backing.values()].sort((a, b) => a.score - b.score);
+								if (limit === 129) {
+									if (after === 'cursor-129') {
+										return {
+											at,
+											items: all.slice(129),
+											range: { from: [129, '129'], fromInclusive: false },
+											next: 'end'
+										};
+									}
+									const page = all.slice(0, 129);
+									const hasMore = all.length > 129;
+									const last = page[page.length - 1];
+									return {
+										at,
+										items: page,
+										range: hasMore && last ? { to: [last.score, last.id] } : {},
+										...(hasMore && last ? { bound: [last.score, last.id] as const } : {}),
+										next: hasMore ? 'cursor-129' : 'end'
+									};
+								}
+								return { at, items: all, range: {}, next: 'end' };
+							}
+						}
+					},
+					{ log, authenticate: () => principal }
+				);
+				const store = memoryCacheAdapter();
+				const counted = countingCache(store);
+				const app = connect(c, {
+					multiTab: false,
+					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
+					cache: counted.cache,
+					cacheSaveDebounceMs: 10
+				});
+				const hPage = app.items({ board: 'b1' }).window({ limit: 129 });
+				const hExt = app.items({ board: 'b1' }).window({ limit: 129 });
+				try {
+					await expect.poll(() => hPage.status() === 'live' && hExt.status() === 'live').toBe(true);
+					await hExt.extend();
+					const key = counted.keys()[0]!;
+					await expect.poll(async () => (await store.load(key))?.ids.length).toBe(258);
+					hExt.dispose();
+
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						for (let n = 2; n <= 258; n++) {
+							const id = String(n).padStart(3, '0');
+							backing.delete(id);
+							emit.remove(id);
+						}
+					});
+					backing.set('001', { id: '001', score: 1, title: 'updated-001' });
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+						emit.upsert({ id: '001', score: 1, title: 'updated-001' });
+					});
+
+					await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
+					const stored = await store.load(key);
+					expect(stored?.ids).toEqual(['001']);
+					expect(readRowTitle(stored?.rows['001']?.row)).toBe('updated-001');
+					expect(stored?.next).toBe('end');
+				} finally {
+					hPage.dispose();
+					hExt.dispose();
+					app.$client.dispose();
+					server.dispose();
+				}
+			}
+		}, 20_000);
 	});
 });
