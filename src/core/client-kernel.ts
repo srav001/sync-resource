@@ -459,9 +459,20 @@ export class ClientKernel {
 
 	requestRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (sub && sub.window.status !== 'revoked' && sub.window.status !== 'repairing') {
-			this.#needSnapshot(sub);
+		if (!sub || sub.window.status === 'revoked' || sub.window.status === 'repairing') {
+			return;
 		}
+		if (this.#session === undefined) {
+			if (sub.events) {
+				sub.window.gen++;
+				sub.window.status = 'loading';
+				this.#notifyWindow(sub.window);
+			} else if (this.replica.applyReset(sub.window.subId, sub.window.gen)) {
+				this.#notifyWindow(sub.window);
+			}
+			return;
+		}
+		this.#needSnapshot(sub);
 	}
 
 	failRegistration(subId: string, error: SyncError, gen: number): void {

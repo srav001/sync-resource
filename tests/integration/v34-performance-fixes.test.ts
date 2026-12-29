@@ -1,5 +1,9 @@
+import http from 'node:http';
+import path from 'node:path';
+import url from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
+import { Worker } from 'node:worker_threads';
 
 import { Context, Effect, Schema, SchemaIssue, SchemaTransformation } from 'effect';
 import { batch, createEffect, createRoot } from 'solid-js';
@@ -21,6 +25,7 @@ import type { SolidLensWindow } from '../../src/client/solid.ts';
 import { collection, contract, defineCodec, lens, value } from '../../src/contract/index.ts';
 import { ClientKernel } from '../../src/core/client-kernel.ts';
 import { TransportLeader } from '../../src/core/leader.ts';
+import type { LockAdapter } from '../../src/core/leader.ts';
 import { ReplicaStore } from '../../src/core/replica.ts';
 import { serveEffect } from '../../src/server/effect.ts';
 import type { ServerImplEffect } from '../../src/server/effect.ts';
@@ -10223,5 +10228,655 @@ describe('v3.4.0 performance and protocol fixes', () => {
 				}
 			}
 		}, 30_000);
+
+		it('R5.11a (P1): busy tab blocked on Atomics.wait across two real worker_threads never exposes revoked cached rows', async () => {
+			if (typeof BroadcastChannel !== 'function') {
+				return;
+			}
+			const coreUrl = url.pathToFileURL(path.resolve('src/client/core.ts')).href;
+			const contractUrl = url.pathToFileURL(path.resolve('src/contract/index.ts')).href;
+
+			for (const reauthorize of [false, true] as const) {
+				const { server, setMeta, setAllow } = makeMetaServer('old');
+				const store = memoryCacheAdapter();
+				const bus = createMemoryMultiTabBus();
+				const channel = `r511a-${String(reauthorize)}-${crypto.randomUUID()}`;
+				const sab = new Int32Array(new SharedArrayBuffer(16));
+				const evictedGate = gate();
+				const trackedKeys = new Set<string>();
+
+				// Real local HTTP server forwarding to server.fetch() so two OS worker threads use real httpSseTransport.
+				const httpServer = http.createServer(async (req, res) => {
+					try {
+						const chunks: Buffer[] = [];
+						for await (const chunk of req) {
+							chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+						}
+						const target = new URL(req.url ?? '/', 'http://127.0.0.1');
+						const init: RequestInit = {
+							method: req.method,
+							headers: req.headers as Record<string, string>,
+							body:
+								req.method !== 'GET' && req.method !== 'HEAD' && chunks.length
+									? Buffer.concat(chunks)
+									: undefined
+						};
+						const response = await server.fetch(new Request(target, init));
+						res.statusCode = response.status;
+						response.headers.forEach((value, key) => res.setHeader(key, value));
+						if (!response.body) {
+							res.end();
+							return;
+						}
+						const reader = response.body.getReader();
+						req.on('close', () => {
+							reader.cancel().catch(() => {});
+						});
+						while (true) {
+							const { done, value } = await reader.read();
+							if (done) {
+								break;
+							}
+							if (!res.writableEnded) {
+								res.write(value);
+							}
+						}
+						if (!res.writableEnded) {
+							res.end();
+						}
+					} catch {
+						if (!res.writableEnded) {
+							res.statusCode = 500;
+							res.end();
+						}
+					}
+				});
+
+				await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+				const addr = httpServer.address();
+				const port = typeof addr === 'object' && addr ? addr.port : 0;
+				const httpBase = `http://127.0.0.1:${String(port)}/sync`;
+
+				const attachRpc = (worker: Worker) => {
+					const lockReleases = new Map<number, () => void>();
+					worker.on('message', (raw: unknown) => {
+						if (!isJsonObject(raw) || raw.kind !== 'rpc' || typeof raw.op !== 'string') {
+							return;
+						}
+						const id = Number(raw.id);
+						const op = raw.op;
+						const args = Array.isArray(raw.args) ? raw.args : [];
+						if (op === 'lockAcquire') {
+							const name = String(args[0]);
+							const opts = isJsonObject(args[1]) ? args[1] : {};
+							void bus.locks
+								.request(
+									name,
+									{
+										ifAvailable: opts.ifAvailable === true,
+										steal: opts.steal === true
+									},
+									async (acquired) => {
+										if (!acquired) {
+											worker.postMessage({ kind: 'rpc_res', id, value: false });
+											return;
+										}
+										await new Promise<void>((release) => {
+											lockReleases.set(id, release);
+											worker.postMessage({ kind: 'rpc_res', id, value: true });
+										});
+									}
+								)
+								.catch(() => {});
+							return;
+						}
+						if (op === 'lockRelease') {
+							const lockId = Number(args[0]);
+							lockReleases.get(lockId)?.();
+							lockReleases.delete(lockId);
+							return;
+						}
+						const run = async (): Promise<unknown> => {
+							switch (op) {
+								case 'load':
+									return store.load(String(args[0]));
+								case 'readForOpen': {
+									const key = String(args[0]);
+									trackedKeys.add(key);
+									return store.readForOpen!(
+										key,
+										args[1] as Parameters<NonNullable<CacheAdapter['readForOpen']>>[1]
+									);
+								}
+								case 'saveAtomic': {
+									const key = String(args[0]);
+									trackedKeys.add(key);
+									return store.saveAtomic(
+										key,
+										args[1] as CachedWindowRecord,
+										String(args[2]),
+										args[3] as Parameters<CacheAdapter['saveAtomic']>[3]
+									);
+								}
+								case 'touchSavedAt':
+									return store.touchSavedAt!(
+										String(args[0]),
+										args[1] as Parameters<NonNullable<CacheAdapter['touchSavedAt']>>[1],
+										args[2] as Parameters<NonNullable<CacheAdapter['touchSavedAt']>>[2]
+									);
+								case 'delete':
+									return store.delete(String(args[0]));
+								case 'clearAll':
+									return store.clearAll();
+								case 'revokeScope': {
+									await store.revokeScope!(
+										args[0] as Parameters<NonNullable<CacheAdapter['revokeScope']>>[0]
+									);
+									evictedGate.resolve();
+									return undefined;
+								}
+								default:
+									return undefined;
+							}
+						};
+						run().then(
+							(value) => worker.postMessage({ kind: 'rpc_res', id, value }),
+							(cause) => worker.postMessage({ kind: 'rpc_res', id, error: String(cause) })
+						);
+					});
+				};
+
+				const workerCode = `
+					const { parentPort, workerData } = require('node:worker_threads');
+					(async () => {
+						const [{ connect, createBroadcastChannelPort, httpSseTransport }, { collection, contract, defineCodec }] =
+							await Promise.all([import(workerData.coreUrl), import(workerData.contractUrl)]);
+						const sab = new Int32Array(workerData.sab);
+						let nextRpc = 1;
+						const pending = new Map();
+						parentPort.on('message', (msg) => {
+							if (msg && msg.kind === 'rpc_res') {
+								const entry = pending.get(msg.id);
+								if (entry) {
+									pending.delete(msg.id);
+									if (msg.error !== undefined) entry.reject(new Error(msg.error));
+									else entry.resolve(msg.value);
+								}
+							}
+						});
+						const rpc = (op, ...args) => new Promise((resolve, reject) => {
+							const id = nextRpc++;
+							pending.set(id, { resolve, reject });
+							parentPort.postMessage({ kind: 'rpc', id, op, args });
+						});
+						const locks = {
+							async request(name, options, callback) {
+								const id = nextRpc++;
+								const acquired = await new Promise((resolve, reject) => {
+									pending.set(id, { resolve, reject });
+									parentPort.postMessage({
+										kind: 'rpc',
+										id,
+										op: 'lockAcquire',
+										args: [name, { ifAvailable: Boolean(options?.ifAvailable), steal: Boolean(options?.steal) }]
+									});
+								});
+								try {
+									await callback(acquired);
+								} finally {
+									if (acquired) {
+										parentPort.postMessage({ kind: 'rpc', id: 0, op: 'lockRelease', args: [id] });
+									}
+								}
+							}
+						};
+						const jsonCodec = (fn) => defineCodec({ decode: fn, encode: (v) => v });
+						const itemCodec = jsonCodec((v) => v);
+						const metaCodec = jsonCodec((v) => v);
+						const c = contract({
+							items: collection('items', {
+								params: jsonCodec((v) => v),
+								item: itemCodec,
+								key: (r) => r.id,
+								sort: (r) => [r.score, r.id],
+								meta: metaCodec
+							})
+						});
+						let blockedOnce = false;
+						const cache = {
+							load: (key) => rpc('load', key),
+							readForOpen: async (key, identity) => {
+								const res = await rpc('readForOpen', key, identity);
+								if (workerData.role === 'A' && !blockedOnce && res && res.record) {
+									blockedOnce = true;
+									Atomics.store(sab, 0, 1);
+									Atomics.notify(sab, 0);
+									// Keep Worker A's thread synchronously busy while Worker B revokes, evicts, posts BroadcastChannel, and releases evictLock.
+									Atomics.wait(sab, 1, 0, 8000);
+								}
+								return res;
+							},
+							saveAtomic: (key, rec, ver, permit) => rpc('saveAtomic', key, rec, ver, permit),
+							touchSavedAt: (key, target, permit) => rpc('touchSavedAt', key, target, permit),
+							delete: (key) => rpc('delete', key),
+							clearAll: () => rpc('clearAll'),
+							revokeScope: (identity) => rpc('revokeScope', identity)
+						};
+						const app = connect(c, {
+							tabId: workerData.tabId,
+							multiTab: {
+								channelName: workerData.channel,
+								port: createBroadcastChannelPort(workerData.channel),
+								locks
+							},
+							transport: httpSseTransport(workerData.httpBase),
+							cache,
+							cacheSaveDebounceMs: 10
+						});
+						const h = app.items({ board: 'b1' }).window();
+						const observedMetas = [];
+						const unsub = h.subscribeIds(() => {
+							observedMetas.push(h.meta());
+							if (workerData.role === 'B' && h.status() === 'revoked') {
+								h.dispose();
+								app.$client.dispose();
+							}
+						});
+						if (workerData.role === 'B') {
+							const deadline = Date.now() + 8000;
+							while (Date.now() < deadline && !(h.status() === 'live' && h.meta() === 'old')) {
+								await new Promise((r) => setTimeout(r, 15));
+							}
+							parentPort.postMessage({ kind: 'seeded' });
+							await new Promise((resolve) => {
+								parentPort.on('message', (m) => { if (m && m.kind === 'stop') resolve(); });
+							});
+						} else {
+							const deadline = Date.now() + 8000;
+							const done = () => workerData.reauthorize
+								? h.status() === 'live' && h.meta() === 'new'
+								: h.status() === 'revoked';
+							while (Date.now() < deadline && !done()) {
+								await new Promise((r) => setTimeout(r, 15));
+							}
+							parentPort.postMessage({
+								kind: 'result',
+								status: h.status(),
+								meta: h.meta(),
+								observedMetas
+							});
+						}
+						unsub();
+						h.dispose();
+						app.$client.dispose();
+					})().catch((cause) => parentPort.postMessage({ kind: 'fatal', error: String(cause) }));
+				`;
+
+				const workerB = new Worker(workerCode, {
+					eval: true,
+					workerData: {
+						role: 'B',
+						tabId: 'worker-b',
+						channel,
+						httpBase,
+						coreUrl,
+						contractUrl,
+						sab: sab.buffer,
+						reauthorize
+					}
+				});
+				attachRpc(workerB);
+				let workerA: Worker | undefined;
+				try {
+					const seeded = new Promise<void>((resolve, reject) => {
+						workerB.on('message', (m: unknown) => {
+							if (isJsonObject(m) && m.kind === 'seeded') {
+								resolve();
+							} else if (isJsonObject(m) && m.kind === 'fatal') {
+								reject(new Error(typeof m.error === 'string' ? m.error : 'workerB fatal'));
+							}
+						});
+						workerB.on('error', reject);
+					});
+					await seeded;
+					await expect
+						.poll(async () => {
+							const k = [...trackedKeys][0];
+							return k ? (await store.load(k))?.meta : undefined;
+						})
+						.toBe('old');
+					const key = [...trackedKeys][0]!;
+
+					workerA = new Worker(workerCode, {
+						eval: true,
+						workerData: {
+							role: 'A',
+							tabId: 'worker-a',
+							channel,
+							httpBase,
+							coreUrl,
+							contractUrl,
+							sab: sab.buffer,
+							reauthorize
+						}
+					});
+					attachRpc(workerA);
+					let resolveResult!: (value: {
+						readonly status: string;
+						readonly meta: unknown;
+						readonly observedMetas: readonly unknown[];
+					}) => void;
+					let rejectResult!: (reason: Error) => void;
+					const resultPromise = new Promise<{
+						readonly status: string;
+						readonly meta: unknown;
+						readonly observedMetas: readonly unknown[];
+					}>((resolve, reject) => {
+						resolveResult = resolve;
+						rejectResult = reject;
+					});
+					workerA.on('message', (m: unknown) => {
+						if (isJsonObject(m) && m.kind === 'result' && typeof m.status === 'string') {
+							resolveResult({
+								status: m.status,
+								meta: m.meta,
+								observedMetas: Array.isArray(m.observedMetas) ? m.observedMetas : []
+							});
+						} else if (isJsonObject(m) && m.kind === 'fatal') {
+							rejectResult(new Error(typeof m.error === 'string' ? m.error : 'worker fatal'));
+						}
+					});
+
+					// Wait until Worker A has read 'old' and blocked its thread on Atomics.wait.
+					await expect.poll(() => Atomics.load(sab, 0)).toBe(1);
+
+					// Revoke scope while Worker A's thread is blocked; wait until Worker B evicts storage and releases evictLock.
+					const scopeKey = makeScopeKey('items', { board: 'b1' });
+					setAllow(false);
+					server.revokeScope(principal.principalId, scopeKey);
+					await evictedGate.promise;
+					await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
+					expect(await store.load(key)).toBeUndefined();
+
+					if (reauthorize) {
+						setMeta('new');
+						setAllow(true);
+					}
+					// Wake Worker A after eviction and lock release so it resumes on microtasks before queued BroadcastChannel delivery.
+					Atomics.store(sab, 1, 1);
+					Atomics.notify(sab, 1);
+
+					const result = await resultPromise;
+					expect(result.observedMetas).not.toContain('old');
+					if (!reauthorize) {
+						expect(result.status).toBe('revoked');
+						expect(result.meta).toBeUndefined();
+					} else {
+						expect(result.status).toBe('live');
+						expect(result.meta).toBe('new');
+					}
+				} finally {
+					Atomics.store(sab, 1, 1);
+					Atomics.notify(sab, 1);
+					workerB.postMessage({ kind: 'stop' });
+					await Promise.allSettled([workerA?.terminate(), workerB.terminate()]);
+					httpServer.closeAllConnections();
+					await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+					server.dispose();
+				}
+			}
+		}, 30_000);
+
+		it('R5.11b (P1): BFCache restoration revalidates already-mounted hydrated and server-loaded windows and renews cache permits', async () => {
+			const modes: ('memory' | 'broadcast')[] =
+				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
+			for (const initialSource of ['hydrated', 'server'] as const) {
+				for (const kind of ['http', 'ws'] as const) {
+					for (const busMode of modes) {
+						const { c, server, setMeta, setAllow } = makeMetaServer('old');
+						const store = memoryCacheAdapter();
+						const bus = createMemoryMultiTabBus();
+						const channel = `r511b-${initialSource}-${kind}-${busMode}-${crypto.randomUUID()}`;
+						const targetA = new EventTarget();
+						const saveResults: boolean[] = [];
+						const cacheA: CacheAdapter = {
+							...store,
+							async saveAtomic(key, record, version, permit) {
+								const ok = await store.saveAtomic(key, record, version, permit);
+								saveResults.push(ok);
+								return ok;
+							}
+						};
+						const countedA = countingCache(cacheA);
+						const makePort = (tabId: string) =>
+							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
+						const makeTransport = () =>
+							kind === 'http'
+								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
+								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
+
+						const countedB = countingCache(store);
+						const appB = connect(c, {
+							tabId: 'tab-b',
+							multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
+							transport: makeTransport(),
+							cache: countedB.cache,
+							cacheSaveDebounceMs: 10
+						});
+						let appA!: ReturnType<typeof connect<typeof c.feeds>>;
+						{
+							using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
+							using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
+							appA = connect(c, {
+								tabId: 'tab-a',
+								multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
+								transport: makeTransport(),
+								cache: countedA.cache,
+								cacheSaveDebounceMs: 10
+							});
+						}
+						let hA: ReturnType<ReturnType<typeof appA.items>['window']> | undefined;
+						let hB: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
+						try {
+							if (initialSource === 'hydrated') {
+								// Seed cache first so Tab A hydrates from cache on initial open.
+								const seeder = connect(c, {
+									tabId: 'seeder',
+									multiTab: false,
+									transport: makeTransport(),
+									cache: countedB.cache,
+									cacheSaveDebounceMs: 10
+								});
+								const hs = seeder.items({ board: 'b1' }).window();
+								await expect.poll(() => hs.status()).toBe('live');
+								await expect.poll(() => countedB.keys().length > 0).toBe(true);
+								hs.dispose();
+								seeder.$client.dispose();
+							}
+
+							hA = appA.items({ board: 'b1' }).window();
+							hB = appB.items({ board: 'b1' }).window();
+							await expect.poll(() => hA!.status() === 'live' && hB!.status() === 'live').toBe(true);
+							await expect.poll(() => countedA.keys().length + countedB.keys().length > 0).toBe(true);
+							const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
+							await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
+
+							// 1) Suspend already-mounted Tab A via persisted pagehide (BFCache).
+							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+							await expect.poll(() => appA.$client.isConnected()).toBe(false);
+
+							// 2) While Tab A is suspended, Tab B revokes scope and evicts storage (invalidating Tab A's permit).
+							setAllow(false);
+							server.revokeScope(principal.principalId, makeScopeKey('items', { board: 'b1' }));
+							await expect.poll(async () => await store.load(key)).toBeUndefined();
+
+							// 3) Reauthorize with new metadata and close Tab B.
+							setMeta('new');
+							setAllow(true);
+							hB.dispose();
+							appB.$client.dispose();
+							saveResults.length = 0;
+
+							// 4) Restore Tab A via persisted pageshow -> revalidates window and renews permit.
+							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+							await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
+							await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
+
+							// 5) Explicit refresh and authoritative delta both persist with renewed permit.
+							await hA.refresh();
+							await server.commit(
+								'items',
+								{ tenantId: principal.tenantId, params: { board: 'b1' } },
+								(emit) => {
+									emit.upsert({ id: '1', score: 1, title: 'v1' });
+								}
+							);
+							await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+							const stored = await store.load(key);
+							expect(stored?.meta).toBe('new');
+							expect(readRowTitle(stored?.rows['1']?.row)).toBe('v1');
+							expect(saveResults.length).toBeGreaterThanOrEqual(2);
+							expect(saveResults.every(Boolean)).toBe(true);
+						} finally {
+							hA?.dispose();
+							hB?.dispose();
+							appA.$client.dispose();
+							appB.$client.dispose();
+							server.dispose();
+						}
+					}
+				}
+			}
+		}, 35_000);
+
+		it('R5.11c (P1): exclusive-only 3.3.0 LockAdapter opens concurrent cached windows cleanly with 1 read each and zero livelock', async () => {
+			// Unmodified 3.3.0-style exclusive-only LockAdapter (ignores any optional mode property).
+			const createLegacyExclusiveLocks = (): LockAdapter => {
+				const held = new Map<string, () => void>();
+				const queues = new Map<string, (() => void)[]>();
+				return {
+					request(name, options, callback) {
+						return new Promise<void>((resolve, reject) => {
+							const run = () => {
+								held.set(name, run);
+								const release = () => {
+									if (held.get(name) !== run) {
+										return;
+									}
+									held.delete(name);
+									const queue = queues.get(name);
+									const next = queue?.shift();
+									if (!queue?.length) {
+										queues.delete(name);
+									}
+									next?.();
+								};
+								Promise.resolve()
+									.then(() => callback(true))
+									.then(
+										() => {
+											release();
+											resolve();
+										},
+										(cause) => {
+											release();
+											reject(cause);
+										}
+									);
+							};
+							if (options.steal || !held.has(name)) {
+								run();
+							} else if (options.ifAvailable) {
+								Promise.resolve()
+									.then(() => callback(false))
+									.then(resolve, reject);
+							} else {
+								const queue = queues.get(name) ?? [];
+								queue.push(run);
+								queues.set(name, queue);
+							}
+						});
+					}
+				};
+			};
+
+			const { c, server } = makeMetaServer('cached-v1');
+			const store = memoryCacheAdapter();
+			const legacyLocks = createLegacyExclusiveLocks();
+			const bus = createMemoryMultiTabBus();
+			const makeTransport = () =>
+				httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+
+			// Seed cache first.
+			const seederCount = countingCache(store);
+			const seeder = connect(c, {
+				tabId: 'seeder',
+				multiTab: false,
+				transport: makeTransport(),
+				cache: seederCount.cache,
+				cacheSaveDebounceMs: 10
+			});
+			const hs = seeder.items({ board: 'b1' }).window();
+			await expect.poll(() => hs.status()).toBe('live');
+			await expect.poll(() => seederCount.keys().length > 0).toBe(true);
+			const key = seederCount.keys()[0]!;
+			await expect.poll(async () => (await store.load(key))?.meta).toBe('cached-v1');
+			hs.dispose();
+			seeder.$client.dispose();
+
+			let openReadsA = 0;
+			let openReadsB = 0;
+			const countOpenReads = (inc: () => void): CacheAdapter => ({
+				...store,
+				readForOpen: async (k, id) => {
+					inc();
+					return store.readForOpen!(k, id);
+				}
+			});
+			const appA = connect(c, {
+				tabId: 'tab-a',
+				multiTab: { port: bus.createTabPort('tab-a'), locks: legacyLocks },
+				transport: makeTransport(),
+				cache: countOpenReads(() => {
+					openReadsA++;
+				}),
+				cacheSaveDebounceMs: 10
+			});
+			const appB = connect(c, {
+				tabId: 'tab-b',
+				multiTab: { port: bus.createTabPort('tab-b'), locks: legacyLocks },
+				transport: makeTransport(),
+				cache: countOpenReads(() => {
+					openReadsB++;
+				}),
+				cacheSaveDebounceMs: 10
+			});
+
+			// Open two identical windows concurrently on one client AND a third concurrently on a second tab.
+			const hA1 = appA.items({ board: 'b1' }).window();
+			const hA2 = appA.items({ board: 'b1' }).window();
+			const hB1 = appB.items({ board: 'b1' }).window();
+			try {
+				await expect
+					.poll(() => hA1.meta() === 'cached-v1' && hA2.meta() === 'cached-v1' && hB1.meta() === 'cached-v1')
+					.toBe(true);
+				expect(openReadsA).toBe(2);
+				expect(openReadsB).toBe(1);
+				await expect
+					.poll(() => hA1.status() === 'live' && hA2.status() === 'live' && hB1.status() === 'live')
+					.toBe(true);
+				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+					emit.upsert({ id: '1', score: 1, title: 'v1' });
+				});
+				await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(1);
+			} finally {
+				hA1.dispose();
+				hA2.dispose();
+				hB1.dispose();
+				appA.$client.dispose();
+				appB.$client.dispose();
+				server.dispose();
+			}
+		}, 15_000);
 	});
 });

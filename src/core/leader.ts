@@ -16,12 +16,7 @@ export type LeaderRole = 'standalone' | 'electing' | 'leader' | 'follower';
 export interface LockAdapter {
 	request(
 		name: string,
-		options: {
-			readonly mode?: 'exclusive' | 'shared';
-			readonly steal?: boolean;
-			readonly ifAvailable?: boolean;
-			readonly signal?: AbortSignal;
-		},
+		options: { readonly steal?: boolean; readonly ifAvailable?: boolean; readonly signal?: AbortSignal },
 		callback: (acquired: boolean) => Promise<void>
 	): Promise<void>;
 }
