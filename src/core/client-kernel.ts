@@ -142,7 +142,7 @@ export type ClientCommand =
 			readonly subId: string;
 			readonly gen: number;
 			readonly repairGen: number;
-			readonly adoptInitial?: true;
+			readonly adoptRepairGen?: number;
 			readonly expectedEpoch?: string;
 	  }
 	| (CacheCheckpoint & { readonly type: 'saveCache'; readonly immediate: boolean })
@@ -183,6 +183,8 @@ interface Subscription {
 	readonly tabs: 'one' | 'all';
 	readonly events: boolean;
 	remainingCredit: number;
+	held?: boolean;
+	releasedGen?: number;
 	repair?: RepairState;
 	pendingGrant?: string;
 }
@@ -364,7 +366,7 @@ export class ClientKernel {
 
 	registerWindow(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (this.#session !== undefined && sub && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub && !sub.held && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', add: [this.#manifestEntry(sub)] });
 		}
 	}
@@ -374,7 +376,7 @@ export class ClientKernel {
 		if (!sub) {
 			return;
 		}
-		if (this.#session !== undefined && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && !sub.held && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', remove: [{ subId, gen: sub.window.gen }] });
 		}
 		this.#subscriptions.delete(subId);
@@ -391,7 +393,7 @@ export class ClientKernel {
 
 	manifest(): readonly SubAddSpec[] {
 		return [...this.#subscriptions.values()]
-			.filter(({ window }) => window.status !== 'revoked')
+			.filter((sub) => !sub.held && sub.window.status !== 'revoked')
 			.map((sub) => this.#manifestEntry(sub));
 	}
 
@@ -404,8 +406,11 @@ export class ClientKernel {
 		this.#requests.clear();
 		for (const sub of this.#subscriptions.values()) {
 			this.#retireRepair(sub);
-			if (invalidateSubs && sub.window.status !== 'revoked') {
-				sub.window.gen++;
+			if (invalidateSubs) {
+				sub.releasedGen = undefined;
+				if (sub.window.status !== 'revoked') {
+					sub.window.gen++;
+				}
 			}
 		}
 		for (let i = this.#commands.length - 1; i >= 0; i--) {
@@ -459,20 +464,47 @@ export class ClientKernel {
 
 	requestRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (!sub || sub.window.status === 'revoked' || sub.window.status === 'repairing') {
+		if (!sub || sub.held || sub.window.status === 'revoked' || sub.window.status === 'repairing') {
 			return;
 		}
-		if (this.#session === undefined) {
-			if (sub.events) {
-				sub.window.gen++;
-				sub.window.status = 'loading';
-				this.#notifyWindow(sub.window);
-			} else if (this.replica.applyReset(sub.window.subId, sub.window.gen)) {
-				this.#notifyWindow(sub.window);
-			}
+		if (this.#session !== undefined || sub.events) {
+			this.#needSnapshot(sub);
+		} else if (this.replica.applyReset(subId, sub.window.gen)) {
+			this.#notifyWindow(sub.window);
+		}
+	}
+
+	isHeld(subId: string): boolean {
+		return Boolean(this.#subscriptions.get(subId)?.held);
+	}
+
+	holdRepair(subId: string): void {
+		const sub = this.#subscriptions.get(subId);
+		if (!sub || sub.events || sub.window.status === 'revoked') {
 			return;
 		}
-		this.#needSnapshot(sub);
+		const wasHeld = sub.held;
+		sub.held = true;
+		this.#retireRepair(sub);
+		const { window } = sub;
+		if (!wasHeld && this.#session !== undefined) {
+			this.#send({ t: 'sub', remove: [{ subId, gen: window.gen }] });
+		}
+		const changed = this.replica.applyReset(subId, window.gen);
+		window.gen++;
+		if (changed) {
+			this.#notifyWindow(window);
+		}
+	}
+
+	releaseRepair(subId: string): void {
+		const sub = this.#subscriptions.get(subId);
+		if (sub?.held) {
+			sub.held = false;
+			sub.remainingCredit = this.#defaultCredit;
+			sub.releasedGen = sub.window.gen;
+			this.registerWindow(subId);
+		}
 	}
 
 	failRegistration(subId: string, error: SyncError, gen: number): void {
@@ -1000,7 +1032,7 @@ export class ClientKernel {
 
 	#active(subId: string, gen: number): Subscription | undefined {
 		const sub = this.#subscriptions.get(subId);
-		return sub?.window.gen === gen && sub.window.status !== 'revoked' ? sub : undefined;
+		return sub && !sub.held && sub.window.gen === gen && sub.window.status !== 'revoked' ? sub : undefined;
 	}
 
 	#send(frame: ClientWireFrame): void {
@@ -1062,10 +1094,16 @@ export class ClientKernel {
 			this.#notifyWindow(window);
 			return;
 		}
-		const adoptInitial = snapshotRequired && window.status === 'loading' && window.repairGen === 0;
+		// EDGE_CASE: An explicit refresh may start after permit release but before the registration reply.
+		const adoptRepairGen =
+			snapshotRequired &&
+			(sub.releasedGen === window.gen || (window.status === 'loading' && window.repairGen === 0))
+				? window.repairGen
+				: undefined;
+		sub.releasedGen = undefined;
 		const changed = this.replica.applyReset(window.subId, window.gen);
 		this.#startRepair(sub, snapshotRequired ? this.#session : undefined, {
-			adoptInitial,
+			adoptRepairGen,
 			expectedEpoch: registration?.epoch
 		});
 		if (changed) {
@@ -1076,7 +1114,7 @@ export class ClientKernel {
 	#startRepair(
 		sub: Subscription,
 		confirmSession?: string,
-		options?: { readonly adoptInitial?: boolean; readonly expectedEpoch?: string }
+		options?: { readonly adoptRepairGen?: number; readonly expectedEpoch?: string }
 	): void {
 		const { subId, gen, repairGen } = sub.window;
 		const previous = sub.repair;
@@ -1089,7 +1127,9 @@ export class ClientKernel {
 		};
 		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
 		this.#commands.push(
-			options?.adoptInitial ? { ...command, adoptInitial: true, expectedEpoch: options.expectedEpoch } : command
+			options?.adoptRepairGen === undefined
+				? command
+				: { ...command, adoptRepairGen: options.adoptRepairGen, expectedEpoch: options.expectedEpoch }
 		);
 	}
 
@@ -1126,10 +1166,15 @@ export class ClientKernel {
 		const replica = this.replica.replicas.get(scopeKey);
 		const listeners = new Set<Listener>();
 		const remove: { subId: string; gen: number }[] = [];
-		for (const { window, events } of this.#subscriptions.values()) {
+		for (const sub of this.#subscriptions.values()) {
+			const { window, events } = sub;
 			if (window.scopeKey !== scopeKey || window.status === 'revoked') {
 				continue;
 			}
+			const wasHeld = sub.held;
+			sub.held = false;
+			sub.releasedGen = undefined;
+			this.#retireRepair(sub);
 			const error = denials?.get(window) ?? fallback;
 			if (events) {
 				window.status = 'revoked';
@@ -1143,7 +1188,9 @@ export class ClientKernel {
 					listeners
 				);
 			}
-			remove.push({ subId: window.subId, gen: window.gen });
+			if (!wasHeld) {
+				remove.push({ subId: window.subId, gen: window.gen });
+			}
 		}
 		for (const [reqId, mutation] of this.#requests) {
 			if (mutation.scopeKey === scopeKey) {
@@ -1233,7 +1280,7 @@ export class ClientKernel {
 		}
 		for (const id of update.changedWindows) {
 			const sibling = this.#subscriptions.get(id);
-			if (sibling && sibling !== sub && sibling.window.debt) {
+			if (sibling && sibling !== sub && !sibling.held && sibling.window.debt) {
 				this.#startRepair(sibling);
 			}
 		}

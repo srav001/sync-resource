@@ -70,6 +70,10 @@ function scopeKey(identity: CacheIdentity): string {
 	return '\0' + stableJson([identity.contractVersion, identity.principalKey, identity.scopeKey]);
 }
 
+function sameIdentity(a: CacheIdentity, b: CacheIdentity): boolean {
+	return a.contractVersion === b.contractVersion && a.principalKey === b.principalKey && a.scopeKey === b.scopeKey;
+}
+
 function tokenOf(entry?: CacheEntry): string | undefined {
 	return isJsonObject(entry) && 'fenced' in entry && isString(entry.token) ? entry.token : undefined;
 }
@@ -145,13 +149,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 				store.get(scopeKey(identity), (scope) => {
 					store.get(key, (entry) => {
 						const minimumAccessGen =
-							entry &&
-							('fenced' in entry ||
-								(entry.contractVersion === identity.contractVersion &&
-									entry.principalKey === identity.principalKey &&
-									entry.scopeKey === identity.scopeKey))
-								? entry.accessGen
-								: undefined;
+							entry && ('fenced' in entry || sameIdentity(entry, identity)) ? entry.accessGen : undefined;
 						set({
 							record: recordOf(entry),
 							permit: {
@@ -192,9 +190,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						const accepted =
 							tokenOf(scope) === permit?.scopeToken &&
 							record !== undefined &&
-							record.contractVersion === touch.contractVersion &&
-							record.principalKey === touch.principalKey &&
-							record.scopeKey === touch.scopeKey &&
+							sameIdentity(record, touch) &&
 							record.epoch === touch.epoch &&
 							(record.accessGen ?? 0) === touch.accessGen &&
 							record.checkpoint === touch.checkpoint &&

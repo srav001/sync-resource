@@ -141,15 +141,19 @@ function asEffect<T>(run: (signal: AbortSignal) => Promise<T>): Effect.Effect<T,
 
 type RuntimeRead = (signal?: AbortSignal) => Promise<void>;
 type RuntimeJob = (jobId: string, signal?: AbortSignal) => Promise<unknown>;
+type RuntimeValueRead = { readonly refresh: RuntimeRead };
 
-function wrapRead<T extends { readonly refresh: RuntimeRead }>(handle: T) {
-	return { ...handle, refresh: () => asEffect((signal) => handle.refresh(signal)) };
+function wrapRead(handle: RuntimeValueRead | LensWindowHandle<unknown>) {
+	const refresh = () => asEffect((signal) => handle.refresh(signal));
+	return 'extend' in handle
+		? { ...handle, refresh, extend: () => asEffect((signal) => handle.extend(signal)) }
+		: { ...handle, refresh };
 }
 
 interface RuntimeBinding {
 	readonly act?: Readonly<Record<string, (input: never) => Promise<unknown>>>;
 	readonly job?: Readonly<Record<string, RuntimeJob>>;
-	readonly open?: () => { readonly refresh: RuntimeRead };
+	readonly open?: () => RuntimeValueRead;
 	readonly window?: (...args: never[]) => LensWindowHandle<unknown>;
 }
 
@@ -158,12 +162,7 @@ function wrapBinding(binding: RuntimeBinding) {
 	return {
 		...binding,
 		...(open && { open: () => wrapRead(open()) }),
-		...(window && {
-			window: (...args: never[]) => {
-				const handle = window(...args);
-				return { ...wrapRead(handle), extend: () => asEffect((signal) => handle.extend(signal)) };
-			}
-		}),
+		...(window && { window: (...args: never[]) => wrapRead(window(...args)) }),
 		...(act && {
 			act: Object.fromEntries(
 				Object.entries(act).map(([name, run]) => [

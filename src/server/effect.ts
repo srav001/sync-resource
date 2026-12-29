@@ -88,6 +88,7 @@ import {
 	prepareReply,
 	resetScopePlan,
 	resolvedSub,
+	type MutationExecution,
 	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
@@ -579,11 +580,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		const execute = Effect.fnUntraced(function* (
 			mutations: Kernel.ServerKernel,
 			transaction?: TxLogStorageAdapter
-		): Effect.fn.Return<
-			{ readonly response: ResFrame } & Partial<Omit<ReturnType<typeof persistCommit>, 'response'>>,
-			SyncError,
-			R
-		> {
+		): Effect.fn.Return<MutationExecution, SyncError, R> {
 			rollback = undefined;
 			const prep = mutations.prepareMutation(principal, frame, spec);
 			if (prep.kind !== 'execute') {
@@ -679,7 +676,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 								)
 							)
 						: yield* execute(kernel);
-					if ('entry' in result && result.entry && result.events) {
+					if ('entry' in result) {
 						const { entry, events } = result;
 						// SAFETY: Schedule publication before restoring interruption, but do not run it in the commit fiber.
 						const publication = yield* Effect.forkDetach(

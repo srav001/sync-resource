@@ -9,7 +9,6 @@ import {
 	isFiniteNumber,
 	isJsonObject,
 	isString,
-	parseSubTarget,
 	isJsonValue,
 	isSyncError,
 	PROTOCOL_VERSION,
@@ -34,7 +33,7 @@ import type {
 	SubResultEntry,
 	SubResultFrame
 } from '../shared/index.ts';
-import { isControlFrame } from '../shared/protocol.ts';
+import { isControlFrame, isSubId } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
 import { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
@@ -416,20 +415,15 @@ export function routeMatcher(prefix = '/sync', maxBytes = 256 * 1024) {
 
 type HttpRoute = ReturnType<ReturnType<typeof routeMatcher>>;
 
-function optional(value: JsonValue | undefined, check: (value: JsonValue) => boolean) {
+function optional<T extends JsonValue>(
+	value: JsonValue | undefined,
+	check: (value: unknown) => value is T
+): value is T | undefined {
 	return value === undefined || check(value);
 }
 
 function integer(value: unknown, minimum: number): value is number {
 	return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= minimum;
-}
-
-function subId(value: unknown): value is string {
-	return isString(value) && parseSubTarget(`${value}@1`) !== undefined;
-}
-
-function windowFields({ limit, after }: Readonly<Record<string, JsonValue | undefined>>) {
-	return optional(limit, isFiniteNumber) && optional(after, isString);
 }
 
 export function httpControls(
@@ -488,24 +482,13 @@ export function httpRequest(
 			const op = rawOp === undefined ? (after !== undefined ? 'extend' : 'snapshot') : rawOp;
 			if (
 				(op === 'snapshot' || op === 'extend') &&
-				windowFields(body) &&
-				optional(id, subId) &&
-				optional(gen, (value) => integer(value, 1)) &&
+				optional(limit, isFiniteNumber) &&
+				optional(after, isString) &&
+				optional(id, isSubId) &&
+				(gen === undefined || integer(gen, 1)) &&
 				optional(cutGrant, isBoolean)
 			) {
-				return {
-					namespace,
-					frame: {
-						...base,
-						op,
-						query,
-						limit: isFiniteNumber(limit) ? limit : undefined,
-						after: isString(after) ? after : undefined,
-						subId: isString(id) ? id : undefined,
-						gen: isFiniteNumber(gen) ? gen : undefined,
-						cutGrant: isBoolean(cutGrant) ? cutGrant : undefined
-					}
-				};
+				return { namespace, frame: { ...base, op, query, limit, after, subId: id, gen, cutGrant } };
 			}
 			break;
 		}
@@ -868,36 +851,29 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 			(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0))
 		);
 	}
+	function snapshotSlot(conn: ConnectionSlot, request: RequestFrame): SubSlot | undefined {
+		if (request.op !== 'snapshot' || request.subId === undefined || request.gen === undefined) {
+			return undefined;
+		}
+		const slot = conn.subs.get(request.subId);
+		return slot?.gen === request.gen ? slot : undefined;
+	}
 	return {
 		offer(conn: ConnectionSlot, request: RequestFrame, result: ResFrame): boolean {
-			if (
-				request.op !== 'snapshot' ||
-				!result.ok ||
-				result.at === undefined ||
-				result.epoch === undefined ||
-				request.subId === undefined ||
-				request.gen === undefined
-			) {
+			if (!result.ok || result.at === undefined || result.epoch === undefined) {
 				return false;
 			}
-			const sub = conn.subs.get(request.subId);
-			if (
-				sub?.gen === request.gen &&
-				sub.state === 'awaiting_snapshot' &&
-				sub.scopeKey === scopeKey(request.feed, request.params)
-			) {
-				cuts.set(sub, { at: result.at, epoch: result.epoch });
+			const slot = snapshotSlot(conn, request);
+			if (slot?.state === 'awaiting_snapshot' && slot.scopeKey === scopeKey(request.feed, request.params)) {
+				cuts.set(slot, { at: result.at, epoch: result.epoch });
 				return true;
 			}
 			return false;
 		},
 		clearOffer(conn: ConnectionSlot, request: RequestFrame) {
-			if (request.op !== 'snapshot' || request.subId === undefined || request.gen === undefined) {
-				return;
-			}
-			const sub = conn.subs.get(request.subId);
-			if (sub?.gen === request.gen) {
-				cuts.delete(sub);
+			const slot = snapshotSlot(conn, request);
+			if (slot) {
+				cuts.delete(slot);
 			}
 		},
 		ack(connId: string, frame: AckFrame): AckFrame {

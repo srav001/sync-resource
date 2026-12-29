@@ -393,15 +393,13 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 		tenant.delete(retained);
 		feed.delete(retained);
 		entryCount--;
-		const source = tenant.sources.get(entry.sourceScope);
-		if (source) {
-			source.entries[source.start++] = undefined;
-			if (source.start === source.entries.length) {
-				tenant.sources.delete(entry.sourceScope);
-			} else if (source.start * 2 >= source.entries.length) {
-				source.entries = source.entries.slice(source.start);
-				source.start = 0;
-			}
+		const source = tenant.sources.get(entry.sourceScope)!;
+		source.entries[source.start++] = undefined;
+		if (source.start === source.entries.length) {
+			tenant.sources.delete(entry.sourceScope);
+		} else if (source.start * 2 >= source.entries.length) {
+			source.entries = source.entries.slice(source.start);
+			source.start = 0;
 		}
 		if (!feed.first) {
 			tenant.feeds.delete(entry.feedName);
@@ -747,16 +745,12 @@ export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStora
 
 const SNAPSHOT_SEQ_MAP = Symbol.for('sync-resource.snapshotSeqMap');
 
-function getFallbackSnapshotSeqs(): WeakMap<object, number> {
-	const root = globalThis as { [SNAPSHOT_SEQ_MAP]?: WeakMap<object, number> };
-	return (root[SNAPSHOT_SEQ_MAP] ??= new WeakMap<object, number>());
-}
-
 export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?: () => number }): number {
 	if (source.nextSnapshotSeq) {
 		return source.nextSnapshotSeq();
 	}
-	const fallback = getFallbackSnapshotSeqs();
+	const root = globalThis as { [SNAPSHOT_SEQ_MAP]?: WeakMap<object, number> };
+	const fallback = (root[SNAPSHOT_SEQ_MAP] ??= new WeakMap<object, number>());
 	const next = Math.max((fallback.get(source) ?? 0) + 1, Date.now() * 1024);
 	fallback.set(source, next);
 	return next;

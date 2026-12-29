@@ -370,7 +370,7 @@ export class PendingLedger {
 			const creates = tentative.get(mutation.scopeKey);
 			if (
 				!exclusiveScopes.has(mutation.scopeKey) &&
-				(!creates || ![...mutation.readKeys, ...mutation.writtenKeys].some((key) => creates.has(key))) &&
+				(!creates || ![...mutation.readKeys].some((key) => creates.has(key))) &&
 				(mutation.conflictKeys.length
 					? !mutation.conflictKeys.some((key) => explicit.has(key))
 					: !occupiedScopes.has(mutation.scopeKey))
@@ -537,9 +537,7 @@ export class PendingLedger {
 			ackAt !== undefined &&
 			(retired ? windows : affected.length ? affected : windows).every(
 				(window) =>
-					window.authorized &&
 					window.status === 'live' &&
-					!window.debt &&
 					window.epoch === replica.epoch &&
 					(retired || ((!ackEpoch || ackEpoch === window.epoch) && window.at >= ackAt))
 			)
@@ -548,7 +546,6 @@ export class PendingLedger {
 
 	#index(scope: ScopeEntries, entry: Entry, add: boolean): void {
 		index(scope.dependencies, entry.mutation.readKeys, entry, add);
-		index(scope.dependencies, entry.mutation.writtenKeys, entry, add);
 		index(scope.writers, entry.mutation.writtenKeys, entry, add);
 		index(scope.conflicts, entry.mutation.conflictKeys, entry, add);
 	}

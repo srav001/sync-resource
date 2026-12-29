@@ -622,27 +622,6 @@ function revisionedOp(draft: DraftOp): RowOp {
 	return { ...draft, rev: draft.rev === undefined ? 0 : draft.rev };
 }
 
-function commitInput(
-	frame: ActionReqFrame,
-	principal: PrincipalContext,
-	sourceScope: string,
-	drafts: readonly DraftOp[],
-	events: readonly CommitEvent[]
-): PublishCommitInput {
-	return {
-		tenantId: principal.tenantId,
-		feedName: frame.feed,
-		scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
-		sourceScope,
-		ops: drafts.map(revisionedOp),
-		events,
-		writerActorId: principal.actorId,
-		writerNamespace: frame.clientNamespace,
-		mutationId: frame.mutationId,
-		now: Date.now()
-	};
-}
-
 export function syncCodec<T>(value: T | Promise<T>): T {
 	if (value instanceof Promise) {
 		value.catch(() => undefined);
@@ -696,7 +675,18 @@ export function persistCommit(
 	output: JsonValue | undefined,
 	jobId: string | undefined
 ) {
-	const input = commitInput(frame, principal, sourceScope, drafts, emitted);
+	const input: PublishCommitInput = {
+		tenantId: principal.tenantId,
+		feedName: frame.feed,
+		scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
+		sourceScope,
+		ops: drafts.map(revisionedOp),
+		events: emitted,
+		writerActorId: principal.actorId,
+		writerNamespace: frame.clientNamespace,
+		mutationId: frame.mutationId,
+		now: Date.now()
+	};
 	const { entry, events } = kernel.appendCommit(input, () =>
 		recordJob(kernel.log, principal.tenantId, jobId, frame, input.now)
 	);
@@ -704,6 +694,8 @@ export function persistCommit(
 	kernel.finishMutation(key, receipt);
 	return { response: mutationResult(frame.reqId, receipt), entry, events };
 }
+
+export type MutationExecution = { readonly response: ResFrame } | ReturnType<typeof persistCommit>;
 
 function stateFeed(contract: Contract<Record<string, AnyFeed>>, key: string): StateFeed {
 	const feed = own(contract.feeds, key);

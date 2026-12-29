@@ -328,7 +328,6 @@ interface PruneIndex {
 interface PruneOptions {
 	readonly retained?: ReadonlySet<string>;
 	readonly unretained?: ReadonlySet<string>;
-	readonly checkBlocked?: boolean;
 }
 
 function pushHeap(heap: number[], value: number): void {
@@ -363,10 +362,7 @@ function siftDown(heap: number[], start: number, value: number): void {
 	heap[index] = value;
 }
 
-function popHeap(heap: number[]): number | undefined {
-	if (!heap.length) {
-		return undefined;
-	}
+function popHeap(heap: number[]): number {
 	const min = heap[0]!;
 	const last = heap.pop()!;
 	if (heap.length) {
@@ -601,12 +597,7 @@ export class ReplicaStore {
 		if (window.epoch === delta.epoch && delta.throughInclusive <= window.at) {
 			return undefined;
 		}
-		if (
-			window.at !== delta.fromExclusive ||
-			window.epoch !== delta.epoch ||
-			replica.epoch !== delta.epoch ||
-			delta.throughInclusive < delta.fromExclusive
-		) {
+		if (window.at !== delta.fromExclusive || window.epoch !== delta.epoch || replica.epoch !== delta.epoch) {
 			repair(window);
 			c.changedWindows.add(subId);
 			c.needsRepair = true;
@@ -640,13 +631,9 @@ export class ReplicaStore {
 				if (partial) {
 					const removed = (window.removedRevs ??= new Map());
 					const prevRev = removed.get(key);
-					if (prevRev !== undefined) {
-						if (op.rev > prevRev) {
-							removed.set(key, op.rev);
-						}
-					} else if (removed.size < 256) {
+					if (prevRev === undefined ? removed.size < 256 : op.rev > prevRev) {
 						removed.set(key, op.rev);
-					} else {
+					} else if (prevRev === undefined) {
 						window.removedOverflowAt = delta.throughInclusive;
 					}
 				}
@@ -809,7 +796,7 @@ export class ReplicaStore {
 				}
 			}
 		}
-		this.#pruneTombstones(replica, { retained, checkBlocked: true });
+		this.#pruneTombstones(replica, { retained });
 	}
 
 	#getPruneIndex(replica: ScopeReplica): PruneIndex {
@@ -871,7 +858,7 @@ export class ReplicaStore {
 			replica.prunedThrough = Math.max(replica.prunedThrough, at);
 		};
 		while (index.heap.length && index.heap[0]! <= oldest) {
-			const at = popHeap(index.heap)!;
+			const at = popHeap(index.heap);
 			const keys = index.byAt.get(at);
 			if (!keys) {
 				continue;
@@ -889,8 +876,8 @@ export class ReplicaStore {
 				}
 			}
 		}
-		if (index.blocked.size && (options?.checkBlocked || options?.unretained?.size)) {
-			const targets = options.checkBlocked ? index.blocked : options.unretained!;
+		const targets = options?.retained ? index.blocked : options?.unretained;
+		if (index.blocked.size && targets?.size) {
 			for (const key of targets) {
 				if (!index.blocked.has(key)) {
 					continue;

@@ -26,6 +26,7 @@ import type {
 	JsonValue,
 	SortKey,
 	SortRange,
+	SubAddSpec,
 	SubFrame,
 	SubResultEntry,
 	SubResultFrame,
@@ -568,15 +569,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		return false;
 	}
 
-	#consumeSnapshotGrant(
-		conn: ConnectionSlot,
-		subId: string,
-		gen: number,
-		scopeKey: string,
-		epoch: string | undefined,
-		at: number | undefined,
-		cutGrant?: string
-	): boolean {
+	#consumeSnapshotGrant(conn: ConnectionSlot, spec: SubAddSpec, scopeKey: string): boolean {
+		const { subId, gen, epoch, at, cutGrant } = spec;
 		const grants = this.#connGrants.get(conn);
 		const entry = grants?.bySub.get(subId);
 		grants?.bySub.delete(subId);
@@ -585,7 +579,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 		if (entry) {
 			return (
-				(entry.token === undefined ? cutGrant === undefined : cutGrant === entry.token) &&
+				entry.token === cutGrant &&
 				entry.scopeKey === scopeKey &&
 				entry.epoch === epoch &&
 				entry.at === at &&
@@ -779,9 +773,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				continue;
 			}
 			const allowsReplay = feed === undefined || !('replay' in feed) || feed.replay !== false;
-			const canResume =
-				allowsReplay ||
-				this.#consumeSnapshotGrant(conn, subId, gen, scopeKey, spec.epoch, spec.at, spec.cutGrant);
+			const canResume = allowsReplay || this.#consumeSnapshotGrant(conn, spec, scopeKey);
 			const replay =
 				kind !== 'events' && canResume && spec.at !== undefined && spec.epoch !== undefined
 					? this.#replay(conn.tenantId, feedName, scopeKey, sourceScopes, spec.epoch, spec.at, now, 1)

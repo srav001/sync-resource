@@ -13,6 +13,7 @@ import {
 	connect,
 	createBroadcastChannelPort,
 	createMemoryMultiTabBus,
+	createWebLockAdapter,
 	httpSseTransport,
 	memoryCacheAdapter,
 	setHandleBatch,
@@ -8947,7 +8948,7 @@ describe('v3.4.0 performance and protocol fixes', () => {
 		}, 15_000);
 
 		const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
-		const makeMetaServer = (initialMeta: JsonValue | undefined) => {
+		const makeMetaServer = (initialMeta: JsonValue | undefined, paginated = false) => {
 			let currentMeta: JsonValue | undefined = initialMeta;
 			let currentTitle = 'v0';
 			let allow = true;
@@ -8969,11 +8970,14 @@ describe('v3.4.0 performance and protocol fixes', () => {
 								throw syncError('Forbidden', 'Scope revoked.');
 							}
 						},
-						snapshot: () => ({
+						snapshot: ({ after }) => ({
 							at: log.head(principal.tenantId),
-							items: [{ id: '1', score: 1, title: currentTitle }],
+							items:
+								paginated && after
+									? [{ id: '2', score: 2, title: 'v2' }]
+									: [{ id: '1', score: 1, title: currentTitle }],
 							range: {},
-							next: 'end',
+							next: paginated && !after ? 'p2' : 'end',
 							meta: currentMeta
 						})
 					}
@@ -11180,10 +11184,11 @@ describe('v3.4.0 performance and protocol fixes', () => {
 
 								// 3) Resume Tab A BEFORE B's eviction finishes.
 								targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
-								await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
+								await expect.poll(() => hA!.status()).toBe('repairing');
 
 								// 4) Release B's unrelated read so eviction completes, then refresh & commit delta on A.
 								unrelatedRelease.resolve();
+								await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
 								await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
 
 								await hA.refresh();
@@ -11748,387 +11753,637 @@ describe('v3.4.0 performance and protocol fixes', () => {
 			}
 		}, 35_000);
 
-		it('R5.13b (P1): teardown or re-suspend during pending permit renewal preserves captured authoritative updates', async () => {
-			const modes: ('memory' | 'broadcast')[] =
-				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
-			for (const teardownKind of ['dispose', 'pagehide'] as const) {
-				for (const kind of ['http', 'ws'] as const) {
-					for (const busMode of modes) {
-						const { c, server, setMeta, setAllow } = makeMetaServer('old');
-						const store = memoryCacheAdapter();
-						const bus = createMemoryMultiTabBus();
-						const channel = `r513b-${teardownKind}-${kind}-${busMode}-${crypto.randomUUID()}`;
-						const targetA = new EventTarget();
-						const unrelatedEntered = gate();
-						const unrelatedRelease = gate();
-						let pauseUnrelated = false;
-						const saveResults: boolean[] = [];
-						const makePort = (tabId: string) =>
-							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
-						const makeTransport = () =>
-							kind === 'http'
-								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
-								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
-
-						const cacheB: CacheAdapter = {
-							...store,
-							readForOpen: async (k, id) => {
-								const res = await store.readForOpen!(k, id);
-								if (pauseUnrelated && id.scopeKey.includes('"other"')) {
-									pauseUnrelated = false;
-									unrelatedEntered.resolve();
-									await unrelatedRelease.promise;
-								}
-								return res;
-							}
-						};
-						const countedB = countingCache(cacheB);
-						const cacheA: CacheAdapter = {
-							...store,
-							async saveAtomic(k, record, version, permit) {
-								const ok = await store.saveAtomic(k, record, version, permit);
-								saveResults.push(ok);
-								return ok;
-							}
-						};
-						const countedA = countingCache(cacheA);
-						const appB = connect(c, {
-							tabId: 'tab-b',
-							multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
-							transport: makeTransport(),
-							cache: countedB.cache,
-							cacheSaveDebounceMs: 10
-						});
-						let appA!: ReturnType<typeof connect<typeof c.feeds>>;
-						{
-							using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
-							using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
-							appA = connect(c, {
-								tabId: 'tab-a',
-								multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
-								transport: makeTransport(),
-								cache: countedA.cache,
-								cacheSaveDebounceMs: 5000
-							});
-						}
-						const hA = appA.items({ board: 'b1' }).window();
-						const hB = appB.items({ board: 'b1' }).window();
-						let hOther: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
-						try {
-							await expect.poll(() => hA.status() === 'live' && hB.status() === 'live').toBe(true);
-							await expect.poll(() => countedA.keys().length + countedB.keys().length > 0).toBe(true);
-							const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
-							await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
-
-							// 1) Suspend Tab A via persisted pagehide.
-							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							await expect.poll(() => appA.$client.isConnected()).toBe(false);
-
-							// 2) Hold Tab B's eviction on evictLock behind an unrelated read, then revoke & close B.
-							pauseUnrelated = true;
-							hOther = appB.items({ board: 'other' }).window();
-							await unrelatedEntered.promise;
-
-							const scopeKey = makeScopeKey('items', { board: 'b1' });
-							setAllow(false);
-							server.revokeScope(principal.principalId, scopeKey);
-							await expect.poll(() => hB.status()).toBe('revoked');
-							hB.dispose();
-							appB.$client.dispose();
-							await bus.locks.request(channel, {}, async () => {});
-
-							// 3) Reauthorize and resume Tab A while B's eviction (and A's permit renewal) is still pending.
-							setMeta('new');
-							setAllow(true);
-							saveResults.length = 0;
-							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
-							await expect.poll(() => hA.status() === 'live' && hA.meta() === 'new').toBe(true);
-
-							// 4) Deliver authoritative delta BEFORE eviction/renewal finishes.
-							await server.commit(
-								'items',
-								{ tenantId: principal.tenantId, params: { board: 'b1' } },
-								(emit) => {
-									emit.upsert({ id: '1', score: 1, title: 'before-teardown' });
-								}
-							);
-							await expect.poll(() => hA.row('1')?.title).toBe('before-teardown');
-
-							// 5) Dispose or re-enter BFCache BEFORE eviction/renewal finishes.
-							if (teardownKind === 'dispose') {
-								hA.dispose();
-								appA.$client.dispose();
-							} else {
-								targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							}
-
-							// 6) Release B's unrelated read so eviction + A's permit renewal + captured save all complete.
-							unrelatedRelease.resolve();
-							await expect
-								.poll(async () => {
-									const rec = await store.load(key);
-									return rec?.meta === 'new' && rec.checkpoint === 1;
-								})
-								.toBe(true);
-							const stored = await store.load(key);
-							expect(readRowTitle(stored?.rows['1']?.row)).toBe('before-teardown');
-							expect(saveResults.length).toBeGreaterThanOrEqual(1);
-							expect(saveResults.every(Boolean)).toBe(true);
-						} finally {
-							unrelatedRelease.resolve();
-							hA.dispose();
-							hOther?.dispose();
-							hB.dispose();
-							appA.$client.dispose();
-							appB.$client.dispose();
-							server.dispose();
-						}
+		function permitFixture(
+			options: {
+				kind?: 'http' | 'ws';
+				native?: boolean;
+				broadcast?: boolean;
+				loadOnly?: boolean;
+				touch?: boolean;
+				paginated?: boolean;
+				onStreamLine?: (line: string, deliver: () => void) => void;
+			} = {}
+		) {
+			const { c, server, setMeta, setTitle, setAllow } = makeMetaServer('alpha', options.paginated);
+			const scopeKey = makeScopeKey('items', { board: 'b1' });
+			const evictLock = `sync-resource:evict:${scopeKey}`;
+			const store = memoryCacheAdapter();
+			const bus = createMemoryMultiTabBus();
+			const locks = (options.native && createWebLockAdapter()) || bus.locks;
+			const channel = `permit-${crypto.randomUUID()}`;
+			const target = new EventTarget();
+			const cleanups = new Set<() => void>();
+			const saves: { key: string; record: CachedWindowRecord; accepted: boolean }[] = [];
+			const activity = { adds: 0, snapshots: 0, broadcasts: 0, writes: 0 };
+			const pause = () => {
+				const entered = gate();
+				const release = gate();
+				const exited = gate();
+				cleanups.add(release.resolve);
+				return {
+					entered: entered.promise,
+					release: release.resolve,
+					exited: exited.promise,
+					async wait() {
+						entered.resolve();
+						await release.promise;
+						exited.resolve();
 					}
+				};
+			};
+			let beforeRead: ReturnType<typeof pause> | undefined;
+			let afterRead: ReturnType<typeof pause> | undefined;
+			let beforeWrite: ReturnType<typeof pause> | undefined;
+			let beforeEvict: ReturnType<typeof pause> | undefined;
+			let opener: ReturnType<typeof pause> | undefined;
+			let beforeSnapshot: ReturnType<typeof pause> | undefined;
+			const pauseWrite = async () => {
+				const block = beforeWrite;
+				beforeWrite = undefined;
+				activity.writes++;
+				await block?.wait();
+			};
+			const cacheA: CacheAdapter = {
+				...store,
+				readForOpen: options.loadOnly
+					? undefined
+					: async (key, identity) => {
+							const before = beforeRead;
+							const after = afterRead;
+							beforeRead = afterRead = undefined;
+							await before?.wait();
+							const result = await store.readForOpen!(key, identity);
+							await after?.wait();
+							return result;
+						},
+				async load(key) {
+					const block = options.loadOnly ? beforeRead : undefined;
+					if (block) {
+						beforeRead = undefined;
+						await block.wait();
+					}
+					return store.load(key);
+				},
+				async saveAtomic(key, record, version, permit) {
+					await pauseWrite();
+					const accepted = await store.saveAtomic(key, record, version, permit);
+					saves.push({ key, record, accepted });
+					return accepted;
+				},
+				touchSavedAt: options.touch
+					? async (key, touch, permit) => {
+							await pauseWrite();
+							return store.touchSavedAt!(key, touch, permit);
+						}
+					: undefined
+			};
+			const cacheB: CacheAdapter = {
+				...store,
+				async revokeScope(identity) {
+					const block = beforeEvict;
+					beforeEvict = undefined;
+					await block?.wait();
+					await store.revokeScope!(identity);
 				}
-			}
-		}, 45_000);
-
-		it('R5.14a: persisted pagehide during in-flight touchSavedAt or fallback saveAtomic emits exactly 1 cache_saved', async () => {
-			const modes: ('memory' | 'broadcast')[] =
-				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
-			for (const variant of ['touch', 'fallback'] as const) {
-				for (const kind of ['http', 'ws'] as const) {
-					for (const busMode of modes) {
-						const { c, server } = makeMetaServer('same');
-						const store = memoryCacheAdapter();
-						const bus = createMemoryMultiTabBus();
-						const channel = `r514a-${variant}-${kind}-${busMode}-${crypto.randomUUID()}`;
-						const target = new EventTarget();
-						const savedAts: number[] = [];
-						const rawPort =
-							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort('tab-a');
-						const port = {
-							send(message: string) {
-								if (message.startsWith('C\t')) {
-									const parsed: unknown = JSON.parse(message.slice(2));
-									if (
-										isJsonObject(parsed) &&
-										parsed.type === 'cache_saved' &&
-										typeof parsed.savedAt === 'number'
-									) {
-										savedAts.push(parsed.savedAt);
+			};
+			const locksB: LockAdapter = {
+				request(name, options, callback) {
+					return locks.request(name, options, async (acquired) => {
+						if (acquired && name === evictLock && opener) {
+							const block = opener;
+							opener = undefined;
+							await block.wait();
+						}
+						await callback(acquired);
+					});
+				}
+			};
+			const makeTransport = (): SyncTransport => {
+				const transport =
+					options.kind === 'ws'
+						? wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) })
+						: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
+				return {
+					...transport,
+					connectStream(hello, handlers) {
+						const connection = transport.connectStream(hello, {
+							...handlers,
+							onLine(line) {
+								if (options.onStreamLine) {
+									options.onStreamLine(line, () => handlers.onLine(line));
+								} else {
+									handlers.onLine(line);
+								}
+							}
+						});
+						return {
+							...connection,
+							sendControl(frames) {
+								for (const frame of frames) {
+									if (frame.t === 'sub') {
+										activity.adds +=
+											frame.add?.filter((add) => add.subId === 'tab-a.1').length ?? 0;
 									}
 								}
-								rawPort.send(message);
-							},
-							onMessage: (listener: (message: string) => void) => rawPort.onMessage(listener),
-							dispose: () => rawPort.dispose()
-						};
-						const makeTransport = () =>
-							kind === 'http'
-								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
-								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
-
-						const touchEntered = gate();
-						const touchRelease = gate();
-						let pauseTouch = false;
-						let touchDone = false;
-						const baseCache: CacheAdapter =
-							variant === 'touch'
-								? {
-										...store,
-										async touchSavedAt(k, req, permit) {
-											if (pauseTouch) {
-												pauseTouch = false;
-												touchEntered.resolve();
-												await touchRelease.promise;
-											}
-											const ok = await store.touchSavedAt!(k, req, permit);
-											if (ok) {
-												touchDone = true;
-											}
-											return ok;
-										}
-									}
-								: {
-										...store,
-										touchSavedAt: undefined,
-										async saveAtomic(k, record, version, permit) {
-											if (pauseTouch) {
-												pauseTouch = false;
-												touchEntered.resolve();
-												await touchRelease.promise;
-												const ok = await store.saveAtomic(k, record, version, permit);
-												if (ok) {
-													touchDone = true;
-												}
-												return ok;
-											}
-											return store.saveAtomic(k, record, version, permit);
-										}
-									};
-						const counted = countingCache(baseCache);
-						let app!: ReturnType<typeof connect<typeof c.feeds>>;
-						{
-							using _add = stubGlobal('addEventListener', target.addEventListener.bind(target));
-							using _rem = stubGlobal('removeEventListener', target.removeEventListener.bind(target));
-							app = connect(c, {
-								tabId: 'tab-a',
-								multiTab: { channelName: channel, port, locks: bus.locks },
-								transport: makeTransport(),
-								cache: counted.cache,
-								cacheSaveDebounceMs: 10
-							});
-						}
-						const h = app.items({ board: 'b1' }).window();
-						try {
-							await expect.poll(() => h.status() === 'live' && counted.writes() === 1).toBe(true);
-							const key = counted.keys()[0]!;
-							const initialSavedAt = (await store.load(key))?.savedAt ?? 0;
-
-							// Suspend then resume so #revalidateOnResume triggers an identical-content `open` snapshot
-							// that enters #touchFreshness and pauses inside touchSavedAt (or fallback saveAtomic).
-							target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							await expect.poll(() => app.$client.isConnected()).toBe(false);
-							pauseTouch = true;
-							target.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
-							await touchEntered.promise;
-							savedAts.length = 0;
-
-							// Fire persisted pagehide while touchSavedAt / fallback saveAtomic is in flight.
-							target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							expect(savedAts.length).toBe(1);
-
-							touchRelease.resolve();
-							await expect.poll(() => touchDone).toBe(true);
-							await expect
-								.poll(async () => ((await store.load(key))?.savedAt ?? 0) > initialSavedAt)
-								.toBe(true);
-							await new Promise((r) => setTimeout(r, 20));
-							expect(savedAts.length).toBe(1);
-						} finally {
-							touchRelease.resolve();
-							h.dispose();
-							app.$client.dispose();
-							server.dispose();
-						}
-					}
-				}
-			}
-		}, 45_000);
-
-		it('R5.14b (P1): teardown during paused unblocked permit renewal never restores revoked data after cross-tab revocation', async () => {
-			const modes: ('memory' | 'broadcast')[] =
-				typeof BroadcastChannel === 'function' ? ['memory', 'broadcast'] : ['memory'];
-			for (const teardownKind of ['client-dispose', 'pagehide', 'window-dispose'] as const) {
-				for (const kind of ['http', 'ws'] as const) {
-					for (const busMode of modes) {
-						const { c, server, setMeta, setAllow } = makeMetaServer('initial');
-						const store = memoryCacheAdapter();
-						const bus = createMemoryMultiTabBus();
-						const channel = `r514b-${teardownKind}-${kind}-${busMode}-${crypto.randomUUID()}`;
-						const targetA = new EventTarget();
-						const makePort = (tabId: string) =>
-							busMode === 'broadcast' ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
-						const makeTransport = () =>
-							kind === 'http'
-								? httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
-								: wsTransport('wss://sync.test/ws', { createWebSocket: createTestSocket(server) });
-
-						let pauseReadA = false;
-						const readEntered = gate();
-						const readRelease = gate();
-						const cacheA: CacheAdapter = {
-							...store,
-							async readForOpen(k, id) {
-								if (pauseReadA) {
-									pauseReadA = false;
-									readEntered.resolve();
-									await readRelease.promise;
-								}
-								return store.readForOpen!(k, id);
+								return connection.sendControl(frames);
 							}
 						};
-						const countedB = countingCache(store);
-						const appB = connect(c, {
-							tabId: 'tab-b',
-							multiTab: { channelName: channel, port: makePort('tab-b'), locks: bus.locks },
-							transport: makeTransport(),
-							cache: countedB.cache,
-							cacheSaveDebounceMs: 10
+					},
+					async snapshot(req, signal) {
+						if (req.subId === 'tab-a.1') {
+							activity.snapshots++;
+							const block = beforeSnapshot;
+							beforeSnapshot = undefined;
+							await block?.wait();
+						}
+						return transport.snapshot(req, signal);
+					}
+				};
+			};
+			const open = (tabId: 'tab-a' | 'tab-b' | 'tab-c') => {
+				const isA = tabId === 'tab-a';
+				const raw = options.broadcast ? createBroadcastChannelPort(channel) : bus.createTabPort(tabId);
+				const port = {
+					...raw,
+					send(message: string) {
+						if (isA && message.startsWith('C\t')) {
+							const frame: unknown = JSON.parse(message.slice(2));
+							if (isJsonObject(frame) && frame.type === 'cache_saved') {
+								activity.broadcasts++;
+							}
+						}
+						raw.send(message);
+					}
+				};
+				using _add = stubGlobal('addEventListener', isA ? target.addEventListener.bind(target) : undefined);
+				using _remove = stubGlobal(
+					'removeEventListener',
+					isA ? target.removeEventListener.bind(target) : undefined
+				);
+				const app = connect(c, {
+					tabId,
+					multiTab: { channelName: channel, port, locks: isA ? locks : locksB },
+					transport: makeTransport(),
+					cache: isA ? cacheA : cacheB,
+					cacheSaveDebounceMs: 60_000
+				});
+				cleanups.add(app.$client.dispose);
+				return app;
+			};
+			const delta = async (title = 'v2') => {
+				setTitle(title);
+				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'b1' } }, (emit) => {
+					emit.upsert({ id: '1', score: 1, title });
+				});
+			};
+			const hide = () => target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
+			const resume = () => target.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
+			const revoke = () => {
+				setAllow(false);
+				server.revokeScope(principal.principalId, scopeKey);
+			};
+			return {
+				target,
+				store,
+				open,
+				hide,
+				resume,
+				revoke,
+				setAllow,
+				setMeta,
+				delta,
+				saves,
+				activity,
+				pauseRead: (when: 'before' | 'after' = 'before') =>
+					when === 'before' ? (beforeRead = pause()) : (afterRead = pause()),
+				pauseWrite: () => (beforeWrite = pause()),
+				pauseEviction: () => (beforeEvict = pause()),
+				pauseOpener: () => (opener = pause()),
+				pauseSnapshot: () => (beforeSnapshot = pause()),
+				awaitLeaderRelease: () => locks.request(channel, {}, async () => {}),
+				awaitEviction: () => locks.request(evictLock, {}, async () => {}),
+				awaitWrites: (key: string) => locks.request(`sync-resource:cache:${key}`, {}, async () => {}),
+				[Symbol.dispose]() {
+					for (const cleanup of cleanups) {
+						cleanup();
+					}
+					server.dispose();
+				}
+			};
+		}
+
+		type PermitFixture = ReturnType<typeof permitFixture>;
+		type Teardown = 'dispose' | 'pagehide' | 'window';
+
+		async function openPermitPair(f: PermitFixture) {
+			const b = f.open('tab-b');
+			const hB = b.items({ board: 'b1' }).window({ limit: 2 });
+			await expect.poll(() => hB.status()).toBe('live');
+			const a = f.open('tab-a');
+			const hA = a.items({ board: 'b1' }).window();
+			await expect.poll(() => hA.status()).toBe('live');
+			await expect.poll(() => f.saves.at(-1)?.accepted).toBe(true);
+			const key = f.saves.at(-1)!.key;
+			expect((await f.store.load(key))?.meta).toBe('alpha');
+			return {
+				a,
+				b,
+				hA,
+				hB,
+				key,
+				async suspend() {
+					f.hide();
+					await expect.poll(() => a.$client.isConnected()).toBe(false);
+				},
+				async expectHeld(adds: number, snapshots: number) {
+					await expect.poll(() => a.$client.isConnected()).toBe(true);
+					expect(hA.status()).toBe('repairing');
+					expect(f.activity).toMatchObject({ adds, snapshots });
+				},
+				teardown(kind: Teardown) {
+					if (kind === 'pagehide') {
+						f.hide();
+					} else if (kind === 'window') {
+						hA.dispose();
+					} else {
+						a.$client.dispose();
+					}
+				}
+			};
+		}
+
+		it.each([
+			{ teardown: 'dispose', kind: 'http', abort: false },
+			{ teardown: 'pagehide', kind: 'ws', abort: false },
+			{ teardown: 'dispose', kind: 'ws', abort: true }
+		] as const)(
+			'R5.13b: active eviction holds subscription ($kind, $teardown, abort=$abort)',
+			async ({ teardown, kind, abort }) => {
+				using f = permitFixture({ kind });
+				const pair = await openPermitPair(f);
+				const { hA, hB, key } = pair;
+				await pair.suspend();
+				const eviction = f.pauseEviction();
+				f.revoke();
+				await eviction.entered;
+				expect(hB.status()).toBe('revoked');
+
+				f.setAllow(true);
+				f.setMeta('new');
+				const { adds, snapshots, writes } = f.activity;
+				f.resume();
+				await pair.expectHeld(adds, snapshots);
+				if (abort) {
+					pair.teardown(teardown);
+					eviction.release();
+					await f.awaitEviction();
+					await f.awaitWrites(key);
+					expect(f.activity).toMatchObject({ adds, snapshots, writes });
+					expect(await f.store.load(key)).toBeUndefined();
+					return;
+				}
+				eviction.release();
+				await expect.poll(() => [hA.status(), hA.meta()]).toEqual(['live', 'new']);
+				await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, checkpoint: 0 });
+				await f.delta('before-teardown');
+				await expect.poll(() => hA.row('1')?.title).toBe('before-teardown');
+				pair.teardown(teardown);
+				await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, checkpoint: 1, meta: 'new' });
+				expect(f.saves.at(-1)?.accepted).toBe(true);
+				expect(readRowTitle((await f.store.load(key))?.rows['1']?.row)).toBe('before-teardown');
+			}
+		);
+
+		it.each(['dispose', 'pagehide', 'window'] as const)(
+			'R5.14b: teardown (%s) while readForOpen is paused does not subscribe or write',
+			async (teardown) => {
+				using f = permitFixture();
+				const pair = await openPermitPair(f);
+				await pair.suspend();
+				const read = f.pauseRead();
+				const { adds, snapshots, writes } = f.activity;
+				f.resume();
+				await read.entered;
+				await pair.expectHeld(adds, snapshots);
+				pair.teardown(teardown);
+				f.revoke();
+				await expect.poll(() => pair.hB.status()).toBe('revoked');
+				await f.awaitEviction();
+				read.release();
+				await read.exited;
+				await f.awaitWrites(pair.key);
+				expect(f.activity).toMatchObject({ adds, snapshots, writes });
+				expect(await f.store.load(pair.key)).toBeUndefined();
+			}
+		);
+
+		it.each([
+			{ mode: 'no contention', native: false },
+			{ mode: 'competing open', native: false },
+			{ mode: 'competing open', native: true },
+			{ mode: 'second eviction', native: false }
+		] as const)('R5.14b: $mode (native=$native) cannot restore a revoked snapshot', async ({ mode, native }) => {
+			if (native && !createWebLockAdapter()) {
+				return;
+			}
+			using f = permitFixture({ native, broadcast: native });
+			const pair = await openPermitPair(f);
+			const { b, hA, key } = pair;
+			await pair.suspend();
+			let hB = pair.hB;
+			if (mode === 'second eviction') {
+				f.revoke();
+				await expect.poll(() => hB.status()).toBe('revoked');
+				await f.awaitEviction();
+				f.setAllow(true);
+				hB = b.items({ board: 'b1' }).window({ limit: 2 });
+				await expect.poll(() => hB.status()).toBe('live');
+			}
+			const read = f.pauseRead();
+			const open = mode === 'competing open' ? f.pauseOpener() : undefined;
+			if (open) {
+				b.items({ board: 'b1' }).window({ limit: 3 });
+				await open.entered;
+			}
+			const { adds, snapshots } = f.activity;
+			f.setMeta('beta');
+			f.resume();
+			await pair.expectHeld(adds, snapshots);
+			open?.release();
+			await read.entered;
+			await pair.expectHeld(adds, snapshots);
+			read.release();
+			await expect.poll(() => [hA.status(), hA.meta()]).toEqual(['live', 'beta']);
+			await expect.poll(() => f.store.load(key)).toMatchObject({ meta: 'beta', checkpoint: 0 });
+
+			await f.delta();
+			await expect.poll(() => hA.row('1')?.title).toBe('v2');
+			const write = f.pauseWrite();
+			pair.teardown('dispose');
+			await write.entered;
+			f.revoke();
+			await expect.poll(() => hB.status()).toBe('revoked');
+			await f.awaitEviction();
+			expect(await f.store.load(key)).toBeUndefined();
+			write.release();
+			await expect.poll(() => f.saves.at(-1)).toMatchObject({ accepted: false, record: { checkpoint: 1 } });
+			expect(await f.store.load(key)).toBeUndefined();
+
+			const hC = f.open('tab-c').items({ board: 'b1' }).window();
+			const views = [hC.dataState()];
+			hC.subscribeIds(() => views.push(hC.dataState()));
+			await expect.poll(() => hC.status()).toBe('revoked');
+			expect(views).not.toContain('cached');
+			expect(hC.ids()).toEqual([]);
+		});
+
+		it('R5.14b: a load-only adapter cannot write while renewal is held across teardown and revocation', async () => {
+			using f = permitFixture({ loadOnly: true });
+			const pair = await openPermitPair(f);
+			await pair.suspend();
+			const read = f.pauseRead();
+			const { adds, snapshots, writes } = f.activity;
+			f.resume();
+			await read.entered;
+			await pair.expectHeld(adds, snapshots);
+			await f.delta();
+			pair.teardown('pagehide');
+			f.revoke();
+			await expect.poll(() => pair.hB.status()).toBe('revoked');
+			await f.awaitEviction();
+			read.release();
+			await read.exited;
+			await f.awaitWrites(pair.key);
+			expect(f.activity).toMatchObject({ adds, snapshots, writes });
+			expect(await f.store.load(pair.key)).toBeUndefined();
+		});
+
+		describe.each(['before', 'after'] as const)('renewal paused %s the cache read', (when) => {
+			it.each(['dispose', 'pagehide', 'window'] as const)(
+				'completed eviction does not lose valid updates on %s',
+				async (teardown) => {
+					using f = permitFixture();
+					const pair = await openPermitPair(f);
+					const { hA, hB, key } = pair;
+					await pair.suspend();
+					f.revoke();
+					await expect.poll(() => hB.status()).toBe('revoked');
+					await f.awaitEviction();
+					expect(await f.store.load(key)).toBeUndefined();
+
+					f.setAllow(true);
+					f.setMeta('beta');
+					const read = f.pauseRead(when);
+					const { adds, snapshots } = f.activity;
+					f.resume();
+					await read.entered;
+					await pair.expectHeld(adds, snapshots);
+					read.release();
+					await expect.poll(() => [hA.status(), hA.meta()]).toEqual(['live', 'beta']);
+					await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, checkpoint: 0 });
+					await f.delta();
+					await expect.poll(() => hA.row('1')?.title).toBe('v2');
+					pair.teardown(teardown);
+					await expect
+						.poll(() => f.saves.at(-1))
+						.toMatchObject({
+							accepted: true,
+							record: { accessGen: 1, checkpoint: 1, meta: 'beta' }
 						});
-						let appA!: ReturnType<typeof connect<typeof c.feeds>>;
-						{
-							using _add = stubGlobal('addEventListener', targetA.addEventListener.bind(targetA));
-							using _rem = stubGlobal('removeEventListener', targetA.removeEventListener.bind(targetA));
-							appA = connect(c, {
-								tabId: 'tab-a',
-								multiTab: { channelName: channel, port: makePort('tab-a'), locks: bus.locks },
-								transport: makeTransport(),
-								cache: cacheA,
-								cacheSaveDebounceMs: 5000
-							});
+					const stored = await f.store.load(key);
+					expect(stored).toMatchObject({ accessGen: 1, checkpoint: 1, meta: 'beta' });
+					expect(readRowTitle(stored?.rows['1']?.row)).toBe('v2');
+				}
+			);
+		});
+
+		it('explicit refresh waits for permit renewal and supports cancellation while held', async () => {
+			using f = permitFixture({ kind: 'ws' });
+			const pair = await openPermitPair(f);
+			const { hA, hB, key } = pair;
+			await pair.suspend();
+			f.revoke();
+			await expect.poll(() => hB.status()).toBe('revoked');
+			await f.awaitEviction();
+			f.setAllow(true);
+			f.setMeta('beta');
+			const read = f.pauseRead('after');
+			const { adds, snapshots } = f.activity;
+			f.resume();
+			await read.entered;
+			const controller = new AbortController();
+			const cancelled = hA.refresh(controller.signal);
+			const rejection = expect(cancelled).rejects.toMatchObject({ _tag: 'Cancelled' });
+			const refresh = hA.refresh();
+			refresh.catch(() => {});
+			await pair.expectHeld(adds, snapshots);
+			controller.abort();
+			await rejection;
+			expect(f.activity).toMatchObject({ adds, snapshots });
+			read.release();
+			await refresh;
+			await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, meta: 'beta' });
+		});
+
+		it('explicit extend waits for permit renewal and a fresh first page before using its cursor', async () => {
+			using f = permitFixture({ paginated: true });
+			const pair = await openPermitPair(f);
+			const { hA, hB, key } = pair;
+			await pair.suspend();
+			f.revoke();
+			await expect.poll(() => hB.status()).toBe('revoked');
+			await f.awaitEviction();
+			f.setAllow(true);
+			f.setMeta('beta');
+			const read = f.pauseRead();
+			const { adds, snapshots } = f.activity;
+			f.resume();
+			await read.entered;
+			const extend = hA.extend();
+			extend.catch(() => {});
+			await pair.expectHeld(adds, snapshots);
+			read.release();
+			await extend;
+			expect(hA.ids()).toEqual(['1', '2']);
+			await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, ids: ['1', '2'], meta: 'beta' });
+		});
+
+		it('explicit reads survive a welcome after permit renewal', async () => {
+			for (const op of ['refresh', 'extend'] as const) {
+				const welcome = gate();
+				const registration = gate();
+				let delayed = false;
+				using f = permitFixture({
+					kind: 'ws',
+					paginated: op === 'extend',
+					onStreamLine(line, deliver) {
+						if (!delayed || !line.startsWith('{')) {
+							deliver();
+							return;
 						}
-						const hB = appB.items({ board: 'b1' }).window();
-						const hA = appA.items({ board: 'b1' }).window();
-						try {
-							await expect.poll(() => hA.status() === 'live' && hB.status() === 'live').toBe(true);
-							await expect.poll(() => countedB.keys().length > 0).toBe(true);
-							const key = countedB.keys()[0]!;
-							await expect.poll(async () => (await store.load(key))?.meta).toBe('initial');
-
-							// 1) Suspend Tab A via persisted pagehide while Tab B stays open.
-							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							await expect.poll(() => appA.$client.isConnected()).toBe(false);
-
-							// 2) Resume Tab A with NO eviction in flight; pause its permit renewal before readForOpen reads store.
-							setMeta('fresh-before-revoke');
-							pauseReadA = true;
-							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
-							await readEntered.promise;
-							await expect
-								.poll(() => hA.status() === 'live' && hA.meta() === 'fresh-before-revoke')
-								.toBe(true);
-
-							// 3) Deliver a live delta so Tab A captures a pending write on teardown.
-							await server.commit(
-								'items',
-								{ tenantId: principal.tenantId, params: { board: 'b1' } },
-								(emit) => {
-									emit.upsert({ id: '1', score: 1, title: 'secret-row' });
-								}
-							);
-							await expect.poll(() => hA.row('1')?.title).toBe('secret-row');
-
-							// 4) Tear down Tab A (dispose client, re-hide via pagehide, or dispose window on alive tab).
-							if (teardownKind === 'client-dispose') {
-								hA.dispose();
-								appA.$client.dispose();
-							} else if (teardownKind === 'pagehide') {
-								targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-							} else {
-								hA.dispose();
+						const frame = decodeServer(line);
+						if (frame.t === 'welcome') {
+							welcome.promise.then(deliver);
+						} else {
+							deliver();
+							if (
+								frame.t === 'subResult' &&
+								frame.results.some((r) => r.status === 'snapshot_required')
+							) {
+								registration.resolve();
 							}
-
-							// 5) Tab B revokes the scope and evicts storage (advancing scopeToken T1 -> T2).
-							const scopeKey = makeScopeKey('items', { board: 'b1' });
-							setAllow(false);
-							server.revokeScope(principal.principalId, scopeKey);
-							await expect.poll(() => hB.status()).toBe('revoked');
-							await expect.poll(async () => await store.load(key)).toBeUndefined();
-							await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
-
-							// 6) Release Tab A's delayed readForOpen (which now sees T2); revoked data MUST NOT be restored.
-							readRelease.resolve();
-							await bus.locks.request(`sync-resource:cache:${key}`, {}, async () => {});
-							await new Promise((r) => setTimeout(r, 30));
-							expect(await store.load(key)).toBeUndefined();
-						} finally {
-							readRelease.resolve();
-							hA.dispose();
-							hB.dispose();
-							appA.$client.dispose();
-							appB.$client.dispose();
-							server.dispose();
 						}
 					}
+				});
+				const a = f.open('tab-a');
+				const hA = a.items({ board: 'b1' }).window();
+				await expect.poll(() => hA.status()).toBe('live');
+				f.hide();
+				await f.awaitLeaderRelease();
+				f.setMeta('beta');
+				delayed = true;
+				const read = f.pauseRead();
+				const snapshot = f.pauseSnapshot();
+				f.resume();
+				await read.entered;
+				const result = hA[op]();
+				result.catch(() => {});
+				read.release();
+				await snapshot.entered;
+				expect(a.$client.isConnected()).toBe(false);
+				welcome.resolve();
+				await registration.promise;
+				snapshot.release();
+				await result;
+				expect(hA.meta()).toBe('beta');
+				if (op === 'extend') {
+					expect(hA.ids()).toEqual(['1', '2']);
 				}
+				expect(hA.error()).toBeUndefined();
 			}
-		}, 45_000);
+		});
+
+		it('a denied registration in another tab renews a live window cache permit', async () => {
+			using f = permitFixture();
+			const a = f.open('tab-a');
+			const hA = a.items({ board: 'b1' }).window();
+			await expect.poll(() => f.saves.at(-1)?.accepted).toBe(true);
+			const key = f.saves.at(-1)!.key;
+			expect(hA.status()).toBe('live');
+
+			const eviction = f.pauseEviction();
+			f.setAllow(false);
+			const hC = f.open('tab-c').items({ board: 'b1' }).window({ limit: 2 });
+			await eviction.entered;
+			expect(hC.status()).toBe('revoked');
+			f.setAllow(true);
+			f.setMeta('beta');
+			eviction.release();
+			await expect.poll(() => [hA.status(), hA.meta()]).toEqual(['live', 'beta']);
+			await f.delta();
+			await expect.poll(() => hA.row('1')?.title).toBe('v2');
+			hA.dispose();
+			await expect.poll(() => f.store.load(key)).toMatchObject({ accessGen: 1, checkpoint: 1 });
+		});
+
+		it('re-suspending cancels explicit reads held for permit renewal', async () => {
+			using f = permitFixture({ paginated: true });
+			const pair = await openPermitPair(f);
+			const { hA } = pair;
+			await pair.suspend();
+			const read = f.pauseRead();
+			const { adds, snapshots } = f.activity;
+			f.resume();
+			await read.entered;
+			await pair.expectHeld(adds, snapshots);
+			const cancelled = Promise.all(
+				[hA.refresh(), hA.extend()].map((result) => expect(result).rejects.toMatchObject({ _tag: 'Cancelled' }))
+			);
+			await Promise.resolve();
+			f.hide();
+			read.release();
+			await cancelled;
+			expect(hA.error()).toBeUndefined();
+			expect(f.activity.snapshots).toBe(snapshots);
+			f.setMeta('beta');
+			f.resume();
+			await expect.poll(() => [hA.status(), hA.meta()]).toEqual(['live', 'beta']);
+			await hA.extend();
+			expect(hA.ids()).toEqual(['1', '2']);
+			expect(hA.error()).toBeUndefined();
+		});
+
+		it.each(['delta', 'touch', 'fallback'] as const)(
+			'R5.14a: pagehide and app disposal announce and persist a pending %s exactly once',
+			async (operation) => {
+				using f = permitFixture({ touch: operation === 'touch' });
+				const app = f.open('tab-a');
+				const h = app.items({ board: 'b1' }).window();
+				await expect.poll(() => h.status()).toBe('live');
+				await expect.poll(() => f.saves.at(-1)?.accepted).toBe(true);
+				const key = f.saves.at(-1)!.key;
+				const initial = await f.store.load(key);
+				const before = { ...f.activity };
+				const write = f.pauseWrite();
+				if (operation === 'delta') {
+					await f.delta();
+					await expect.poll(() => h.row('1')?.title).toBe('v2');
+				} else {
+					f.hide();
+					await expect.poll(() => app.$client.isConnected()).toBe(false);
+					f.resume();
+					await write.entered;
+				}
+				f.target.addEventListener('pagehide', app.$client.dispose, { once: true });
+				f.hide();
+				expect(f.activity.broadcasts - before.broadcasts).toBe(1);
+				await write.entered;
+				write.release();
+				await f.awaitWrites(key);
+				expect((await f.store.load(key))?.savedAt).toBeGreaterThan(initial?.savedAt ?? 0);
+				expect(f.activity.writes - before.writes).toBe(1);
+				expect(f.activity.broadcasts - before.broadcasts).toBe(1);
+			}
+		);
 	});
 });

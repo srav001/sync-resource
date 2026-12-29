@@ -341,11 +341,7 @@ export interface WsOptions extends ResponseLimits {
 	readonly upgradeHello?: boolean;
 }
 
-type WsHandshakeState =
-	| { readonly kind: 'awaiting_open'; readonly sendHelloOnOpen: boolean }
-	| { readonly kind: 'awaiting_welcome' }
-	| { readonly kind: 'established' }
-	| { readonly kind: 'closed' };
+type WsHandshakeState = 'awaiting_open' | 'awaiting_welcome' | 'established' | 'closed';
 
 function itemCount(data: JsonValue): number {
 	if (!isJsonObject(data)) {
@@ -553,17 +549,17 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			const pending = new ResponseWaiters(options);
 			const timeout = options?.requestTimeoutMs ?? 15000;
 			let limit = Math.min(hello.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
-			let state: WsHandshakeState = { kind: 'awaiting_open', sendHelloOnOpen: !upgradeHello };
+			let state: WsHandshakeState = 'awaiting_open';
 			let ready!: () => void;
 			const handshake = new Promise<void>((resolve) => {
 				ready = resolve;
 			});
 			const handshakeTimer = setTimeout(() => end('WebSocket welcome timed out.'), timeout);
 			function end(reason: string, notify = true): void {
-				if (state.kind === 'closed') {
+				if (state === 'closed') {
 					return;
 				}
-				state = { kind: 'closed' };
+				state = 'closed';
 				clearTimeout(handshakeTimer);
 				ready();
 				socket.removeEventListener('open', opened);
@@ -583,14 +579,13 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 				}
 			}
 			const opened = () => {
-				if (state.kind === 'closed') {
+				if (state === 'closed') {
 					return;
 				}
 				try {
-					if (state.kind === 'awaiting_open') {
-						const sendHello = state.sendHelloOnOpen;
-						state = { kind: 'awaiting_welcome' };
-						if (sendHello) {
+					if (state === 'awaiting_open') {
+						state = 'awaiting_welcome';
+						if (!upgradeHello) {
 							socket.send(encodeWireFrame(hello));
 						}
 					}
@@ -608,7 +603,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 					end('Invalid or oversized WebSocket message.');
 					return;
 				}
-				const awaitingWelcome = state.kind === 'awaiting_open' || state.kind === 'awaiting_welcome';
+				const awaitingWelcome = state === 'awaiting_open' || state === 'awaiting_welcome';
 				const header = /^\s*\{\s*"t"\s*:\s*"([^"]+)"/u.exec(raw)?.[1];
 				if (
 					awaitingWelcome ||
@@ -621,7 +616,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 							if (frame.t !== 'welcome') {
 								throw syncError('Protocol', 'Expected WebSocket welcome.');
 							}
-							state = { kind: 'established' };
+							state = 'established';
 							limit = Math.min(limit, frame.maxFrameBytes);
 							clearTimeout(handshakeTimer);
 							ready();
@@ -650,10 +645,10 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 			socket.addEventListener('close', disconnected);
 			return {
 				async sendControl(frames) {
-					if (state.kind !== 'established' && state.kind !== 'closed') {
+					if (state !== 'established' && state !== 'closed') {
 						await handshake;
 					}
-					if (state.kind === 'closed') {
+					if (state === 'closed') {
 						throw syncError('Transport', 'WebSocket is not connected.');
 					}
 					for (const frame of frames) {
@@ -678,9 +673,7 @@ export function createWebLockAdapter(): LockAdapter | undefined {
 	);
 }
 
-interface MemoryLock {
-	readonly run: () => void;
-}
+type MemoryLock = () => void;
 
 export interface MemoryMultiTabBus {
 	readonly createTabPort: (tabId: string) => Port;
@@ -724,37 +717,35 @@ export function createMemoryMultiTabBus(): MemoryMultiTabBus {
 		locks: {
 			request(name, options, callback) {
 				return new Promise<void>((resolve, reject) => {
-					const lock: MemoryLock = {
-						run() {
-							held.set(name, lock);
-							const release = () => {
-								if (held.get(name) !== lock) {
-									return;
+					const lock = () => {
+						held.set(name, lock);
+						const release = () => {
+							if (held.get(name) !== lock) {
+								return;
+							}
+							held.delete(name);
+							const queue = queues.get(name);
+							const next = queue?.shift();
+							if (!queue?.length) {
+								queues.delete(name);
+							}
+							next?.();
+						};
+						Promise.resolve()
+							.then(() => callback(true))
+							.then(
+								() => {
+									release();
+									resolve();
+								},
+								(cause) => {
+									release();
+									reject(cause);
 								}
-								held.delete(name);
-								const queue = queues.get(name);
-								const next = queue?.shift();
-								if (!queue?.length) {
-									queues.delete(name);
-								}
-								next?.run();
-							};
-							Promise.resolve()
-								.then(() => callback(true))
-								.then(
-									() => {
-										release();
-										resolve();
-									},
-									(cause) => {
-										release();
-										reject(cause);
-									}
-								);
-						}
+							);
 					};
 					if (options.steal || !held.has(name)) {
-						lock.run();
+						lock();
 					} else if (options.ifAvailable) {
 						Promise.resolve()
 							.then(() => callback(false))

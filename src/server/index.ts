@@ -68,6 +68,7 @@ import {
 	prepareReply,
 	resetScopePlan,
 	resolvedSub,
+	type MutationExecution,
 	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
@@ -518,10 +519,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		signal?.throwIfAborted();
 		const sourceScope = sourceScopeKey(principal.tenantId, feed.name, frame.params);
 		let rollback: ResFrame | undefined;
-		async function execute(
-			mutations: ServerKernel,
-			transaction?: TxLogStorageAdapter
-		): Promise<{ readonly response: ResFrame } & Partial<Omit<ReturnType<typeof persistCommit>, 'response'>>> {
+		async function execute(mutations: ServerKernel, transaction?: TxLogStorageAdapter): Promise<MutationExecution> {
 			signal?.throwIfAborted();
 			rollback = undefined;
 			const prep = mutations.prepareMutation(principal, frame, spec);
@@ -593,14 +591,10 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		try {
 			const result = withTransaction
 				? await withTransaction((tx) => execute(transactionKernel(kernel, tx, withTransaction), tx)).catch(
-						(cause: unknown) => ({
-							response: rollback ?? requestError(reqId, cause),
-							entry: undefined,
-							events: undefined
-						})
+						(cause: unknown): MutationExecution => ({ response: rollback ?? requestError(reqId, cause) })
 					)
 				: await execute(kernel);
-			if (result.entry && result.events) {
+			if ('entry' in result) {
 				kernel.broadcastCommit(result.entry, result.events);
 			}
 			return result.response;

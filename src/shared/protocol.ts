@@ -255,7 +255,7 @@ export type ServerWireFrame =
 	| PingFrame
 	| PongFrame;
 
-function isSubId(value: unknown): value is string {
+export function isSubId(value: unknown): value is string {
 	return isString(value) && value.length > 0 && !/[,\t\r\n]/u.test(value);
 }
 

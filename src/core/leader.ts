@@ -41,7 +41,7 @@ type Control =
 	| { readonly type: 'ping'; readonly wantWelcome?: boolean; readonly cache?: boolean }
 	| { readonly type: 'cache_owner'; readonly key: string; readonly owner?: string; readonly savedAt?: number }
 	| { readonly type: 'cache_saved'; readonly key: string; readonly savedAt: number; readonly snapshot?: boolean }
-	| { readonly type: 'cache_evict'; readonly scopeKey: string }
+	| { readonly type: 'cache_evict'; readonly scopeKey: string; readonly retiredEpoch?: string }
 	| {
 			readonly type: 'sub_failed';
 			readonly target: string;
@@ -67,6 +67,11 @@ function remember<K, V>(entries: Map<K, V>, capacity: number, key: K, value: V):
 			entries.delete(entries.keys().next().value!);
 		}
 	}
+}
+
+function listen<T>(listeners: Set<T>, listener: T): () => void {
+	listeners.add(listener);
+	return () => listeners.delete(listener);
 }
 
 function browserLocks(): LockAdapter | undefined {
@@ -157,7 +162,7 @@ export class TransportLeader {
 	readonly #cacheOwners = new Set<(key: string, owner?: string) => void>();
 	readonly #cacheOwnerClaims = new Set<(key: string, owner: string, savedAt: number) => void>();
 	readonly #cacheSaved = new Set<(key: string, savedAt: number, snapshot: boolean) => void>();
-	readonly #cacheEvicts = new Set<(scopeKey: string) => void>();
+	readonly #cacheEvicts = new Set<(scopeKey: string, retiredEpoch?: string) => void>();
 	readonly #sessionResets = new Set<() => void>();
 	readonly #subFailures = new Set<(subId: string, gen: number, error: SyncWireError) => void>();
 	readonly #tabs = new Map<string, number>();
@@ -221,38 +226,31 @@ export class TransportLeader {
 	}
 
 	onLine(listener: (line: string) => void): () => void {
-		this.#lines.add(listener);
-		return () => this.#lines.delete(listener);
+		return listen(this.#lines, listener);
 	}
 
 	onSend(listener: (frame: ClientWireFrame) => void): () => void {
-		this.#relays.add(listener);
-		return () => this.#relays.delete(listener);
+		return listen(this.#relays, listener);
 	}
 
 	onSendLine(listener: (line: string) => void): () => void {
-		this.#rawRelays.add(listener);
-		return () => this.#rawRelays.delete(listener);
+		return listen(this.#rawRelays, listener);
 	}
 
 	onRoleChange(listener: (role: LeaderRole, term: number) => void): () => void {
-		this.#roles.add(listener);
-		return () => this.#roles.delete(listener);
+		return listen(this.#roles, listener);
 	}
 
 	onTabClose(listener: (tabId: string) => void): () => void {
-		this.#closedTabs.add(listener);
-		return () => this.#closedTabs.delete(listener);
+		return listen(this.#closedTabs, listener);
 	}
 
 	onSessionReset(listener: () => void): () => void {
-		this.#sessionResets.add(listener);
-		return () => this.#sessionResets.delete(listener);
+		return listen(this.#sessionResets, listener);
 	}
 
 	onTabJoin(listener: (tabId: string) => void): () => void {
-		this.#joinedTabs.add(listener);
-		return () => this.#joinedTabs.delete(listener);
+		return listen(this.#joinedTabs, listener);
 	}
 
 	isCacheTab(tabId: string): boolean {
@@ -260,8 +258,7 @@ export class TransportLeader {
 	}
 
 	onCacheOwner(listener: (key: string, owner?: string) => void): () => void {
-		this.#cacheOwners.add(listener);
-		return () => this.#cacheOwners.delete(listener);
+		return listen(this.#cacheOwners, listener);
 	}
 
 	publishCacheOwner(key: string, owner?: string): void {
@@ -281,8 +278,7 @@ export class TransportLeader {
 	}
 
 	onCacheOwnerClaim(listener: (key: string, owner: string, savedAt: number) => void): () => void {
-		this.#cacheOwnerClaims.add(listener);
-		return () => this.#cacheOwnerClaims.delete(listener);
+		return listen(this.#cacheOwnerClaims, listener);
 	}
 
 	claimCacheOwner(key: string, savedAt: number): void {
@@ -292,8 +288,7 @@ export class TransportLeader {
 	}
 
 	onCacheSaved(listener: (key: string, savedAt: number, snapshot: boolean) => void): () => void {
-		this.#cacheSaved.add(listener);
-		return () => this.#cacheSaved.delete(listener);
+		return listen(this.#cacheSaved, listener);
 	}
 
 	publishCacheSaved(key: string, savedAt: number, snapshot = false): void {
@@ -302,14 +297,13 @@ export class TransportLeader {
 		}
 	}
 
-	onCacheEvict(listener: (scopeKey: string) => void): () => void {
-		this.#cacheEvicts.add(listener);
-		return () => this.#cacheEvicts.delete(listener);
+	onCacheEvict(listener: (scopeKey: string, retiredEpoch?: string) => void): () => void {
+		return listen(this.#cacheEvicts, listener);
 	}
 
-	publishCacheEvict(scopeKey: string): void {
+	publishCacheEvict(scopeKey: string, retiredEpoch?: string): void {
 		if (this.#state !== 'disposed' && this.#state !== 'standalone') {
-			this.#sendControl({ type: 'cache_evict', scopeKey });
+			this.#sendControl({ type: 'cache_evict', scopeKey, retiredEpoch });
 		}
 	}
 
@@ -320,8 +314,7 @@ export class TransportLeader {
 	}
 
 	onSubFailed(listener: (subId: string, gen: number, error: SyncWireError) => void): () => void {
-		this.#subFailures.add(listener);
-		return () => this.#subFailures.delete(listener);
+		return listen(this.#subFailures, listener);
 	}
 
 	failFollowerSub(tab: string, subId: string, gen: number, error: SyncWireError): void {
@@ -544,19 +537,14 @@ export class TransportLeader {
 
 	#removeTab(tab: string, expired: boolean): void {
 		const removed = this.#tabs.delete(tab);
-		if (expired) {
-			if (this.#state === 'leader') {
-				this.#expiredTabs.delete(tab);
-				this.#expiredTabs.add(tab);
-				if (this.#expiredTabs.size > MAX_EXPIRED_TABS) {
-					const oldest = this.#expiredTabs.values().next().value;
-					if (oldest !== undefined) {
-						this.#expiredTabs.delete(oldest);
-					}
-				}
-			}
-		} else {
+		if (!expired) {
 			this.#expiredTabs.delete(tab);
+		} else if (this.#state === 'leader') {
+			this.#expiredTabs.delete(tab);
+			this.#expiredTabs.add(tab);
+			if (this.#expiredTabs.size > MAX_EXPIRED_TABS) {
+				this.#expiredTabs.delete(this.#expiredTabs.values().next().value!);
+			}
 		}
 		if (!removed) {
 			return;
@@ -649,7 +637,7 @@ export class TransportLeader {
 		if (type === 'cache_evict') {
 			if (isString(value.scopeKey)) {
 				for (const listener of this.#cacheEvicts) {
-					listener(value.scopeKey);
+					listener(value.scopeKey, isString(value.retiredEpoch) ? value.retiredEpoch : undefined);
 				}
 			}
 			return;
