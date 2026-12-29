@@ -1145,7 +1145,7 @@ class CacheSaveScheduler {
 		}
 		if (touched) {
 			this.#recordPersisted(key, { ...existingPos, savedAt: incomingPos.savedAt }, existingFp);
-			this.#deps.onPersisted?.(key, incomingPos.savedAt, true);
+			this.#deps.onPersisted?.(key, incomingPos.savedAt, false);
 		}
 	}
 
@@ -1656,8 +1656,8 @@ class Client {
 						const key = owner.cacheKey;
 						const identity = { contractVersion: this.#version, principalKey: this.#principal, scopeKey };
 						this.#cacheWork
-							.write(key, () => cache.readForOpen!(key, identity))
-							.then((loaded) => {
+							.write(key, async () => {
+								const loaded = await cache.readForOpen!(key, identity);
 								if (!this.#disposed && !owner.disposed) {
 									owner.cachePermit = loaded.permit;
 								}

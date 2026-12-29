@@ -297,7 +297,7 @@ export class TransportLeader {
 	}
 
 	publishCacheSaved(key: string, savedAt: number, snapshot = false): void {
-		if (this.#locks && this.#state !== 'disposed') {
+		if (this.#state !== 'disposed' && this.#state !== 'standalone') {
 			this.#sendControl({ type: 'cache_saved', key, savedAt, snapshot: snapshot || undefined });
 		}
 	}
@@ -308,7 +308,7 @@ export class TransportLeader {
 	}
 
 	publishCacheEvict(scopeKey: string): void {
-		if (this.#locks && this.#state !== 'disposed') {
+		if (this.#state !== 'disposed' && this.#state !== 'standalone') {
 			this.#sendControl({ type: 'cache_evict', scopeKey });
 		}
 	}
