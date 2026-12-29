@@ -51,6 +51,8 @@ export interface WindowState {
 	at: number;
 	pageAt: number;
 	ignoredDeltaAt?: number;
+	removedRevs?: Map<string, number>;
+	removedOverflowAt?: number;
 	readonly debt: boolean;
 	status: WindowStatus;
 	dataState: WindowDataState;
@@ -188,12 +190,29 @@ function discardWindowData(window: WindowState): void {
 	window.next = 'end';
 	window.dataState = 'none';
 	window.ignoredDeltaAt = undefined;
+	window.removedRevs = undefined;
+	window.removedOverflowAt = undefined;
 }
 
 function repair(window: WindowState): void {
 	window.repairGen++;
 	window.status = 'repairing';
 	window.ignoredDeltaAt = undefined;
+	window.removedRevs = undefined;
+	window.removedOverflowAt = undefined;
+}
+
+function sameSortKey(a?: SortKey, b?: SortKey): boolean {
+	return a === b || (a !== undefined && b !== undefined && compareSortKeys(a, b) === 0);
+}
+
+function sameSortRange(a: SortRange, b: SortRange): boolean {
+	return (
+		sameSortKey(a.from, b.from) &&
+		sameSortKey(a.to, b.to) &&
+		(a.fromInclusive ?? true) === (b.fromInclusive ?? true) &&
+		(a.toInclusive ?? true) === (b.toInclusive ?? true)
+	);
 }
 
 export function createWindow(spec: WindowSpec): WindowState {
@@ -517,6 +536,8 @@ export class ReplicaStore {
 		if (!extend) {
 			window.at = page.at;
 			window.ignoredDeltaAt = undefined;
+			window.removedRevs = undefined;
+			window.removedOverflowAt = undefined;
 		}
 		replica.at = Math.max(replica.at, page.at);
 		if (cached) {
@@ -584,8 +605,22 @@ export class ReplicaStore {
 			const tombstone = removals.get(key) ?? tombstones.get(key)?.rev ?? -Infinity;
 			if (op.op === 'remove') {
 				const hadKey = (ids ?? windowMembers(window.ids)).has(key);
-				if (!replica.isValue && !current && !hadKey && bounded) {
-					window.ignoredDeltaAt = delta.throughInclusive;
+				if (!replica.isValue) {
+					let removed = window.removedRevs;
+					if (!removed) {
+						removed = new Map();
+						window.removedRevs = removed;
+					}
+					const prevRev = removed.get(key);
+					if (prevRev !== undefined) {
+						if (op.rev > prevRev) {
+							removed.set(key, op.rev);
+						}
+					} else if (removed.size < 256) {
+						removed.set(key, op.rev);
+					} else {
+						window.removedOverflowAt = delta.throughInclusive;
+					}
 				}
 				if (!replica.isValue && op.rev >= tombstone && op.rev >= (current?.rev ?? -Infinity) && hadKey) {
 					(ids ??= new Set(window.ids)).delete(key);
@@ -603,7 +638,8 @@ export class ReplicaStore {
 				const belongs = replica.isValue || this.#fits(window, row, config, true);
 				if (belongs || current) {
 					staged.set(key, row);
-				} else if (bounded) {
+				}
+				if (!replica.isValue && !belongs && bounded) {
 					window.ignoredDeltaAt = delta.throughInclusive;
 				}
 				if (!replica.isValue && (belongs || current)) {
@@ -960,23 +996,19 @@ export class ReplicaStore {
 
 	advanceCachedWindow(
 		window: WindowState,
-		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached' | 'prunedThrough'>,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
 		base: {
 			readonly checkpoint: number;
 			readonly ids: readonly string[];
 			readonly rows: Readonly<Record<string, Omit<RowRecord, 'key'>>>;
 			readonly range: SortRange;
+			readonly bound?: SortKey;
 			readonly attached?: Readonly<
 				Record<string, Readonly<Record<string, { readonly row: JsonValue; readonly rev: number }>>>
 			>;
 		}
 	) {
-		if (
-			window.at <= base.checkpoint ||
-			window.pageAt > base.checkpoint ||
-			replica.prunedThrough > base.checkpoint ||
-			(window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint)
-		) {
+		if (window.at <= base.checkpoint || window.pageAt > base.checkpoint) {
 			return undefined;
 		}
 		if (window.isValue) {
@@ -987,6 +1019,38 @@ export class ReplicaStore {
 				rows,
 				attached: base.attached ?? {}
 			};
+		}
+		if (sameSortRange(window.range, base.range) && sameSortKey(window.bound, base.bound)) {
+			const rows = new Map<string, RowRecord>();
+			for (const key of window.ids) {
+				const row = replica.rows.get(key);
+				if (!row) {
+					return undefined;
+				}
+				rows.set(key, row);
+			}
+			const attached = new Map<
+				string,
+				Readonly<Record<string, { readonly row: JsonValue; readonly rev: number }>>
+			>();
+			for (const [kind, refs] of window.attachedRefs) {
+				const records = new Map<string, { readonly row: JsonValue; readonly rev: number }>();
+				const byKind = replica.attached.get(kind);
+				for (const key of refs) {
+					const row = byKind?.get(key);
+					if (row) {
+						records.set(key, { row: row.row, rev: row.rev });
+					}
+				}
+				attached.set(kind, Object.fromEntries(records));
+			}
+			return { checkpoint: window.at, ids: [...window.ids], rows, attached: Object.fromEntries(attached) };
+		}
+		if (
+			(window.ignoredDeltaAt !== undefined && window.ignoredDeltaAt > base.checkpoint) ||
+			(window.removedOverflowAt ?? 0) > base.checkpoint
+		) {
+			return undefined;
 		}
 		const config = window.config ?? {};
 		const baseTarget = { query: window.query, range: base.range };
@@ -1003,7 +1067,10 @@ export class ReplicaStore {
 				if (this.#fits(baseTarget, chosen, config, true)) {
 					merged.set(key, chosen);
 				}
-			} else if ((replica.tombstones.get(key)?.rev ?? -Infinity) < stored.rev) {
+			} else if (
+				Math.max(replica.tombstones.get(key)?.rev ?? -Infinity, window.removedRevs?.get(key) ?? -Infinity) <
+				stored.rev
+			) {
 				merged.set(key, baseRow);
 			}
 		}

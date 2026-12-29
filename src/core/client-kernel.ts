@@ -855,21 +855,21 @@ export class ClientKernel {
 		const snapWindow = {
 			...window,
 			ids: [...window.ids],
-			attachedRefs: new Map([...window.attachedRefs].map(([kind, refs]) => [kind, new Set(refs)]))
+			attachedRefs: new Map([...window.attachedRefs].map(([kind, refs]) => [kind, new Set(refs)])),
+			removedRevs: window.removedRevs && new Map(window.removedRevs)
 		};
 		const snapReplica = {
 			rows: new Map(replica.rows),
 			tombstones: new Map(replica.tombstones),
 			valueRow: replica.valueRow,
-			attached: new Map([...replica.attached].map(([kind, map]) => [kind, new Map(map)])),
-			prunedThrough: replica.prunedThrough
+			attached: new Map([...replica.attached].map(([kind, map]) => [kind, new Map(map)]))
 		};
 		return (base) => this.#advanceRecord(snapWindow, snapReplica, principalKey, epoch, accessGen, base);
 	}
 
 	#advanceRecord(
 		window: WindowState,
-		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached' | 'prunedThrough'>,
+		replica: Pick<ScopeReplica, 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
 		principalKey: string,
 		epoch: string,
 		accessGen: number,
