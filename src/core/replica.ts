@@ -168,6 +168,19 @@ export function flattenRow(record: RowRecord): JsonValue {
 	return out;
 }
 
+export function textGenerationMap(generations: RowRecord['textGenerations']): Map<string, number> {
+	return new Map(generations instanceof Map ? generations : Object.entries(generations ?? {}));
+}
+
+export function hasActiveWindow(replica: ScopeReplica): boolean {
+	for (const window of replica.windows.values()) {
+		if (window.status !== 'revoked') {
+			return true;
+		}
+	}
+	return false;
+}
+
 export function authoritativeRow(
 	replica: Pick<ScopeReplica, 'isValue' | 'valueRow' | 'rows'>,
 	key: string
@@ -195,6 +208,12 @@ export function markLive(window: WindowState): void {
 	window.error = undefined;
 }
 
+function forgetPrefixMarks(window: WindowState): void {
+	window.ignoredDeltaAt = undefined;
+	window.removedRevs = undefined;
+	window.removedOverflowAt = undefined;
+}
+
 function discardWindowData(window: WindowState): void {
 	window.ids = [];
 	window.meta = undefined;
@@ -202,17 +221,13 @@ function discardWindowData(window: WindowState): void {
 	window.range = {};
 	window.next = 'end';
 	window.dataState = 'none';
-	window.ignoredDeltaAt = undefined;
-	window.removedRevs = undefined;
-	window.removedOverflowAt = undefined;
+	forgetPrefixMarks(window);
 }
 
 function repair(window: WindowState): void {
 	window.repairGen++;
 	window.status = 'repairing';
-	window.ignoredDeltaAt = undefined;
-	window.removedRevs = undefined;
-	window.removedOverflowAt = undefined;
+	forgetPrefixMarks(window);
 }
 
 function sameSortKey(a?: SortKey, b?: SortKey): boolean {
@@ -323,11 +338,6 @@ interface PruneIndex {
 	readonly heap: number[];
 	readonly byAt: Map<number, Set<string>>;
 	readonly blocked: Set<string>;
-}
-
-interface PruneOptions {
-	readonly retained?: ReadonlySet<string>;
-	readonly unretained?: ReadonlySet<string>;
 }
 
 function pushHeap(heap: number[], value: number): void {
@@ -453,22 +463,12 @@ export class ReplicaStore {
 		return this.#applyPage(subId, gen, snapshot, feedConfig, false, false, expectedRepairGen);
 	}
 
-	hydrate(
-		subId: string,
-		gen: number,
-		snapshot: Snapshot,
-		feedConfig?: ReplicaFeedConfig
-	): ReplicaChanges | undefined {
-		return this.#applyPage(subId, gen, snapshot, feedConfig, false, true);
+	hydrate(subId: string, gen: number, snapshot: Snapshot): ReplicaChanges | undefined {
+		return this.#applyPage(subId, gen, snapshot, undefined, false, true);
 	}
 
-	applyExtend(
-		subId: string,
-		gen: number,
-		page: Snapshot,
-		feedConfig?: ReplicaFeedConfig
-	): ReplicaChanges | undefined {
-		return this.#applyPage(subId, gen, page, feedConfig, true, false);
+	applyExtend(subId: string, gen: number, page: Snapshot): ReplicaChanges | undefined {
+		return this.#applyPage(subId, gen, page, undefined, true, false);
 	}
 
 	#applyPage(
@@ -563,9 +563,7 @@ export class ReplicaStore {
 		// EDGE_CASE: A newer suffix does not prove the loaded prefix through that cut.
 		if (!extend) {
 			window.at = page.at;
-			window.ignoredDeltaAt = undefined;
-			window.removedRevs = undefined;
-			window.removedOverflowAt = undefined;
+			forgetPrefixMarks(window);
 		}
 		replica.at = Math.max(replica.at, page.at);
 		if (cached) {
@@ -582,12 +580,7 @@ export class ReplicaStore {
 		return this.#finish(replica, c, cached ? undefined : page.includedMutations);
 	}
 
-	applyDelta(
-		subId: string,
-		gen: number,
-		delta: DeltaBody,
-		feedConfig?: ReplicaFeedConfig
-	): ReplicaChanges | undefined {
+	applyDelta(subId: string, gen: number, delta: DeltaBody): ReplicaChanges | undefined {
 		const window = this.#activeWindow(subId, gen);
 		if (!window || window.debt) {
 			return undefined;
@@ -603,7 +596,7 @@ export class ReplicaStore {
 			c.needsRepair = true;
 			return c;
 		}
-		const config = feedConfig ?? window.config ?? {};
+		const config = window.config ?? {};
 		const partial = !hasFullWindowCoverage(window);
 		const tombstones = replica.tombstones;
 		const staged = new Map<string, RowRecord | null>();
@@ -718,7 +711,7 @@ export class ReplicaStore {
 			for (const op of attachments) {
 				if (op.op === 'attachUpsert') {
 					this.#attach(replica, window, op.kind, op, c);
-				} else if (op.op === 'attachRemove') {
+				} else {
 					window.ignoredDeltaAt = delta.throughInclusive;
 					const row = replica.attached.get(op.kind)?.get(op.key);
 					if (row && op.rev >= row.rev) {
@@ -729,7 +722,7 @@ export class ReplicaStore {
 		}
 		window.at = delta.throughInclusive;
 		replica.at = Math.max(replica.at, window.at);
-		this.#pruneTombstones(replica, unretained ? { unretained } : undefined);
+		this.#pruneTombstones(replica, undefined, unretained);
 		return this.#finish(replica, c, delta.includedMutations);
 	}
 
@@ -756,14 +749,7 @@ export class ReplicaStore {
 		window.epoch = undefined;
 		this.#replaceAttached(replica, window, undefined, false, c);
 		this.#prune(replica, c);
-		let anyLive = false;
-		for (const sibling of replica.windows.values()) {
-			if (sibling.status !== 'revoked') {
-				anyLive = true;
-				break;
-			}
-		}
-		if (!anyLive) {
+		if (!hasActiveWindow(replica)) {
 			replica.at = replica.prunedThrough = 0;
 			replica.epoch = undefined;
 			replica.pastEpochs.clear();
@@ -776,14 +762,7 @@ export class ReplicaStore {
 	#prune(replica: ScopeReplica, c: Changes): void {
 		const retained = new Set<string>();
 		if (replica.isValue) {
-			let hasActive = false;
-			for (const window of replica.windows.values()) {
-				if (window.status !== 'revoked') {
-					hasActive = true;
-					break;
-				}
-			}
-			if (!hasActive) {
+			if (!hasActiveWindow(replica)) {
 				this.#commit(replica, VALUE_KEY, null, c);
 			}
 			if (replica.valueRow !== undefined) {
@@ -803,7 +782,7 @@ export class ReplicaStore {
 				}
 			}
 		}
-		this.#pruneTombstones(replica, { retained });
+		this.#pruneTombstones(replica, retained);
 	}
 
 	#getPruneIndex(replica: ScopeReplica): PruneIndex {
@@ -846,7 +825,7 @@ export class ReplicaStore {
 		this.#indexTombstone(index, key, at);
 	}
 
-	#pruneTombstones(replica: ScopeReplica, options?: PruneOptions): void {
+	#pruneTombstones(replica: ScopeReplica, retained?: ReadonlySet<string>, unretained?: ReadonlySet<string>): void {
 		if (!replica.tombstones.size) {
 			this.#pruneIndex.delete(replica);
 			return;
@@ -858,8 +837,7 @@ export class ReplicaStore {
 			}
 		}
 		const index = this.#getPruneIndex(replica);
-		const isRetained = (key: string) =>
-			options?.retained ? options.retained.has(key) : this.#isRetained(replica, key);
+		const isRetained = (key: string) => (retained ? retained.has(key) : this.#isRetained(replica, key));
 		const retire = (key: string, at: number) => {
 			replica.tombstones.delete(key);
 			replica.prunedThrough = Math.max(replica.prunedThrough, at);
@@ -883,7 +861,7 @@ export class ReplicaStore {
 				}
 			}
 		}
-		const targets = options?.retained ? index.blocked : options?.unretained;
+		const targets = retained ? index.blocked : unretained;
 		if (index.blocked.size && targets?.size) {
 			for (const key of targets) {
 				if (!index.blocked.has(key)) {

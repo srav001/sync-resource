@@ -1,6 +1,6 @@
 import { ACTOR_FEED_NAME } from '../contract/index.ts';
 import { byteLengthUtf8, DEFAULT_CREDIT, encodeUtf8, encodeWireFrame } from '../shared/index.ts';
-import type { DeltaBody, DeltaOp, JsonValue, ResetReason, ServerWireFrame } from '../shared/index.ts';
+import type { DeltaBody, DeltaOp, JsonValue, ResetReason } from '../shared/index.ts';
 
 export const DEFAULT_CONN_PENDING_BYTES = 64 * 1024;
 export const DEFAULT_GLOBAL_PENDING_BYTES = 256 * 1024 * 1024;
@@ -604,21 +604,17 @@ export class ConnectionRouter {
 		return false;
 	}
 
-	#write(conn: ConnectionSlot, frame: ServerWireFrame): boolean {
-		const json = encodeWireFrame(frame);
-		if (byteLengthUtf8(json) > (conn.maxFrameBytes ?? Infinity)) {
-			this.#close(conn, 'overflow');
-			return false;
-		}
-		return this.#sample(conn, 'slow_reader') && this.#sendSampled(conn, json);
-	}
-
 	resetSub(sub: SubSlot, reason: ResetReason): void {
 		const { conn } = sub;
 		if (conn.subs.get(sub.subId) === sub) {
 			this.#unlinkSub(conn, sub);
 			this.#rememberRemoval(conn, sub.subId, sub.gen);
-			this.#write(conn, { t: 'reset', subId: sub.subId, gen: sub.gen, reason });
+			const json = encodeWireFrame({ t: 'reset', subId: sub.subId, gen: sub.gen, reason });
+			if (byteLengthUtf8(json) > (conn.maxFrameBytes ?? Infinity)) {
+				this.#close(conn, 'overflow');
+			} else if (this.#sample(conn, 'slow_reader')) {
+				this.#sendSampled(conn, json);
+			}
 		}
 	}
 

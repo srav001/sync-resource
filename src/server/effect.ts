@@ -92,7 +92,6 @@ import {
 	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
-	sourceScopeKey,
 	transactionKernel,
 	transactionRunner,
 	wireJson
@@ -562,7 +561,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 			);
 		}
 		checkNamespace(principal, clientNamespace);
-		const sourceScope = sourceScopeKey(principal.tenantId, feed.name, frame.params);
+		const sourceScope = Kernel.makeSourceScope(principal.tenantId, feed.name, frame.params);
 		const ctx = {
 			principal,
 			params: yield* decode(feed.params, frame.params),

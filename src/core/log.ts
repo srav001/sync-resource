@@ -285,6 +285,13 @@ function nextLogSequence(head: number): number {
 	return head + 1;
 }
 
+export function checkRevision(rev: number): number {
+	if (!Number.isSafeInteger(rev) || rev < 0) {
+		throw syncError('Protocol', 'Row revision must be a non-negative safe integer');
+	}
+	return rev;
+}
+
 function commitRevision(
 	op: Exclude<JournalOp, { op: 'advance' }>,
 	base: number,
@@ -292,9 +299,7 @@ function commitRevision(
 	previous: number,
 	count: number
 ) {
-	if (!Number.isSafeInteger(op.rev) || op.rev < 0) {
-		throw syncError('Protocol', 'Row revision must be a non-negative safe integer');
-	}
+	checkRevision(op.rev);
 	const rev = op.rev <= base ? Math.max(base + count, previous + 1) : op.rev;
 	if (count >= REVISION_STRIDE || rev <= previous || rev >= end) {
 		throw syncError('Protocol', 'Invalid commit row revision');
@@ -387,6 +392,13 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 		}
 	}
 
+	function releaseGaps(tenant: TenantLog): void {
+		for (const key of tenant.discarded.keys()) {
+			gapIndexBytes -= 32 + 2 * key.length;
+		}
+		tenant.discarded.clear();
+	}
+
 	function evict(retained: RetainedEntry): void {
 		const { entry, tenant, feed } = retained;
 		global.delete(retained);
@@ -414,10 +426,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			evict(global.first);
 			if (!tenant.first) {
 				tenant.forgottenThrough = tenant.head;
-				for (const key of tenant.discarded.keys()) {
-					gapIndexBytes -= 32 + 2 * key.length;
-				}
-				tenant.discarded.clear();
+				releaseGaps(tenant);
 			}
 		}
 		for (const [id, { namespace, at }] of completed) {
@@ -548,9 +557,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 				if (tenants.size >= MAX_TENANTS) {
 					for (const [id, partition] of tenants) {
 						if (!partition.first && clock - partition.lastAppendAt >= maxAgeMs) {
-							for (const key of partition.discarded.keys()) {
-								gapIndexBytes -= 32 + 2 * key.length;
-							}
+							releaseGaps(partition);
 							// EDGE_CASE: Collisions can require a fresh snapshot, but never reuse a reclaimed sequence.
 							reclaimedHeads ??= new Float64Array(MAX_TENANTS);
 							const bucket = headBucket(id);

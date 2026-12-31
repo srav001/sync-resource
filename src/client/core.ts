@@ -25,7 +25,7 @@ import type {
 import { cacheIdentityMismatch, ClientKernel } from '../core/client-kernel.ts';
 import type { CacheAdvanceResult, CachedWindowRecord, ClientCommand, OpenWindowSpec } from '../core/client-kernel.ts';
 import { TransportLeader } from '../core/leader.ts';
-import type { LeaderRole, LockAdapter } from '../core/leader.ts';
+import type { LeaderRole, LockAdapter, ServerLineRoute } from '../core/leader.ts';
 import { projectPickRow } from '../core/ledger.ts';
 import type { PendingMutation } from '../core/ledger.ts';
 import { authoritativeRow, VALUE_KEY } from '../core/replica.ts';
@@ -117,16 +117,17 @@ function snapshotMethod(transport: { readonly snapshot: SyncTransport['snapshot'
 	return transport.snapshot;
 }
 
-export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
-	const transport = createHttpSseTransport(baseUrl, options);
+function trusted(transport: SyncTransport): SyncTransport {
 	validatedSnapshots.add(snapshotMethod(transport));
 	return transport;
 }
 
+export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): SyncTransport {
+	return trusted(createHttpSseTransport(baseUrl, options));
+}
+
 export function wsTransport(url: string, options?: WsOptions): SyncTransport {
-	const transport = createWsTransport(url, options);
-	validatedSnapshots.add(snapshotMethod(transport));
-	return transport;
+	return trusted(createWsTransport(url, options));
 }
 
 type Listener = () => void;
@@ -325,19 +326,19 @@ function sortKey(cause: unknown): cause is SortKey {
 	return Array.isArray(cause) && cause.every((key) => isString(key) || isFiniteNumber(key));
 }
 
-function snapshotRow(cause: unknown, validated: boolean): cause is RowRecord {
-	return (
-		isJsonObject(cause) &&
-		isString(cause.key) &&
-		Number.isSafeInteger(cause.rev) &&
-		(validated ? Object.hasOwn(cause, 'row') : isJsonValue(cause.row)) &&
-		(cause.sortKey === undefined || sortKey(cause.sortKey)) &&
-		(cause.sourceScope === undefined || isString(cause.sourceScope))
-	);
-}
-
 function snapshotRows(cause: unknown, validated: boolean): cause is readonly RowRecord[] {
-	return Array.isArray(cause) && cause.every((row) => snapshotRow(row, validated));
+	return (
+		Array.isArray(cause) &&
+		cause.every(
+			(row) =>
+				isJsonObject(row) &&
+				isString(row.key) &&
+				Number.isSafeInteger(row.rev) &&
+				(validated ? Object.hasOwn(row, 'row') : isJsonValue(row.row)) &&
+				(row.sortKey === undefined || sortKey(row.sortKey)) &&
+				(row.sourceScope === undefined || isString(row.sourceScope))
+		)
+	);
 }
 
 function isSortRange(cause: unknown): cause is SortRange {
@@ -416,6 +417,15 @@ function hasTab(members: ReadonlySet<string>, tab: string): boolean {
 	return false;
 }
 
+function setFor<V>(map: Map<string, Set<V>>, key: string): Set<V> {
+	let members = map.get(key);
+	if (!members) {
+		members = new Set();
+		map.set(key, members);
+	}
+	return members;
+}
+
 function lensSourceKey(lens: AnyLensContract, id: string, sourceScope: string): string | undefined {
 	if (lens.globallyUniqueKeys) {
 		return id;
@@ -442,19 +452,6 @@ interface ControlBudgetCallbacks {
 	readonly onOversizedFrame: (frame: ClientWireFrame) => void;
 }
 
-function bareSubAdd(spec: SubAddSpec): SubAddSpec | undefined {
-	if (
-		spec.at === undefined &&
-		spec.epoch === undefined &&
-		spec.attachedRefs === undefined &&
-		spec.cutGrant === undefined
-	) {
-		return undefined;
-	}
-	const { at: _at, epoch: _epoch, attachedRefs: _attachedRefs, cutGrant: _cutGrant, ...bare } = spec;
-	return bare;
-}
-
 function chunkControlFrames(
 	frames: readonly ClientWireFrame[],
 	maxBytes: number,
@@ -468,12 +465,8 @@ function chunkControlFrames(
 	let chunkBytes = wrapperBytes;
 
 	const emitFrame = (frame: ClientWireFrame, bytes: number) => {
-		if (!arrayFramed) {
-			currentChunk.push(frame);
-			return;
-		}
 		const nextBytes = chunkBytes + bytes + Number(currentChunk.length > 0);
-		if (currentChunk.length > 0 && nextBytes > maxBytes) {
+		if (arrayFramed && currentChunk.length > 0 && nextBytes > maxBytes) {
 			chunks.push(currentChunk);
 			currentChunk = [frame];
 			chunkBytes = wrapperBytes + bytes;
@@ -538,14 +531,13 @@ function chunkControlFrames(
 			let item = rawItem;
 			let itemBytes = byteLengthUtf8(JSON.stringify(item));
 			if (envelope + itemBytes > maxFrameBytes) {
-				const bare = bareSubAdd(item);
-				const bareBytes = bare ? byteLengthUtf8(JSON.stringify(bare)) : Infinity;
-				if (!bare || envelope + bareBytes > maxFrameBytes) {
+				const { at: _at, epoch: _epoch, attachedRefs: _attachedRefs, cutGrant: _cutGrant, ...bare } = item;
+				item = bare;
+				itemBytes = byteLengthUtf8(JSON.stringify(item));
+				if (envelope + itemBytes > maxFrameBytes) {
 					callbacks.onOversizedSub(rawItem);
 					continue;
 				}
-				item = bare;
-				itemBytes = bareBytes;
 			}
 			const singleBytes = envelope + itemBytes;
 			if (
@@ -570,10 +562,10 @@ function chunkControlFrames(
 		} else if (frame.t === 'credit') {
 			appendCredit(frame.items);
 		} else if (frame.t === 'sub') {
-			if (frame.remove?.length) {
+			if (frame.remove) {
 				appendSubRemove(frame.remove);
 			}
-			if (frame.add?.length) {
+			if (frame.add) {
 				appendSubAdd(frame.add);
 			}
 		} else {
@@ -816,7 +808,7 @@ interface CacheSchedulerDeps {
 	readonly capture: (command: ScheduledSaveCommand, forTeardown: boolean) => CapturedSave | undefined;
 	readonly captureAdvancer: (command: SaveCommand) => CacheRecordAdvancer | undefined;
 	readonly advanceRecord: (command: SaveCommand, base: CachedWindowRecord) => CacheAdvanceResult;
-	readonly onRemovalOverflow?: (command: SaveCommand) => void;
+	readonly onRemovalOverflow: (command: SaveCommand) => void;
 	readonly onPersisted?: (key: string, savedAt: number, snapshot: boolean) => void;
 	readonly onPersistedSnapshot?: (key: string, savedAt: number) => void;
 	readonly onError: (cause: unknown) => void;
@@ -903,7 +895,7 @@ class CacheSaveScheduler {
 		const persistNonOwner =
 			command.source === 'refresh' || (command.source === 'open' && Boolean(this.#deps.locks));
 		if (!owned && !persistNonOwner) {
-			if (!existing || existing.state !== 'queued' || !existing.capture) {
+			if (existing?.state !== 'queued' || !existing.capture) {
 				this.#demote(key, existing, command, pendingDelta);
 			}
 			return;
@@ -912,11 +904,11 @@ class CacheSaveScheduler {
 			if (existing) {
 				this.#clearTimer(existing);
 			}
-			this.#enqueue(key, command, undefined, pendingDelta);
+			this.#enqueue(key, command, pendingDelta);
 			return;
 		}
 		if (existing?.state === 'queued') {
-			if (this.#replaceQueued(existing, command, undefined, pendingDelta)) {
+			if (this.#replaceQueued(existing, command, pendingDelta)) {
 				return;
 			}
 			this.#entries.delete(key);
@@ -929,13 +921,9 @@ class CacheSaveScheduler {
 			const current = this.#entries.get(key);
 			if (current?.state === 'scheduled' && current.timer === timer) {
 				if (this.#deps.isOwner(key)) {
-					this.#enqueue(key, current.command, undefined, current.pendingDelta);
+					this.#enqueue(key, current.command, current.pendingDelta);
 				} else {
-					this.#entries.set(key, {
-						state: 'dirty',
-						command: current.command,
-						pendingDelta: current.pendingDelta
-					});
+					this.#demote(key, current, current.command, current.pendingDelta);
 				}
 			}
 		}, this.#deps.debounceMs);
@@ -949,7 +937,7 @@ class CacheSaveScheduler {
 		}
 		if (owned) {
 			if (existing.state === 'dirty') {
-				this.#enqueue(key, { ...existing.command, immediate: true }, undefined, existing.pendingDelta);
+				this.#enqueue(key, { ...existing.command, immediate: true }, existing.pendingDelta);
 			}
 		} else if (
 			existing.state === 'scheduled' ||
@@ -1021,7 +1009,7 @@ class CacheSaveScheduler {
 			return positionCacheRecord(result.record, permit);
 		}
 		if (result.status === 'overflow') {
-			this.#deps.onRemovalOverflow?.(delta.command);
+			this.#deps.onRemovalOverflow(delta.command);
 		}
 		return undefined;
 	}
@@ -1055,9 +1043,7 @@ class CacheSaveScheduler {
 		this.clearPersisted(keys);
 		for (const [key, entry] of this.#entries) {
 			if (entry.command.scopeKey === scopeKey && isDisposed(entry.command.subId)) {
-				this.#clearTimer(entry);
-				this.#entries.delete(key);
-				this.#cleanupIfUntracked(key);
+				this.#drop(key, entry);
 			}
 		}
 	}
@@ -1079,9 +1065,7 @@ class CacheSaveScheduler {
 				(entry.command.accessGen < accessGen ||
 					(retiredEpoch !== undefined && entry.command.epoch === retiredEpoch))
 			) {
-				this.#clearTimer(entry);
-				this.#entries.delete(key);
-				this.#cleanupIfUntracked(key);
+				this.#drop(key, entry);
 			} else if (entry.state === 'scheduled') {
 				this.#flushEntry(key, entry, false);
 			}
@@ -1143,11 +1127,17 @@ class CacheSaveScheduler {
 		this.#entries.set(key, { state: 'dirty', command, pendingDelta });
 	}
 
+	#drop(key: string, entry: CacheSaveEntry): void {
+		this.#clearTimer(entry);
+		this.#entries.delete(key);
+		this.#cleanupIfUntracked(key);
+	}
+
 	#replaceQueued(
 		entry: QueuedCacheEntry,
 		command: ScheduledSaveCommand,
-		capture: CapturedSave | undefined,
-		pendingDelta?: PendingDelta
+		pendingDelta?: PendingDelta,
+		capture?: CapturedSave
 	): boolean {
 		if (entry.barrier !== this.#deps.work.barrier) {
 			return false;
@@ -1195,11 +1185,7 @@ class CacheSaveScheduler {
 			);
 		} else {
 			const base = existing ?? (await cache.load(key));
-			if (
-				base &&
-				base.epoch === existingPos.epoch &&
-				compareCachePosition(recordPosition(base), existingPos) === 0
-			) {
+			if (base && compareCachePosition(recordPosition(base), existingPos) === 0) {
 				touched = await cache.saveAtomic(
 					key,
 					{ ...base, savedAt: incomingPos.savedAt },
@@ -1217,12 +1203,10 @@ class CacheSaveScheduler {
 	}
 
 	#flushEntry(key: string, entry: Exclude<CacheSaveEntry, { readonly state: 'dirty' }>, captureNow: boolean): void {
-		if (entry.state === 'scheduled') {
-			clearTimeout(entry.timer);
-		}
+		this.#clearTimer(entry);
 		if (!captureNow) {
 			if (entry.state === 'scheduled') {
-				this.#enqueue(key, entry.command, undefined, entry.pendingDelta);
+				this.#enqueue(key, entry.command, entry.pendingDelta);
 			}
 			return;
 		}
@@ -1231,25 +1215,19 @@ class CacheSaveScheduler {
 		}
 		const capture = this.#deps.capture(entry.command, true);
 		if (!capture) {
-			this.#entries.delete(key);
-			this.#cleanupIfUntracked(key);
+			this.#drop(key, entry);
 			return;
 		}
 		if (entry.state === 'queued') {
 			entry.capture = capture;
 		} else {
-			this.#enqueue(key, entry.command, capture, entry.pendingDelta);
+			this.#enqueue(key, entry.command, entry.pendingDelta, capture);
 		}
 	}
 
-	#enqueue(
-		key: string,
-		command: ScheduledSaveCommand,
-		capture: CapturedSave | undefined,
-		pendingDelta?: PendingDelta
-	): void {
+	#enqueue(key: string, command: ScheduledSaveCommand, pendingDelta?: PendingDelta, capture?: CapturedSave): void {
 		const existing = this.#entries.get(key);
-		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, capture, pendingDelta)) {
+		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, pendingDelta, capture)) {
 			return;
 		}
 		const queued: QueuedCacheEntry = {
@@ -1268,7 +1246,7 @@ class CacheSaveScheduler {
 			const latest = queued.command;
 			const owned = this.#deps.isOwner(key);
 			if (!queued.capture && !owned && latest.source === 'delta') {
-				this.#entries.set(key, { state: 'dirty', command: latest, pendingDelta: queued.pendingDelta });
+				this.#demote(key, queued, latest, queued.pendingDelta);
 				return;
 			}
 			this.#entries.delete(key);
@@ -1294,7 +1272,7 @@ class CacheSaveScheduler {
 				const stored = this.#deps.locks ? await this.#deps.cache.load(key) : undefined;
 				if (this.#deps.locks && stored === undefined && !owned && latest.source === 'open') {
 					if (!queued.capture && !this.#entries.has(key)) {
-						this.#entries.set(key, { state: 'dirty', command: latest, pendingDelta: active.pendingDelta });
+						this.#demote(key, undefined, latest, active.pendingDelta);
 					}
 					return;
 				}
@@ -1321,25 +1299,18 @@ class CacheSaveScheduler {
 						(latest.source === 'delta'
 							? { command: latest, accessGen: incomingPos.accessGen, checkpoint: incomingPos.checkpoint }
 							: undefined);
-					const deltaAccessGen =
-						delta && permit?.minimumAccessGen !== undefined
-							? Math.max(delta.accessGen, permit.minimumAccessGen)
-							: delta?.accessGen;
 					if (
 						!delta ||
 						!this.#deps.isCurrent(delta.command) ||
-						deltaAccessGen !== existingPos.accessGen ||
+						Math.max(delta.accessGen, permit?.minimumAccessGen ?? delta.accessGen) !==
+							existingPos.accessGen ||
 						delta.command.epoch !== existingPos.epoch ||
 						delta.checkpoint <= existingPos.checkpoint
 					) {
 						return;
 					}
 					const base = stored ?? (await this.#deps.cache.load(key));
-					if (
-						!base ||
-						base.epoch !== existingPos.epoch ||
-						compareCachePosition(recordPosition(base), existingPos) !== 0
-					) {
+					if (!base || compareCachePosition(recordPosition(base), existingPos) !== 0) {
 						return;
 					}
 					if (!pending) {
@@ -1451,14 +1422,9 @@ interface BatchableHandle {
 	readonly [HANDLE_BATCH]: (batch: (run: () => void) => void) => void;
 }
 
-function hasHandleBatch(handle: EventsHandle): handle is EventsHandle & BatchableHandle {
-	return HANDLE_BATCH in handle;
-}
-
 export function setHandleBatch(handle: EventsHandle, batch: (run: () => void) => void): void {
-	if (hasHandleBatch(handle)) {
-		handle[HANDLE_BATCH](batch);
-	}
+	const batchable: EventsHandle & Partial<BatchableHandle> = handle;
+	batchable[HANDLE_BATCH]?.(batch);
 }
 
 async function waitForResult<T>(result: Promise<T>, signal: AbortSignal, message: string): Promise<T> {
@@ -1506,6 +1472,10 @@ export class DecodedActionError<T> {
 	}
 }
 
+function leads(role: LeaderRole | 'paused'): boolean {
+	return role === 'leader' || role === 'standalone';
+}
+
 class Client {
 	readonly #kernel: ClientKernel;
 	readonly #leader?: TransportLeader;
@@ -1522,7 +1492,7 @@ class Client {
 	readonly #remote: ResponseWaiters;
 	readonly #lensMutations = new Map<string, LensMutation>();
 	readonly #lensListeners = new Set<Listener>();
-	#lensRevision = 0;
+	lensRevision = 0;
 	readonly #pickSources = new Set<string>();
 	readonly #wrapDomainErrors: boolean;
 	readonly #jobs = new Map<string, Task<unknown>>();
@@ -1616,6 +1586,8 @@ class Client {
 			}
 		});
 		if (options.cache) {
+			const captureAdvancer = (command: SaveCommand) =>
+				this.#kernel.captureCacheAdvancer(command.subId, this.#principal, command);
 			this.#cacheSaves = new CacheSaveScheduler({
 				cache: options.cache,
 				work: this.#cacheWork,
@@ -1652,18 +1624,14 @@ class Client {
 					const permit = this.#windows.get(command.subId)?.cachePermit;
 					const positioned = positionCacheRecord(record, permit);
 					const savedAt = this.#windowFreshness.get(command.subId);
-					const advance =
-						forTeardown && command.source === 'delta'
-							? this.#kernel.captureCacheAdvancer(command.subId, this.#principal, command)
-							: undefined;
+					const advance = forTeardown && command.source === 'delta' ? captureAdvancer(command) : undefined;
 					return {
 						record: savedAt === undefined ? positioned : { ...positioned, savedAt },
 						permit,
 						advance
 					};
 				},
-				captureAdvancer: (command) =>
-					this.#kernel.captureCacheAdvancer(command.subId, this.#principal, command),
+				captureAdvancer,
 				advanceRecord: (command, base) =>
 					this.#kernel.advanceCachedRecord(command.subId, this.#principal, base, command),
 				onRemovalOverflow: (command) => {
@@ -1792,8 +1760,8 @@ class Client {
 			this.#leader.onRoleChange((role, term) => {
 				const next: LeaderRole | 'paused' = this.#leader!.paused ? 'paused' : role;
 				const wasPaused = activeRole === 'paused';
-				const wasLeader = activeRole === 'leader' || activeRole === 'standalone';
-				const isLeader = next === 'leader' || next === 'standalone';
+				const wasLeader = leads(activeRole);
+				const isLeader = leads(next);
 				const termChanged = term !== this.#term;
 				const suspended = next === 'paused';
 				activeRole = next;
@@ -2078,7 +2046,7 @@ class Client {
 		const leaderPaused = this.#leader?.paused ?? false;
 		this.#paused = false;
 		this.#disconnect();
-		if (this.#leader && this.role() !== 'leader' && this.role() !== 'standalone') {
+		if (this.#leader && !leads(this.role())) {
 			this.#leader.abdicate();
 		}
 		this.#leader?.start();
@@ -2110,12 +2078,7 @@ class Client {
 	}
 
 	#open(): void {
-		if (
-			this.#connection ||
-			this.#disposed ||
-			this.#paused ||
-			(this.role() !== 'standalone' && this.role() !== 'leader')
-		) {
+		if (this.#connection || this.#disposed || this.#paused || !leads(this.role())) {
 			return;
 		}
 		const generation = ++this.#sessionGen;
@@ -2186,6 +2149,7 @@ class Client {
 			this.#receive(line);
 			return;
 		}
+		let routing: ServerLineRoute | undefined;
 		if (/^\s*\{\s*"t"\s*:\s*"(?:event|subResult|revoked|res)"/u.test(line)) {
 			const decoded = decodeServerFrame(line);
 			if (decoded.ok) {
@@ -2200,8 +2164,7 @@ class Client {
 							}
 						}
 					}
-					leader.routeServerLine(line, { tabs: ['*'] });
-					return;
+					routing = { tabs: ['*'] };
 				} else if (frame.t === 'revoked') {
 					const entry = this.#subscriptions.get(frame.subId);
 					if (entry && (frame.gen === undefined || entry.spec.gen === frame.gen)) {
@@ -2211,14 +2174,12 @@ class Client {
 					if (affected) {
 						this.#syncCacheOwners([affected]);
 					}
-					leader.routeServerLine(line, { tabs: [tabOf(frame.subId)] });
-					return;
+					routing = { tabs: [tabOf(frame.subId)] };
 				} else if (frame.t === 'res') {
 					if (!frame.ok || frame.done !== false) {
 						this.#relayedReads.delete(frame.reqId);
 					}
-					leader.routeServerLine(line, { tabs: [tabOf(frame.reqId)] });
-					return;
+					routing = { tabs: [tabOf(frame.reqId)] };
 				} else if (frame.t === 'event') {
 					const tab = tabOf(frame.subId);
 					const source = this.#subscriptions.get(frame.subId)?.spec;
@@ -2231,16 +2192,11 @@ class Client {
 							}
 						}
 					}
-					leader.routeServerLine(line, {
-						tabs: [tab],
-						eventId: frame.eventId,
-						eventEligibleTabs: [...eligible]
-					});
-					return;
+					routing = { tabs: [tab], eventId: frame.eventId, eventEligibleTabs: [...eligible] };
 				}
 			}
 		}
-		leader.routeServerLine(line);
+		leader.routeServerLine(line, routing);
 	}
 
 	#receive(line: string): void {
@@ -2322,9 +2278,7 @@ class Client {
 					this.#transport.kind === 'httpSse',
 					{
 						onOversizedSub: (spec) => this.#failSubRegistration(spec, false),
-						onOversizedFrame: () => {
-							this.#oversizedError();
-						}
+						onOversizedFrame: () => this.#oversizedError()
 					}
 				);
 				for (const chunk of chunks) {
@@ -2362,12 +2316,7 @@ class Client {
 		const cacheKey = this.#specCacheKey(spec);
 		this.#subscriptions.set(spec.subId, { spec, cacheKey, live: false });
 		if (cacheKey) {
-			let members = this.#keyMembers.get(cacheKey);
-			if (!members) {
-				members = new Set();
-				this.#keyMembers.set(cacheKey, members);
-			}
-			members.add(spec.subId);
+			setFor(this.#keyMembers, cacheKey).add(spec.subId);
 			affected.push(cacheKey);
 		}
 	}
@@ -2459,8 +2408,8 @@ class Client {
 			if (changed || (rejoinedTab !== undefined && nextOwner === rejoinedTab)) {
 				leader.publishCacheOwner(key, nextOwner);
 			}
-			if (changed && this.#cacheSaves) {
-				this.#cacheSaves.setOwned(key, nextOwner === this.#tabId);
+			if (changed) {
+				this.#cacheSaves?.setOwned(key, nextOwner === this.#tabId);
 			}
 		}
 	}
@@ -2529,7 +2478,7 @@ class Client {
 	#flushOutbox(): void {
 		const pending = this.#outbox;
 		this.#outbox = undefined;
-		if (!pending || !pending.frames.length || pending.connection !== this.#connection) {
+		if (!pending || pending.connection !== this.#connection) {
 			return;
 		}
 		const { connection, frames } = pending;
@@ -2560,26 +2509,17 @@ class Client {
 		}
 	}
 
-	#oversizedRequestResponse(req: Request | SnapshotReqFrame): ResFrame | undefined {
-		if (
-			this.#transport.kind === 'ws' &&
-			this.isConnected() &&
-			byteLengthUtf8(encodeWireFrame(req)) > this.#kernel.maxFrameBytes
-		) {
-			return { t: 'res', reqId: req.reqId, ok: false, error: this.#oversizedError().toWire() };
-		}
-		return undefined;
-	}
-
 	#relayRequest(req: Request | SnapshotReqFrame, signal?: AbortSignal): Promise<ResFrame> | undefined {
 		if (signal?.aborted) {
 			throw syncError('Cancelled', 'Sync request cancelled.');
 		}
-		const rejected = this.#oversizedRequestResponse(req);
-		if (rejected) {
-			return Promise.resolve(rejected);
+		if (this.#transport.kind !== 'ws') {
+			return undefined;
 		}
-		if (this.#transport.kind === 'ws' && this.role() === 'follower') {
+		if (this.isConnected() && byteLengthUtf8(encodeWireFrame(req)) > this.#kernel.maxFrameBytes) {
+			return Promise.resolve({ t: 'res', reqId: req.reqId, ok: false, error: this.#oversizedError().toWire() });
+		}
+		if (this.role() === 'follower') {
 			if (!this.isConnected()) {
 				throw syncError('Transport', 'Sync leader is not connected.');
 			}
@@ -2765,7 +2705,7 @@ class Client {
 
 	async openWindow(owner: ClientWindow, spec: OpenWindowSpec, events: boolean): Promise<WindowState | undefined> {
 		const scopeKey = spec.scopeKey ?? scopeKeyFor(spec.feedName, spec.params);
-		const queryKey = spec.queryKey ?? queryKeyFor(spec.query, spec.limit, spec.after);
+		const queryKey = queryKeyFor(spec.query, spec.limit, spec.after);
 		owner.scopeKey = scopeKey;
 		let record: CachedWindowRecord | undefined;
 		const cache = this.#options.cache;
@@ -2773,9 +2713,7 @@ class Client {
 			const key = cacheKeyFor(this.#principal, scopeKey, queryKey);
 			owner.cacheKey = key;
 			this.#cacheSaves?.beginOpen(key);
-			const keys = this.#cacheKeys.get(scopeKey) ?? new Set<string>();
-			keys.add(key);
-			this.#cacheKeys.set(scopeKey, keys);
+			setFor(this.#cacheKeys, scopeKey).add(key);
 			const expected = {
 				contractVersion: this.#version,
 				principalKey: this.#principal,
@@ -3153,7 +3091,8 @@ class Client {
 				this.#lensMutations.delete(id);
 			}
 		}
-		this.#notifyLenses();
+		this.lensRevision++;
+		this.#kernel.enqueueListeners(this.#lensListeners);
 	}
 
 	#awaitsLens(entry: LensMutation): boolean {
@@ -3163,15 +3102,6 @@ class Client {
 			}
 		}
 		return false;
-	}
-
-	get lensRevision(): number {
-		return this.#lensRevision;
-	}
-
-	#notifyLenses(): void {
-		this.#lensRevision++;
-		this.#kernel.enqueueListeners(this.#lensListeners);
 	}
 
 	subscribeLens(listener: Listener): () => void {
@@ -3288,22 +3218,19 @@ class Client {
 			}
 			if (frame) {
 				const { data } = successful(frame);
-				if (isJsonObject(data)) {
-					if (data.status === 'done' && data.outcome !== undefined) {
-						return this.codec(schema).decode(data.outcome);
-					}
-					if (data.status === 'failed' && isSyncWireError(data.error)) {
-						throw fromWireError(data.error);
-					}
-					if (data.status !== 'pending') {
-						throw syncError('Protocol', 'Invalid durable job status.');
-					}
-				} else {
+				const job = isJsonObject(data) ? data : undefined;
+				if (job?.status === 'done' && job.outcome !== undefined) {
+					return this.codec(schema).decode(job.outcome);
+				}
+				if (job?.status === 'failed' && isSyncWireError(job.error)) {
+					throw fromWireError(job.error);
+				}
+				if (job?.status !== 'pending') {
 					throw syncError('Protocol', 'Invalid durable job status.');
 				}
 			}
 			await new Promise<void>((resolve) => {
-				const listeners = this.#actorListeners.get(jobId) ?? new Set<Listener>();
+				const listeners = setFor(this.#actorListeners, jobId);
 				const wake = () => {
 					clearTimeout(timer);
 					signal.removeEventListener('abort', wake);
@@ -3316,7 +3243,6 @@ class Client {
 				};
 				const timer = setTimeout(wake, this.#options.jobPollIntervalMs ?? 1000);
 				listeners.add(wake);
-				this.#actorListeners.set(jobId, listeners);
 				this.#readyListeners.add(wake);
 				signal.addEventListener('abort', wake, { once: true });
 				if (signal.aborted) {
@@ -3577,13 +3503,7 @@ class ClientWindow implements EventsHandle {
 			if (sourceKey === undefined) {
 				continue;
 			}
-			const scope = sourceScope.slice(sep + 1);
-			let keys = scopes.get(scope);
-			if (!keys) {
-				keys = new Set();
-				scopes.set(scope, keys);
-			}
-			keys.add(sourceKey);
+			setFor(scopes, sourceScope.slice(sep + 1)).add(sourceKey);
 		}
 		this.#lensScopeIds = state.ids;
 		this.#lensScopeAt = replica.at;
@@ -3717,13 +3637,12 @@ class ClientWindow implements EventsHandle {
 		if (pending && !pending.task.controller.signal.aborted && (extend || !pending.attempt.extend)) {
 			const attempt = pending.attempt;
 			if (attempt.gen === gen) {
-				if (repair && repair.adoptRepairGen === attempt.repairGen) {
+				if (!repair) {
+					attempt.explicit = true;
+				} else if (repair.adoptRepairGen === attempt.repairGen) {
 					attempt.repairGen = repairGen;
 					attempt.expectedEpoch = repair.expectedEpoch;
 					attempt.fromRepair = true;
-				}
-				if (repair === undefined) {
-					attempt.explicit = true;
 				}
 				if (attempt.repairGen === repairGen) {
 					return pending.task.join(signal);

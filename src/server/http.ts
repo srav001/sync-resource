@@ -1,4 +1,5 @@
 import type { ConnectionRouter, ConnectionSink, ConnectionSlot, SubSlot } from '../core/router.ts';
+import * as Kernel from '../core/server-kernel.ts';
 import type { PrincipalContext, ServerKernel, SubApplication } from '../core/server-kernel.ts';
 import {
 	byteLengthUtf8,
@@ -37,7 +38,7 @@ import { isControlFrame, isSubId } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
 import { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
-import { checkNamespace, protocol, scopeKey } from './shared.ts';
+import { checkNamespace, protocol } from './shared.ts';
 
 export interface WebSocketLike {
 	send(data: string | Uint8Array): void;
@@ -205,14 +206,6 @@ export function requestError(reqId: string, cause: unknown): ResErrFrame {
 	};
 }
 
-export function parseClientFrame(raw: string, maxBytes: number): ClientWireFrame {
-	const decoded = decodeClientFrame(raw, maxBytes);
-	if (!decoded.ok) {
-		throw decoded.error;
-	}
-	return decoded.value;
-}
-
 function parseHelloFields(
 	get: (key: string, header: string) => string | undefined,
 	versionRaw: string | undefined,
@@ -233,7 +226,7 @@ function parseHelloFields(
 	) {
 		return undefined;
 	}
-	const term = Number(termRaw ?? NaN);
+	const term = Number(termRaw);
 	const sessionGen = session === undefined ? undefined : Number(session);
 	const maxFrameBytes = frameBytes === undefined ? undefined : Number(frameBytes);
 	if (
@@ -311,15 +304,16 @@ export function handleNodeSseRequest<T>(
 }
 
 function parseJson(raw: string): JsonValue {
+	let failure: unknown;
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (isJsonValue(parsed)) {
 			return parsed;
 		}
 	} catch (cause) {
-		throw syncError('Protocol', 'Invalid JSON', { cause });
+		failure = cause;
 	}
-	throw syncError('Protocol', 'Invalid JSON');
+	throw syncError('Protocol', 'Invalid JSON', { cause: failure });
 }
 
 export async function readBody(request: Request, maxBytes: number, signal = request.signal): Promise<JsonValue> {
@@ -866,7 +860,10 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 				return false;
 			}
 			const slot = snapshotSlot(conn, request);
-			if (slot?.state === 'awaiting_snapshot' && slot.scopeKey === scopeKey(request.feed, request.params)) {
+			if (
+				slot?.state === 'awaiting_snapshot' &&
+				slot.scopeKey === Kernel.makeScopeKey(request.feed, request.params)
+			) {
 				cuts.set(slot, { at: result.at, epoch: result.epoch });
 				return true;
 			}
@@ -1108,7 +1105,7 @@ export function websocketDriver(
 							t: 'revoked',
 							subId: item.subId,
 							gen: item.gen,
-							scope: spec ? scopeKey(spec.feed, spec.params) : '',
+							scope: spec ? Kernel.makeScopeKey(spec.feed, spec.params) : '',
 							reason: item.error?.message
 						});
 					} else if (item.status === 'snapshot_required') {
@@ -1165,10 +1162,14 @@ export function websocketDriver(
 					return;
 				}
 				try {
-					const frame = parseClientFrame(
+					const decoded = decodeClientFrame(
 						raw,
 						router.connections.get(connId)?.maxFrameBytes ?? kernel.limits.maxFrameBytes
 					);
+					if (!decoded.ok) {
+						throw decoded.error;
+					}
+					const frame = decoded.value;
 					if (wsState.kind === 'upgraded') {
 						const echoed = frame.t === 'hello' && sameHello(wsState.echo, frame);
 						wsState = { kind: 'established' };

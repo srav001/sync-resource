@@ -53,6 +53,12 @@ type Control =
 
 const MAX_EXPIRED_TABS = 256;
 
+type LeaderState = LeaderRole | 'paused' | 'disposed';
+
+function isSuspended(state: LeaderState): state is 'paused' | 'disposed' {
+	return state === 'paused' || state === 'disposed';
+}
+
 export interface ServerLineRoute {
 	readonly tabs: readonly string[];
 	readonly eventId?: string;
@@ -74,7 +80,7 @@ function listen<T>(listeners: Set<T>, listener: T): () => void {
 	return () => listeners.delete(listener);
 }
 
-function browserLocks(): LockAdapter | undefined {
+export function createWebLockAdapter(): LockAdapter | undefined {
 	const locks = globalThis.navigator?.locks;
 	return (
 		locks && {
@@ -170,7 +176,7 @@ export class TransportLeader {
 	readonly #cacheTabs = new Set<string>();
 	readonly #winners = new Map<string, string>();
 	readonly #removePortListener: () => void;
-	#state: LeaderRole | 'paused' | 'disposed' = 'paused';
+	#state: LeaderState = 'paused';
 	#attempt?: AbortController;
 	#heartbeat?: ReturnType<typeof setInterval>;
 	#leaderDeadline = 0;
@@ -183,17 +189,13 @@ export class TransportLeader {
 
 	constructor(options: LeaderOptions) {
 		this.options = options;
-		this.#locks = options.locks ?? browserLocks();
+		this.#locks = options.locks ?? createWebLockAdapter();
 		this.#presenter = new EventPresenter(options.tabId, options.toastLruSize);
 		this.#removePortListener = options.port.onMessage((message) => this.#receive(message));
 	}
 
 	get role(): LeaderRole {
-		return this.#state === 'paused' || this.#state === 'disposed'
-			? this.#locks
-				? 'follower'
-				: 'standalone'
-			: this.#state;
+		return isSuspended(this.#state) ? (this.#locks ? 'follower' : 'standalone') : this.#state;
 	}
 
 	get term(): number {
@@ -396,7 +398,7 @@ export class TransportLeader {
 			this.#winners.clear();
 			this.#welcome = undefined;
 			this.#cancelElection();
-			if (this.#state !== 'paused' && this.#state !== 'disposed') {
+			if (!isSuspended(this.#state)) {
 				this.#setRole('follower');
 				this.#watchLeader();
 			}
@@ -407,7 +409,7 @@ export class TransportLeader {
 	notifyFocus(at: number): void {
 		this.#focusedAt = at;
 		this.#presenter.focus(this.options.tabId, at);
-		if (this.#locks && this.#state !== 'paused' && this.#state !== 'disposed') {
+		if (this.#locks && !isSuspended(this.#state)) {
 			this.#sendControl({ type: 'focus', at });
 		}
 	}
@@ -418,7 +420,7 @@ export class TransportLeader {
 	}
 
 	abdicate(): void {
-		if (this.#state === 'paused' || this.#state === 'disposed') {
+		if (isSuspended(this.#state)) {
 			return;
 		}
 		const leading = this.#state === 'leader';

@@ -1,7 +1,7 @@
 import type { Tx } from '../contract/index.ts';
 import { isJsonObject, normalizeSyncError, syncError } from '../shared/index.ts';
 import type { JsonObject, JsonValue, SyncError } from '../shared/index.ts';
-import { authoritativeRow, bumpRow, flattenRow, VALUE_KEY, windowMembers } from './replica.ts';
+import { authoritativeRow, bumpRow, flattenRow, textGenerationMap, VALUE_KEY, windowMembers } from './replica.ts';
 import type { RowRecord, ScopeReplica, WindowState } from './replica.ts';
 
 export type RecordedPatchOp =
@@ -183,11 +183,7 @@ function executeApply(entry: Entry, read: (key: string) => RowRecord | null | un
 			const previous = get(key) ?? (replay ? entry.writes.get(key) : undefined);
 			if (previous && isJsonObject(previous.row) && isJsonObject(fields)) {
 				const ropes = previous.ropes && new Map(previous.ropes);
-				const textGenerations = new Map(
-					previous.textGenerations instanceof Map
-						? previous.textGenerations
-						: Object.entries(previous.textGenerations ?? {})
-				);
+				const textGenerations = textGenerationMap(previous.textGenerations);
 				for (const field of Object.keys(fields)) {
 					ropes?.delete(field);
 					textGenerations.delete(field);
@@ -397,11 +393,7 @@ export class PendingLedger {
 		return ready;
 	}
 
-	markInFlight(mutationId: string): number {
-		const mutation = this.#entries.get(mutationId)?.mutation;
-		if (mutation?.state !== 'queued') {
-			throw syncError('Conflict', 'Mutation is not queued.');
-		}
+	markInFlight(mutation: PendingMutation): number {
 		mutation.state = 'in_flight';
 		return ++mutation.attempt;
 	}
@@ -530,8 +522,8 @@ export class PendingLedger {
 		return this.#rebase(replica, scope, dirty, []);
 	}
 
-	purgeScope(scopeKey: string, replica: ScopeReplica): LedgerChanges {
-		const scope = this.#scopes.get(scopeKey);
+	purgeScope(replica: ScopeReplica): LedgerChanges {
+		const scope = this.#scopes.get(replica.scopeKey);
 		const cancelled: MutationFailure[] = [];
 		for (const entry of scope?.entries ?? []) {
 			entry.mutation.state = 'failed';
@@ -541,7 +533,7 @@ export class PendingLedger {
 				error: syncError('Revoked', 'Scope access revoked.')
 			});
 		}
-		this.#scopes.delete(scopeKey);
+		this.#scopes.delete(replica.scopeKey);
 		const affectedKeys = new Set(replica.overlayRows.keys());
 		replica.overlayRows.clear();
 		for (const key of affectedKeys) {

@@ -35,7 +35,7 @@ import type {
 	TextRope,
 	WelcomeFrame
 } from '../shared/index.ts';
-import { allocateSnapshotSeq, MAX_SAFE_LOG_SEQ } from './log.ts';
+import { allocateSnapshotSeq, checkRevision, MAX_SAFE_LOG_SEQ } from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
@@ -164,6 +164,10 @@ export function makeScopeKey(feedName: string, paramsWire: JsonValue): string {
 export function makeSourceScope(tenantId: string, feedName: string, paramsWire: JsonValue): string {
 	checkTenant(tenantId);
 	return `${tenantId}\0${makeScopeKey(feedName, paramsWire)}`;
+}
+
+export function namespaceMismatch(): SyncError {
+	return syncError('Forbidden', 'Client namespace does not match the authenticated session');
 }
 
 function checkTenant(tenantId: string): void {
@@ -318,25 +322,18 @@ export function decodeLensOps(
 	return decoded;
 }
 
-function encodeLensOps(lens: AnyLensContract, sourceScope: string, ops: readonly DecodedOp[]): readonly DeltaOp[] {
-	const codec = lens.item === undefined ? undefined : standardCodecAdapter.compile(lens.item);
-	return projectLensFromDecoded(lens, sourceScope, ops, (value) => {
+const projectLensOps: LensProjection = (lens, sourceScope, ops, cache) => {
+	const source = standardCodecAdapter.compile(lens.from.item);
+	const decoded = decodeLensOps(lens, ops, (row) => syncCodec(source.decode(row)), cache);
+	const target = lens.item === undefined ? undefined : standardCodecAdapter.compile(lens.item);
+	return projectLensFromDecoded(lens, sourceScope, decoded, (value) => {
 		// SAFETY: Only the output of this lens reaches its target encoder.
-		const wire: unknown = codec ? syncCodec(codec.encode(value as never)) : value;
+		const wire: unknown = target ? syncCodec(target.encode(value as never)) : value;
 		if (!isJsonValue(wire)) {
 			throw syncError('Protocol', 'Lens projection needs a JSON wire value');
 		}
 		return wire;
 	});
-}
-
-const projectLensOps: LensProjection = (lens, sourceScope, ops, cache) => {
-	const codec = standardCodecAdapter.compile(lens.from.item);
-	return encodeLensOps(
-		lens,
-		sourceScope,
-		decodeLensOps(lens, ops, (row) => syncCodec(codec.decode(row)), cache)
-	);
 };
 
 function getSentSeq(this: SubSlot): number {
@@ -344,17 +341,6 @@ function getSentSeq(this: SubSlot): number {
 }
 
 const legacyCursor = { get: getSentSeq };
-
-function checkRevision(rev: number): number {
-	if (!Number.isSafeInteger(rev) || rev < 0) {
-		throw syncError('Protocol', 'Row revision must be a non-negative safe integer');
-	}
-	return rev;
-}
-
-function replayGap(log: SyncLog, tenantId: string, epoch: string): ReplayResult {
-	return { ok: false, reason: log.epoch === epoch ? 'gap' : 'restart', epoch: log.epoch, head: log.head(tenantId) };
-}
 
 class SnapshotRows {
 	readonly #rows = new Map<string, SnapshotRow>();
@@ -562,7 +548,14 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		return undefined;
 	}
 
-	#consumeLegacyGrant(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): boolean {
+	#consumeSharedGrant(conn: ConnectionSlot, scopeKey: string, epoch: string, at: number): boolean {
+		const byScope = this.#connGrants.get(conn)?.byScope;
+		const scoped = byScope?.get(scopeKey);
+		if (scoped && scoped.epoch === epoch && scoped.at === at) {
+			byScope?.delete(scopeKey);
+			return true;
+		}
+		const { tenantId, principalId } = conn;
 		for (const candidate of principalId ? [principalId, ''] : ['']) {
 			const key = this.#grantKey(tenantId, candidate, scopeKey, epoch, at);
 			const count = this.#snapshotGrants.get(key) ?? 0;
@@ -598,12 +591,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		if (cutGrant !== undefined) {
 			return false;
 		}
-		const scoped = grants?.byScope.get(scopeKey);
-		if (scoped && scoped.epoch === epoch && scoped.at === at) {
-			grants!.byScope.delete(scopeKey);
-			return true;
-		}
-		return this.#consumeLegacyGrant(conn.tenantId, conn.principalId, scopeKey, epoch, at);
+		return this.#consumeSharedGrant(conn, scopeKey, epoch, at);
 	}
 
 	constructor(
@@ -653,7 +641,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			!frame.clientId ||
 			(principal.clientNamespace !== undefined && frame.clientId !== principal.clientNamespace)
 		) {
-			throw syncError('Forbidden', 'Client namespace does not match the authenticated session');
+			throw namespaceMismatch();
 		}
 		checkTenant(principal.tenantId);
 		const sessionGen = frame.sessionGen ?? 1;
@@ -872,7 +860,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			return this.log.replay(tenantId, feedName, scopeKey, epoch, at, now, limit);
 		}
 		return (
-			this.log.replaySources?.(tenantId, sources, epoch, at, now, limit) ?? replayGap(this.log, tenantId, epoch)
+			this.log.replaySources?.(tenantId, sources, epoch, at, now, limit) ?? {
+				ok: false,
+				reason: this.log.epoch === epoch ? 'gap' : 'restart',
+				epoch: this.log.epoch,
+				head: this.log.head(tenantId)
+			}
 		);
 	}
 
@@ -897,14 +890,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		) {
 			return false;
 		}
-		const grants = this.#connGrants.get(conn);
-		if (!grants?.bySub.delete(subId)) {
-			const scoped = grants?.byScope.get(sub.scopeKey);
-			if (scoped && scoped.epoch === epoch && scoped.at === at) {
-				grants!.byScope.delete(sub.scopeKey);
-			} else {
-				this.#consumeLegacyGrant(conn.tenantId, conn.principalId, sub.scopeKey, epoch, at);
-			}
+		if (!this.#connGrants.get(conn)?.bySub.delete(subId)) {
+			this.#consumeSharedGrant(conn, sub.scopeKey, epoch, at);
 		}
 		sub.epoch = epoch;
 		sub.sentSeq = at;
@@ -1004,10 +991,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		now = Date.now()
 	): MutationPreparation {
 		if (principal.clientNamespace !== undefined && req.clientNamespace !== principal.clientNamespace) {
-			return {
-				kind: 'reject',
-				error: syncError('Forbidden', 'Client namespace does not match the authenticated session')
-			};
+			return { kind: 'reject', error: namespaceMismatch() };
 		}
 		if (this.log.isNamespaceRetired(principal.tenantId, req.clientNamespace)) {
 			return { kind: 'reject', error: syncError('Conflict', 'Retry horizon expired') };

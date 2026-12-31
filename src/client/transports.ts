@@ -27,6 +27,9 @@ import type {
 	SnapshotReqFrame,
 	WelcomeFrame
 } from '../shared/index.ts';
+import { settled } from './cache.ts';
+
+export { createWebLockAdapter } from '../core/leader.ts';
 
 export interface StreamHandlers {
 	readonly onLine: (rawLine: string) => void;
@@ -71,6 +74,14 @@ function decodeFrame(raw: string, maxBytes?: number): ServerWireFrame {
 	return decoded.value;
 }
 
+function cancelledError() {
+	return syncError('Cancelled', 'Sync request cancelled.');
+}
+
+function notConnectedError() {
+	return syncError('Transport', 'WebSocket is not connected.');
+}
+
 async function boundedBody(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -98,7 +109,7 @@ async function boundedBody(response: Response, maxBytes: number, signal?: AbortS
 			}
 			text += decoder.decode(chunk.value, { stream: true });
 		}
-		throw syncError('Cancelled', 'Sync request cancelled.');
+		throw cancelledError();
 	} finally {
 		cancel();
 		signal?.removeEventListener('abort', cancel);
@@ -128,7 +139,7 @@ function httpStatusError(status: number, raw: string) {
 		case 409:
 			return syncError('Conflict', message ?? 'Conflict.', { status });
 		case 429:
-			return syncError('RateLimited', message ?? 'Too many requests.', { status, retryable: true });
+			return syncError('RateLimited', message ?? 'Too many requests.', { status });
 		default:
 			if (status >= 500 && status <= 599) {
 				return syncError('Unavailable', message ?? `HTTP ${status}.`, { status, retryable: status >= 502 });
@@ -315,10 +326,7 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 						return body.frames.map((frame: JsonValue) => decodeFrame(JSON.stringify(frame)));
 					};
 					const result = control.then(send);
-					control = result.then(
-						() => {},
-						() => {}
-					);
+					control = settled(result);
 					return result;
 				},
 				close: () => {
@@ -418,8 +426,9 @@ class ResponseChunks {
 		}
 		if (frame.done) {
 			const { done: _done, chunkId: _chunkId, ...rest } = frame;
-			checkItems(itemCount({ ...this.#data, items: this.#items }), this.#limits);
-			return { ...rest, data: { ...this.#data, items: this.#items } };
+			const merged = { ...this.#data, items: this.#items };
+			checkItems(itemCount(merged), this.#limits);
+			return { ...rest, data: merged };
 		}
 		return undefined;
 	}
@@ -465,7 +474,7 @@ export class ResponseWaiters {
 		ready?: Promise<void>
 	): Promise<ResFrame> {
 		if (signal?.aborted) {
-			throw syncError('Cancelled', 'Sync request cancelled.');
+			throw cancelledError();
 		}
 		if (this.#pending.has(req.reqId)) {
 			throw syncError('Protocol', 'Duplicate sync request id.');
@@ -492,7 +501,7 @@ export class ResponseWaiters {
 					}
 				}
 			};
-			const abort = () => cancel(syncError('Cancelled', 'Sync request cancelled.'));
+			const abort = () => cancel(cancelledError());
 			const timer = setTimeout(
 				() => cancel(syncError('Transport', 'Sync request timed out.')),
 				this.#limits?.requestTimeoutMs ?? 15000
@@ -533,7 +542,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 	let current: { readonly close: () => void; readonly request: SendRequest } | undefined;
 	const sendRequest: SendRequest = async (req, signal) => {
 		if (!current) {
-			throw syncError('Transport', 'WebSocket is not connected.');
+			throw notConnectedError();
 		}
 		return current.request(req, signal);
 	};
@@ -650,7 +659,7 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 						await handshake;
 					}
 					if (state === 'closed') {
-						throw syncError('Transport', 'WebSocket is not connected.');
+						throw notConnectedError();
 					}
 					for (const frame of frames) {
 						sendFrame(frame);
@@ -664,15 +673,6 @@ export function wsTransport(url: string, options?: WsOptions): SyncTransport {
 }
 
 export const createBroadcastChannelPort = broadcastPort;
-
-export function createWebLockAdapter(): LockAdapter | undefined {
-	const locks = globalThis.navigator?.locks;
-	return (
-		locks && {
-			request: (name, options, callback) => locks.request(name, options, (lock) => callback(lock !== null))
-		}
-	);
-}
 
 type MemoryLock = () => void;
 

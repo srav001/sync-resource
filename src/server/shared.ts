@@ -184,7 +184,7 @@ export function prepareReply(
 
 export function checkNamespace(principal: PrincipalContext, namespace?: string): string | undefined {
 	if (namespace !== undefined && principal.clientNamespace !== undefined && namespace !== principal.clientNamespace) {
-		throw syncError('Forbidden', 'Client namespace does not match the authenticated session');
+		throw Kernel.namespaceMismatch();
 	}
 	return principal.clientNamespace ?? namespace;
 }
@@ -879,6 +879,3 @@ export function* commitPlan<Feeds extends Record<string, AnyFeed>, K extends Sta
 	kernel.broadcastCommitEvents(primarySource, emitted);
 	return seq ?? (primary === undefined ? undefined : log.head(primary));
 }
-
-export const scopeKey = Kernel.makeScopeKey;
-export const sourceScopeKey = Kernel.makeSourceScope;

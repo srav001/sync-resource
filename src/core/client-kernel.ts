@@ -32,11 +32,13 @@ import {
 	authoritativeRow,
 	createWindow,
 	flattenRow,
+	hasActiveWindow,
 	hasFullWindowCoverage,
 	markLive,
 	ReplicaStore,
 	sameIds,
 	sameWindowCoverage,
+	textGenerationMap,
 	VALUE_KEY
 } from './replica.ts';
 import type { ReplicaChanges, ReplicaFeedConfig, RowRecord, ScopeReplica, Snapshot, WindowState } from './replica.ts';
@@ -215,9 +217,7 @@ function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): 
 }
 
 function cacheRow(row: RowRecord): CachedRow {
-	const generations = new Map(
-		row.textGenerations instanceof Map ? row.textGenerations : Object.entries(row.textGenerations ?? {})
-	);
+	const generations = textGenerationMap(row.textGenerations);
 	for (const [field, rope] of row.ropes ?? []) {
 		generations.set(field, rope.textGen);
 	}
@@ -271,8 +271,8 @@ export class ClientKernel {
 		return this.#accessGens.get(scopeKey) ?? 0;
 	}
 
-	setBatch(batch?: (run: () => void) => void): void {
-		this.#batch = batch ?? defaultBatch;
+	setBatch(batch: (run: () => void) => void): void {
+		this.#batch = batch;
 	}
 
 	transaction<T>(run: () => T): T {
@@ -429,14 +429,7 @@ export class ClientKernel {
 
 	enqueueMutation(spec: MutationSpec): PendingMutation {
 		const replica = this.replica.getOrCreateReplica(spec.feedName, spec.scopeKey, spec.isValue);
-		let revoked = replica.windows.size > 0;
-		for (const window of replica.windows.values()) {
-			if (window.status !== 'revoked') {
-				revoked = false;
-				break;
-			}
-		}
-		if (revoked) {
+		if (replica.windows.size && !hasActiveWindow(replica)) {
 			throw syncError('Revoked', 'Scope access revoked.');
 		}
 		try {
@@ -577,21 +570,18 @@ export class ClientKernel {
 			if (frame.ok) {
 				this.handleFrame(frame.value);
 			} else {
-				this.#commands.push({ type: 'error', error: frame.error });
+				this.#fail(frame.error);
 			}
 			return;
 		}
 		if (raw.length > limit) {
-			this.#commands.push({
-				type: 'error',
-				error: syncError('Protocol', 'Wire payload exceeds its byte limit.')
-			});
+			this.#fail(syncError('Protocol', 'Wire payload exceeds its byte limit.'));
 			return;
 		}
 		const header = raw.slice(0, separator);
 		const body = decodeDeltaBody(raw.slice(separator + 1), limit - 1 - byteLengthUtf8(header));
 		if (!body.ok) {
-			this.#commands.push({ type: 'error', error: body.error });
+			this.#fail(body.error);
 			return;
 		}
 		const notifications = new Set<Listener>();
@@ -609,10 +599,7 @@ export class ClientKernel {
 			case 'welcome': {
 				if (frame.contractVersion !== this.contract.version) {
 					this.disconnected();
-					this.#commands.push({
-						type: 'error',
-						error: syncError('Protocol', 'Server contract version mismatch.')
-					});
+					this.#fail(syncError('Protocol', 'Server contract version mismatch.'));
 					break;
 				}
 				const session = stableJson([frame.term, frame.sessionId, frame.sessionGen]);
@@ -646,7 +633,7 @@ export class ClientKernel {
 					const error = entry.error ? fromWireError(entry.error) : syncError('Revoked', 'Access revoked.');
 					denials.set(window, error);
 					if (entry.error) {
-						this.#commands.push({ type: 'error', error });
+						this.#fail(error);
 					}
 				}
 				for (const [window, error] of denials) {
@@ -894,16 +881,6 @@ export class ClientKernel {
 			return undefined;
 		}
 		const { window, replica, epoch, accessGen } = resolved;
-		const attachedRefs = new Map<string, Set<string>>();
-		for (const [kind, refs] of window.attachedRefs) {
-			attachedRefs.set(kind, new Set(refs));
-		}
-		const snapWindow = {
-			...window,
-			ids: [...window.ids],
-			attachedRefs,
-			removedRevs: window.removedRevs && new Map(window.removedRevs)
-		};
 		const fullCoverage = hasFullWindowCoverage(window);
 		const pick = <V>(map: ReadonlyMap<string, V>, keys: Iterable<string>): Map<string, V> => {
 			const out = new Map<string, V>();
@@ -915,13 +892,21 @@ export class ClientKernel {
 			}
 			return out;
 		};
+		const attachedRefs = new Map<string, Set<string>>();
 		const attached: ScopeReplica['attached'] = new Map();
 		for (const [kind, refs] of window.attachedRefs) {
+			attachedRefs.set(kind, new Set(refs));
 			const byKind = replica.attached.get(kind);
 			if (byKind) {
 				attached.set(kind, pick(byKind, refs));
 			}
 		}
+		const snapWindow = {
+			...window,
+			ids: [...window.ids],
+			attachedRefs,
+			removedRevs: window.removedRevs && new Map(window.removedRevs)
+		};
 		const snapReplica = {
 			isValue: replica.isValue,
 			rows: fullCoverage ? pick(replica.rows, window.ids) : new Map(replica.rows),
@@ -1006,7 +991,7 @@ export class ClientKernel {
 						status: 'advanced',
 						record: {
 							...record,
-							accessGen: Math.max(base.accessGen ?? 0, accessGen),
+							accessGen: base.accessGen ?? 0,
 							meta: base.meta,
 							next: base.next,
 							savedAt: base.savedAt,
@@ -1022,7 +1007,7 @@ export class ClientKernel {
 					record: {
 						...base,
 						checkpoint: advanced.checkpoint,
-						accessGen: Math.max(base.accessGen ?? 0, accessGen),
+						accessGen: base.accessGen ?? 0,
 						ids: advanced.ids,
 						// oxlint-disable-next-line code-rules/no-array-copy-chains -- EDGE_CASE: Object.fromEntries keeps a "__proto__" key as an own property.
 						rows: Object.fromEntries(advanced.ids.map((key) => [key, cacheRow(advanced.rows.get(key)!)])),
@@ -1064,13 +1049,17 @@ export class ClientKernel {
 		this.#commands.push({ type: 'send', frame });
 	}
 
+	#fail(error: SyncError): void {
+		this.#commands.push({ type: 'error', error });
+	}
+
 	#dispatch(): void {
 		if (this.#session === undefined) {
 			return;
 		}
 		for (const mutation of this.ledger.nextDispatchable()) {
 			const { mutationId, clientNamespace, feedName, actionName, params, input } = mutation;
-			const attempt = this.ledger.markInFlight(mutationId);
+			const attempt = this.ledger.markInFlight(mutation);
 			const reqId = `${this.options.tabId}.m${++this.#reqSeq}`;
 			this.#requests.set(reqId, mutation);
 			this.#send({
@@ -1112,11 +1101,8 @@ export class ClientKernel {
 			sub.repair.unconfirmedEpoch === registration.epoch
 		) {
 			const error = syncError('Unavailable', 'Snapshot could not be confirmed by the stream server.');
-			this.#retireRepair(sub);
-			this.replica.applyReset(window.subId, window.gen);
-			window.error = error;
-			this.#commands.push({ type: 'error', error });
-			this.#notifyWindow(window);
+			this.#fail(error);
+			this.failRegistration(window.subId, error, window.gen);
 			return;
 		}
 		// EDGE_CASE: An explicit refresh may start after permit release but before the registration reply.
@@ -1127,20 +1113,13 @@ export class ClientKernel {
 				: undefined;
 		sub.releasedGen = undefined;
 		const changed = this.replica.applyReset(window.subId, window.gen);
-		this.#startRepair(sub, snapshotRequired ? this.#session : undefined, {
-			adoptRepairGen,
-			expectedEpoch: registration?.epoch
-		});
+		this.#startRepair(sub, snapshotRequired ? this.#session : undefined, adoptRepairGen, registration?.epoch);
 		if (changed) {
 			this.#notifyWindow(window);
 		}
 	}
 
-	#startRepair(
-		sub: Subscription,
-		confirmSession?: string,
-		options?: { readonly adoptRepairGen?: number; readonly expectedEpoch?: string }
-	): void {
+	#startRepair(sub: Subscription, confirmSession?: string, adoptRepairGen?: number, expectedEpoch?: string): void {
 		const { subId, gen, repairGen } = sub.window;
 		const previous = sub.repair;
 		sub.repair = {
@@ -1151,11 +1130,7 @@ export class ClientKernel {
 			unconfirmedEpoch: previous?.unconfirmedEpoch
 		};
 		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
-		this.#commands.push(
-			options?.adoptRepairGen === undefined
-				? command
-				: { ...command, adoptRepairGen: options.adoptRepairGen, expectedEpoch: options.expectedEpoch }
-		);
+		this.#commands.push(adoptRepairGen === undefined ? command : { ...command, adoptRepairGen, expectedEpoch });
 	}
 
 	#queueSave(window: WindowState, immediate: boolean): void {
@@ -1227,7 +1202,7 @@ export class ClientKernel {
 			this.#send({ t: 'sub', remove });
 		}
 		if (replica) {
-			this.#collect(scopeKey, undefined, this.ledger.purgeScope(scopeKey, replica), listeners);
+			this.#collect(scopeKey, undefined, this.ledger.purgeScope(replica), listeners);
 		}
 		this.#dispatch();
 		this.enqueueListeners(listeners);
@@ -1247,8 +1222,8 @@ export class ClientKernel {
 			this.#retireRepair(sub);
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
-			if (!sub.window.debt) {
-				this.#send({ t: 'ack', items: [{ subId, gen, seq: sub.window.at }] });
+			if (!window.debt) {
+				this.#send({ t: 'ack', items: [{ subId, gen, seq: window.at }] });
 			}
 			this.#send({ t: 'credit', items: [{ subId, gen, add: this.#defaultCredit - sub.remainingCredit }] });
 			sub.remainingCredit = this.#defaultCredit;
@@ -1406,7 +1381,7 @@ export class ClientKernel {
 		if (this.options.onObserverError) {
 			this.options.onObserverError(cause);
 		} else {
-			this.#commands.push({ type: 'error', error: normalizeSyncError(cause) });
+			this.#fail(normalizeSyncError(cause));
 		}
 	}
 

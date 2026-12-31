@@ -74,7 +74,6 @@ import {
 	subscriptionPlan,
 	transactionKernel,
 	transactionRunner,
-	sourceScopeKey,
 	wireJson
 } from './shared.ts';
 import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
@@ -517,7 +516,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			};
 		}
 		signal?.throwIfAborted();
-		const sourceScope = sourceScopeKey(principal.tenantId, feed.name, frame.params);
+		const sourceScope = Kernel.makeSourceScope(principal.tenantId, feed.name, frame.params);
 		let rollback: ResFrame | undefined;
 		async function execute(mutations: ServerKernel, transaction?: TxLogStorageAdapter): Promise<MutationExecution> {
 			signal?.throwIfAborted();
