@@ -494,6 +494,7 @@ function hasTag<F extends { readonly t: string }>(
 	if (!isJsonObject(value) || !isString(value.t) || !Object.hasOwn(checks, value.t)) {
 		return false;
 	}
+	// SAFETY: Object.hasOwn above confirmed value.t is a key of checks, which is keyed by the frame types' t values.
 	return checks[value.t as F['t']](value, jsonValue);
 }
 
@@ -575,7 +576,7 @@ function parsedJsonCheck(raw: string): typeof isJsonValue {
 }
 
 function hasBoundedJsonNumbersAndDepth(raw: string): boolean {
-	// JSON.parse guarantees plain values, but permits numeric overflow and arbitrary nesting.
+	// EDGE_CASE: JSON.parse guarantees plain values, but permits numeric overflow and arbitrary nesting.
 	const tokens = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"|[[{}\]]|\d(?:[eE]\+?\d|\d{308})/gu;
 	let depth = 0;
 	let token: RegExpExecArray | null;
@@ -678,14 +679,10 @@ export class SseParser {
 				this.#lineBytes += appendedUtf8Bytes(this.#line.at(-1) ?? '', fragment);
 				this.#line.push(fragment);
 			}
-			const first = this.#line[0] ?? '';
-			const prefix =
-				first.length >= 6
-					? first
-					: this.#line
-							.slice(0, 6)
-							.map((part) => part.slice(0, 6))
-							.join('');
+			let prefix = this.#line[0] ?? '';
+			for (let i = 1; prefix.length < 6 && i < this.#line.length; i++) {
+				prefix += this.#line[i]!.slice(0, 6 - prefix.length);
+			}
 			const dataStart = prefix.startsWith('data:')
 				? prefix[5] === ' '
 					? 6

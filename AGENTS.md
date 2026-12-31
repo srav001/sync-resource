@@ -1,4 +1,4 @@
-# Working on Sync Resource 3.0.0
+# Working on Sync Resource 3
 
 Read [docs/usage.md](./docs/usage.md) before planning or changing library usage. For Solid, also read
 [docs/solid.md](./docs/solid.md). These files ship under `node_modules/sync-resource/`.
@@ -36,7 +36,10 @@ Keep adapter-specific logic outside the kernels.
 - Trace failures to the owning layer and fix the structural cause. Preserve public exports and compatibility-sensitive
   wire, cache, and coordination identifiers unless explicitly changing the contract.
 - Use strict TypeScript and direct, typed APIs. Avoid unsafe assertions, unnecessary wrappers, and ignored rejections.
-  Keep comments minimal: use `EDGE_CASE:`, `PERF:`, or `SAFETY:` for non-obvious constraints.
+  Keep comments minimal: `EDGE_CASE:` or `PERF:` for non-obvious constraints, and `SAFETY:` only directly above a
+  type assertion, saying why it holds.
+- Never make performance worse. Every change keeps CPU time, memory, and allocations equal or lower on the paths it
+  touches; prove hot-path changes with a before/after benchmark of the built code.
 - Prove behavior changes with the smallest public-API regression test. Prioritize snapshot → optimistic action →
   authoritative coverage → reconnect/replay → reset. Update usage docs when public behavior changes.
 - Use Node 22.18+ and pnpm 12.26.0. Run `pnpm run validate` before finishing; it checks, tests, and builds. Never edit

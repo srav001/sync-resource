@@ -115,26 +115,31 @@ export async function sendChunkedSnapshot(
 	const envelope = JSON.stringify(response).slice(0, -1);
 	const metadata = JSON.stringify(rest).slice(1, -1);
 	const prefix = (first: boolean) => `${envelope},"data":{${first && metadata ? `${metadata},` : ''}"items":[`;
-	const rows = items.map((item) => {
+	const rowBytes = new Array<number>(items.length);
+	let totalBytes = 0;
+	const raws = items.map((item, i) => {
 		const raw = JSON.stringify(item);
-		return { raw, bytes: byteLengthUtf8(raw) };
+		const bytes = byteLengthUtf8(raw);
+		rowBytes[i] = bytes;
+		totalBytes += bytes;
+		return raw;
 	});
 	const first = prefix(true);
-	const unchunkedBytes = byteLengthUtf8(first) + rows.reduce((sum, row) => sum + row.bytes, 0) + rows.length + 2;
-	if (rows.length <= maxItems && unchunkedBytes <= maxFrameBytes) {
-		return active() && sink.writeFrame(`${first}${rows.map(({ raw }) => raw).join(',')}]}}`);
+	const unchunkedBytes = byteLengthUtf8(first) + totalBytes + raws.length + 2;
+	if (raws.length <= maxItems && unchunkedBytes <= maxFrameBytes) {
+		return active() && sink.writeFrame(`${first}${raws.join(',')}]}}`);
 	}
 	const chunks: { readonly start: number; readonly end: number }[] = [];
 	let offset = 0;
-	while (offset < rows.length) {
+	while (offset < raws.length) {
 		const id = chunks.length;
 		let bytes = byteLengthUtf8(`${prefix(id === 0)}]},"chunkId":${id},"done":false}`);
 		if (bytes > maxFrameBytes) {
 			throw protocol('Snapshot metadata exceeds its frame limit');
 		}
 		let end = offset;
-		while (end < rows.length && end - offset < maxItems) {
-			const extra = rows[end]!.bytes + Number(end > offset);
+		while (end < raws.length && end - offset < maxItems) {
+			const extra = rowBytes[end]! + Number(end > offset);
 			if (bytes + extra > maxFrameBytes) {
 				break;
 			}
@@ -151,15 +156,12 @@ export async function sendChunkedSnapshot(
 		if (id > 0) {
 			await Promise.resolve();
 		}
-		if (
-			!active() ||
-			!sink.writeFrame(
-				`${prefix(id === 0)}${rows
-					.slice(start, end)
-					.map(({ raw }) => raw)
-					.join(',')}]},"chunkId":${id},"done":${end === rows.length}}`
-			)
-		) {
+		if (!active()) {
+			return false;
+		}
+		// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: slice().join() is faster than copying the range in a loop.
+		const part = raws.slice(start, end).join(',');
+		if (!sink.writeFrame(`${prefix(id === 0)}${part}]},"chunkId":${id},"done":${end === raws.length}}`)) {
 			return false;
 		}
 	}
@@ -261,11 +263,13 @@ function toHeaders(headers: NodeHeaders = {}): Headers {
 	if (headers instanceof Headers) {
 		return headers;
 	}
-	return new Headers(
-		Object.entries(headers).flatMap(([key, value]) =>
-			value === undefined ? [] : [[key, [value].flat().join(', ')]]
-		)
-	);
+	const out = new Headers();
+	for (const [key, value] of Object.entries(headers)) {
+		if (value !== undefined) {
+			out.append(key, isString(value) ? value : value.join(', '));
+		}
+	}
+	return out;
 }
 
 export function readUpgradeHello(reqUrl: string | URL, headers?: NodeHeaders): HelloFrame | undefined {
@@ -338,7 +342,7 @@ export async function readBody(request: Request, maxBytes: number, signal = requ
 			}
 			bytes += value.byteLength;
 			if (bytes > maxBytes) {
-				cancel();
+				void cancel();
 				throw syncError('Protocol', 'Request exceeds its byte limit', { status: 413 });
 			}
 			raw += utf8.decode(value, { stream: true });
@@ -365,20 +369,18 @@ function queryFields(params: URLSearchParams): Readonly<Record<string, JsonValue
 				: cutGrantRaw === 'false' || cutGrantRaw === '0'
 					? false
 					: cutGrantRaw;
-	return Object.fromEntries(
-		Object.entries({
-			op: params.get('op') ?? undefined,
-			params: json('params') ?? null,
-			query: json('query'),
-			limit: limit === null ? undefined : Number(limit),
-			after: params.get('after') ?? undefined,
-			subId: params.get('subId') ?? undefined,
-			gen: gen === null ? undefined : Number(gen),
-			cutGrant,
-			clientNamespace: params.get('clientNamespace') ?? undefined,
-			reqId: params.get('reqId') ?? undefined
-		}).filter(([, value]) => value !== undefined)
-	);
+	return {
+		op: params.get('op') ?? undefined,
+		params: json('params') ?? null,
+		query: json('query'),
+		limit: limit === null ? undefined : Number(limit),
+		after: params.get('after') ?? undefined,
+		subId: params.get('subId') ?? undefined,
+		gen: gen === null ? undefined : Number(gen),
+		cutGrant,
+		clientNamespace: params.get('clientNamespace') ?? undefined,
+		reqId: params.get('reqId') ?? undefined
+	};
 }
 
 export function routeMatcher(prefix = '/sync', maxBytes = 256 * 1024) {
@@ -455,7 +457,7 @@ export function httpControls(
 		if (!isControlFrame(entry)) {
 			throw protocol('Unsupported or invalid control frame');
 		}
-		// SAFETY: Also enforce the negotiated per-frame budget after parsing the bounded batch.
+		// EDGE_CASE: Also enforce the negotiated per-frame budget after parsing the bounded batch.
 		if (byteLengthUtf8(JSON.stringify(entry)) > (conn.maxFrameBytes ?? kernel.limits.maxFrameBytes)) {
 			throw protocol('Control frame exceeds its byte limit');
 		}
@@ -931,7 +933,7 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 		credit,
 		release,
 		reply(connId: string, result: SubApplication) {
-			// SAFETY: HTTP and SSE have no shared delivery order; acceptance and replay go on the same stream.
+			// EDGE_CASE: HTTP and SSE have no shared delivery order; acceptance and replay go on the same stream.
 			sendSubResult(kernel, connId, result.frame);
 			release(connId, result);
 		}
@@ -1095,7 +1097,10 @@ export function websocketDriver(
 				throw syncError('Revoked', 'Subscription authorization is no longer current');
 			}
 			if (restore) {
-				const specs = new Map(frame.add?.map((spec) => [spec.subId, spec]));
+				const specs = new Map<string, SubAddSpec>();
+				for (const spec of frame.add ?? []) {
+					specs.set(spec.subId, spec);
+				}
 				for (const item of result.frame.results) {
 					if (item.status === 'denied') {
 						const spec = specs.get(item.subId);

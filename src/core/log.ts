@@ -456,6 +456,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 		if (!tenant || from === head) {
 			return { ok: true, epoch, head, entries };
 		}
+		// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
 		const cursors = [...new Set(keys)].flatMap((key) => {
 			const source = tenant.sources.get(key);
 			if (!source) {
@@ -550,7 +551,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 							for (const key of partition.discarded.keys()) {
 								gapIndexBytes -= 32 + 2 * key.length;
 							}
-							// SAFETY: Collisions can require a fresh snapshot, but never reuse a reclaimed sequence.
+							// EDGE_CASE: Collisions can require a fresh snapshot, but never reuse a reclaimed sequence.
 							reclaimedHeads ??= new Float64Array(MAX_TENANTS);
 							const bucket = headBucket(id);
 							reclaimedHeads[bucket] = Math.max(reclaimedHeads[bucket]!, partition.head);
@@ -567,6 +568,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			}
 			tenant.lastAppendAt = clock;
 			tenant.head = seq;
+			// SAFETY: `serialized` is JSON.stringify(data), so the parsed value has data's JSON shape.
 			const detached = JSON.parse(serialized) as typeof data;
 			deepFreeze(detached);
 			const entry: LogEntry = Object.freeze({
@@ -684,7 +686,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 				retired.add(namespace);
 				retiredBytes += cost;
 			} else {
-				// SAFETY: Never forget a retired namespace and accept it as a fresh one.
+				// EDGE_CASE: Never forget a retired namespace and accept it as a fresh one.
 				namesClosed = true;
 				retired.clear();
 			}
@@ -721,7 +723,7 @@ export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStora
 			if (wakes.has(key)) {
 				return { applied: false };
 			}
-			// SAFETY: Forgetting an unacknowledged wake would allow it to append twice.
+			// EDGE_CASE: Forgetting an unacknowledged wake would allow it to append twice.
 			if (wakes.size >= maxJobs || key.length > 512) {
 				throw syncError('RateLimited', 'Wake marker capacity exceeded');
 			}
@@ -749,6 +751,7 @@ export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?
 	if (source.nextSnapshotSeq) {
 		return source.nextSnapshotSeq();
 	}
+	// SAFETY: This Symbol.for slot is written only by this function, as a WeakMap<object, number>.
 	const root = globalThis as { [SNAPSHOT_SEQ_MAP]?: WeakMap<object, number> };
 	const fallback = (root[SNAPSHOT_SEQ_MAP] ??= new WeakMap<object, number>());
 	const next = Math.max((fallback.get(source) ?? 0) + 1, Date.now() * 1024);

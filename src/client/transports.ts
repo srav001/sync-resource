@@ -115,7 +115,7 @@ function httpStatusError(status: number, raw: string) {
 				message = parsed.message;
 			}
 		} catch {
-			// Ignore non-JSON bodies from upstream proxies.
+			// EDGE_CASE: Ignore non-JSON bodies from upstream proxies.
 		}
 	}
 	switch (status) {
@@ -412,6 +412,7 @@ class ResponseChunks {
 		this.#epoch = frame.epoch;
 		const { items, ...data } = frame.data;
 		this.#data = { ...this.#data, ...data };
+		// SAFETY: Array.isArray checked frame.data.items above (destructuring lost the narrowing); frame.data is a JsonObject, so items is a JsonValue[].
 		for (const item of items as JsonValue[]) {
 			this.#items.push(item);
 		}

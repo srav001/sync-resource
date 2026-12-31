@@ -82,7 +82,6 @@ describe('Cache scheduling and teardown', () => {
 	it('writes snapshots immediately, debounces live deltas, flushes on visibilitychange/pagehide/dispose, and avoids duplicate multi-tab writes', async () => {
 		const { c, log, server, publish } = makeSimpleServer();
 
-		// Part A: single-tab debounce, visibilitychange flush, and dispose flush
 		const c1 = countingCache();
 		const app = connect(c, {
 			transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -149,7 +148,6 @@ describe('Cache scheduling and teardown', () => {
 			app.$client.dispose();
 		}
 
-		// Part B: multiTab pagehide flush + follower promotion without duplicate shared-key writes
 		const baseHead = log.head(principal.tenantId);
 		const winTarget = new EventTarget();
 		const bus = createMemoryMultiTabBus();
@@ -191,7 +189,6 @@ describe('Cache scheduling and teardown', () => {
 			expect(leaderCache.lastAt()).toBe(log.head(principal.tenantId));
 
 			await expect.poll(() => follower.$client.role()).toBe('leader');
-			// Promoted successor does not duplicate checkpoint 1 already persisted by the predecessor; it writes checkpoint 2.
 			await publish({ id: 'r1', score: 101, title: 'after-promotion' });
 			await expect.poll(() => fw.row('r1')?.title).toBe('after-promotion');
 			await expect.poll(() => followerCache.checkpoints()).toEqual([baseHead + 2]);
@@ -287,7 +284,7 @@ describe('Cache scheduling and teardown', () => {
 			}
 		}
 
-		// Case 2: blocked Write #1 with already-queued save (via visibilitychange flush) + win.dispose().
+		// EDGE_CASE: Write #1 is still blocked when the visibilitychange flush queues a save, and win.dispose() runs before Write #1 releases.
 		const { c, server, publish } = makeSimpleServer();
 		const firstWrite = gate();
 		const counted = countingCache(memoryCacheAdapter(), {
@@ -530,10 +527,16 @@ describe('Multi-tab cache ownership and handoff', () => {
 			const parsed: unknown = JSON.parse(key);
 			return Array.isArray(parsed) && typeof parsed[1] === 'string' && parsed[1].includes(`"board":"${board}"`);
 		};
-		const countB = (counter: ReturnType<typeof countingCache>) =>
-			counter.keys().filter((key) => hasBoard(key, 'B')).length;
+		const countB = (counter: ReturnType<typeof countingCache>) => {
+			let count = 0;
+			for (const key of counter.keys()) {
+				if (hasBoard(key, 'B')) {
+					count++;
+				}
+			}
+			return count;
+		};
 
-		// Part A: shared multi-tab cache with leader + 2 cache-capable followers + handoff
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const sharedStore = memoryCacheAdapter();
@@ -603,7 +606,8 @@ describe('Multi-tab cache ownership and handoff', () => {
 				leader.$client.dispose();
 
 				const keyA = leaderCount.keys().find((key) => hasBoard(key, 'A'))!;
-				const keyB = [...f1Count.keys(), ...f2Count.keys()].find((key) => hasBoard(key, 'B'))!;
+				const keyB = (f1Count.keys().find((key) => hasBoard(key, 'B')) ??
+					f2Count.keys().find((key) => hasBoard(key, 'B')))!;
 				await expect
 					.poll(async () => readRowTitle((await sharedStore.load(keyA))?.rows['r1']?.row))
 					.toBe('board-a-live');
@@ -622,7 +626,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Follower BFCache resume without a leader term change keeps persisting board B.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -669,7 +672,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Ownership transfer cancels queued save behind a blocked write on the old owner (no duplicate checkpoint).
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const sharedStore = memoryCacheAdapter();
@@ -723,20 +725,20 @@ describe('Multi-tab cache ownership and handoff', () => {
 				await expect.poll(() => followerCount.attemptedCheckpoints()).toEqual([0]);
 				const keyB = followerCount.attemptedKeys()[0]!;
 
-				// Queue checkpoint 1 behind blocked Write #1 on follower.
+				// EDGE_CASE: Checkpoint 1 queues behind blocked Write #1 on the follower; the steps below depend on that ordering.
 				await publish({ id: 'r1', score: 2, title: 'v1' }, 'B');
 				await expect.poll(() => fwB.row('r1')?.title).toBe('v1');
 				visState = 'hidden';
 				visTarget.dispatchEvent(new Event('visibilitychange'));
 
-				// Leader opens board B -> takes ownership, cancels follower's queued save, and writes checkpoint 1 once follower's lock releases.
+				// EDGE_CASE: Leader taking board B ownership cancels the follower's queued save; checkpoint 1 is written once the follower's lock releases.
 				lwB = leader.items({ board: 'B' }).window();
 				await expect.poll(() => lwB!.status()).toBe('live');
 
 				firstWrite.resolve();
 				await firstWriteFinished.promise;
 				await expect.poll(() => leaderCount.attemptedCheckpoints(keyB)).toEqual([1]);
-				// Flush an unrelated board C write through follower's cache scheduler as an observable completion barrier.
+				// EDGE_CASE: An unrelated board C write through the follower's cache scheduler is an observable completion barrier.
 				fwC = follower.items({ board: 'C' }).window();
 				await expect.poll(() => fwC!.status()).toBe('live');
 				await expect.poll(() => followerCount.attemptedKeys().some((k) => k !== keyB)).toBe(true);
@@ -754,7 +756,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// A cache-incapable follower (even with lexicographically smaller tabId) never wins ownership over a cache-capable peer.
+		// EDGE_CASE: The cache-incapable follower has the lexicographically smaller tabId, so only cache capability decides ownership.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -883,8 +885,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 				await expect.poll(() => leaderCache.checkpoints()).toEqual([0, 1]);
 				await expect.poll(() => follower.$client.role()).toBe('leader');
 
-				// Extend at the SAME checkpoint 1: legitimate different record MUST be accepted, proving no false dedupe,
-				// and checkpoint 1 was NOT written before extend() (so total follower writes === 1, for the extended record!).
+				// EDGE_CASE: Extend at the SAME checkpoint 1: the different record MUST be accepted (no false dedupe), and checkpoint 1 was NOT written before extend(), so the follower writes exactly once.
 				const key = leaderCache.keys()[0]!;
 				await expect.poll(async () => (await sharedStore.load(key))?.ids).toEqual(['r1']);
 				await fw.extend();
@@ -902,7 +903,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 	});
 
 	it('cache handoff deduplicates running writes on close/abdicate, skips late-joiner duplicates, and recovers on failure/rejection', async () => {
-		// (a) & (b): Running owner write during window close and abdication writes checkpoint 1 ONCE.
 		for (const mode of ['close', 'abdicate'] as const) {
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -949,7 +949,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 					await expect.poll(() => follower.$client.role()).toBe('leader');
 				}
 
-				// Let the running write complete and settle; follower must NOT duplicate checkpoint 1.
+				// EDGE_CASE: The follower must NOT duplicate checkpoint 1; the 60 ms wait gives a duplicate time to land before the assertion.
 				writeGate.resolve();
 				await expect.poll(() => leaderCache.checkpoints()).toEqual([0, 1]);
 				await new Promise((resolve) => setTimeout(resolve, 60));
@@ -964,7 +964,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// (c): Late follower joining after initial save does not duplicate checkpoint 0 on handoff.
 		{
 			const { c, server } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -1009,7 +1008,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// (d): Captured owner save throws OR returns false -> successor persists checkpoint 1 cleanly.
 		for (const failure of ['throw', 'false'] as const) {
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -1069,7 +1067,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 	});
 
 	it('per-key lock serializes multi-tab handoffs (0/8 abdication duplicates, late joiner, blocked extend, and unload on failure)', async () => {
-		// Helper: async BroadcastChannel + Web Locks bus with macrotask jitter mimicking native browser primitives.
+		// EDGE_CASE: Macrotask jitter mimics native BroadcastChannel and Web Locks timing.
 		const createAsyncBus = () => {
 			const baseBus = createMemoryMultiTabBus();
 			return {
@@ -1104,13 +1102,21 @@ describe('Multi-tab cache ownership and handoff', () => {
 			};
 		};
 
-		// (a) 8/8 async Web Locks / BroadcastChannel abdication runs produce 0 duplicate checkpoint-1 writes.
 		let duplicateRuns = 0;
 		for (let run = 0; run < 8; run++) {
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createAsyncBus();
 			const store = memoryCacheAdapter();
 			const writes: number[] = [];
+			const countWrites = (target: number) => {
+				let count = 0;
+				for (const cp of writes) {
+					if (cp === target) {
+						count++;
+					}
+				}
+				return count;
+			};
 			const tracked: CacheAdapter = {
 				...store,
 				async saveAtomic(key, record, expected, permit) {
@@ -1139,7 +1145,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 			const wB = tabB.items({ board: 'x1' }).window();
 			try {
 				await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
-				await expect.poll(() => writes.filter((cp) => cp === 0).length).toBe(1);
+				await expect.poll(() => countWrites(0)).toBe(1);
 				await publish({ id: 'r1', score: 2, title: `v-${run}` });
 				await expect
 					.poll(() => wA.row('r1')?.title === `v-${run}` && wB.row('r1')?.title === `v-${run}`)
@@ -1148,9 +1154,9 @@ describe('Multi-tab cache ownership and handoff', () => {
 				const follower = leader === tabA ? tabB : tabA;
 				leader.$client.abdicate();
 				await expect.poll(() => follower.$client.role()).toBe('leader');
-				await expect.poll(() => writes.filter((cp) => cp === 1).length).toBe(1);
+				await expect.poll(() => countWrites(1)).toBe(1);
 				await new Promise((resolve) => setTimeout(resolve, 25));
-				if (writes.filter((cp) => cp === 1).length !== 1) {
+				if (countWrites(1) !== 1) {
 					duplicateRuns++;
 				}
 			} finally {
@@ -1163,7 +1169,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 		}
 		expect(duplicateRuns).toBe(0);
 
-		// (b) Follower joins DURING an in-flight owner save -> 1 accepted write total (not 2).
 		{
 			const { c, server } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -1199,7 +1204,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 			let fw: ReturnType<ReturnType<typeof leader.items>['window']> | undefined;
 			try {
 				await saveStarted.promise;
-				// Join follower while leader's save is STILL in flight (storage empty).
+				// EDGE_CASE: The follower joins while the leader's save is still in flight, so storage is still empty.
 				follower = connect(c, {
 					tabId: 'follower',
 					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -1226,7 +1231,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// (c) Successor extends while predecessor save remains blocked -> extended 2-row record wins on reopen.
 		{
 			const items = collection('items', {
 				params: paramsCodec,
@@ -1291,7 +1295,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 			try {
 				await predBlocked.promise;
 				await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
-				// Predecessor abdicates while its 1-row save is still blocked; successor extends to 2 rows.
+				// EDGE_CASE: The predecessor abdicates while its 1-row save is still blocked; the successor extends before that save releases.
 				tabA.$client.abdicate();
 				await expect.poll(() => tabB.$client.role()).toBe('leader');
 				await wB.extend();
@@ -1300,7 +1304,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 				predRelease.resolve();
 				await expect.poll(async () => (await store.load(savedKey))?.ids).toEqual(['r1', 'r2']);
 
-				// Reopen window from cache: both cached rows must be preserved.
 				reopenedClient = connect(c, {
 					multiTab: false,
 					transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -1320,7 +1323,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// (d) Owner unloads/disposes before its checkpoint-1 save fails -> successor persists checkpoint 1 (not stuck at 0).
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -1364,7 +1366,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 				await publish({ id: 'r1', score: 2, title: 'v1' });
 				await expect.poll(() => lw.row('r1')?.title === 'v1' && fw.row('r1')?.title === 'v1').toBe(true);
 
-				// Leader unloads (dispose closes its port immediately) while its checkpoint-1 save is blocked and then fails.
+				// EDGE_CASE: dispose() closes the leader's port immediately, while its checkpoint-1 save is still blocked and then fails.
 				leader.$client.dispose();
 				await cp1Started.promise;
 				await expect.poll(() => follower.$client.role()).toBe('leader');
@@ -1418,7 +1420,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 		const writes: Array<readonly [string, number, number]> = [];
 		let savedKey = '';
 
-		// Delay tab A's cache lock acquisition for checkpoint-1 teardown so tab B acquires first and writes ['1', '2'].
+		// EDGE_CASE: Tab A's checkpoint-1 teardown lock is delayed so tab B acquires first and writes ['1', '2'].
 		const delayALock = gate();
 		let holdANextCacheLock = false;
 		const delayedLocksForA = {
@@ -1471,7 +1473,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
 			await expect.poll(() => writes).toEqual([['a', 0, 1]]);
 
-			// Commit checkpoint 1 (debounced on leader A, dirty on follower B).
 			const v1: Row = { id: '1', score: 1, title: 'v1' };
 			rows.set('1', v1);
 			await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
@@ -1479,16 +1480,14 @@ describe('Multi-tab cache ownership and handoff', () => {
 			});
 			await expect.poll(() => wA.row('1')?.title === 'v1' && wB.row('1')?.title === 'v1').toBe(true);
 
-			// Hold tab A's teardown cache lock acquisition, then close A's window (A remains leader while B takes key ownership!).
+			// EDGE_CASE: A remains leader after its window closes, so B takes key ownership while A's teardown lock is still held.
 			holdANextCacheLock = true;
 			wA.dispose();
 
-			// Successor B extends to 2 rows and persists checkpoint 1 with ['1', '2'] BEFORE A acquires the lock.
 			await wB.extend();
 			expect(wB.ids()).toEqual(['1', '2']);
 			await expect.poll(async () => (await store.load(savedKey))?.ids).toEqual(['1', '2']);
 
-			// Release A's delayed captured teardown save of ['1'] at checkpoint 1: it MUST NOT overwrite B's ['1', '2']!
 			delayALock.resolve();
 			await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -1496,7 +1495,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			expect(writes.filter(([who, cp]) => who === 'a' && cp === 1)).toEqual([]);
 			expect(writes.at(-1)).toEqual(['b', 1, 2]);
 
-			// Reopening from cache restores BOTH rows ['1', '2'].
 			reopenClient = connect(c, {
 				multiTab: false,
 				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -1517,7 +1515,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 	});
 
 	it('successor disposal before blocked predecessor save releases preserves both extended rows and metadata transitions', async () => {
-		// Part A: blocked 1-row predecessor save -> ownership transfer -> successor extends to 2 rows and disposes BEFORE predecessor releases.
 		{
 			const items = collection('items', {
 				params: paramsCodec,
@@ -1587,7 +1584,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 
 				await wB.extend();
 				expect(wB.ids()).toEqual(['1', '2']);
-				// Dispose successor window AND client BEFORE predecessor's blocked 1-row save releases.
 				wB.dispose();
 				tabB.$client.dispose();
 
@@ -1613,7 +1609,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part B: blocked meta: null predecessor save -> ownership transfer -> successor refreshes to meta: undefined and disposes BEFORE predecessor releases.
 		{
 			let currentMeta: JsonValue | undefined = null;
 			const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
@@ -1685,7 +1680,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 				currentMeta = undefined;
 				await wB.refresh();
 				expect(wB.meta()).toBeUndefined();
-				// Dispose successor window AND client BEFORE predecessor's blocked meta: null save releases.
 				wB.dispose();
 				tabB.$client.dispose();
 
@@ -1784,18 +1778,17 @@ describe('Multi-tab cache ownership and handoff', () => {
 			await expect.poll(() => wA.status() === 'live' && wB.status() === 'live').toBe(true);
 			await expect.poll(() => savedLengths).toEqual([1]);
 
-			// Leader A extends to 2 rows -> persisted lengths become [1, 2].
 			await wA.extend();
 			expect(wA.ids()).toEqual(['1', '2']);
 			await expect.poll(() => savedLengths).toEqual([1, 2]);
 
-			// Step 1: A closes wA while remaining leader -> follower B takes ownership of the key and skips overwriting ['1', '2'] with its 1-row state.
+			// EDGE_CASE: A closes its window while still leader, so B takes key ownership without writing its 1-row state.
 			wA.dispose();
 			await new Promise((resolve) => setTimeout(resolve, 30));
 			expect((await store.load(savedKey))?.ids).toEqual(['1', '2']);
 			expect(savedLengths).toEqual([1, 2]);
 
-			// Step 2: A disposes -> follower B becomes leader and runs queueCacheSaves() for its 1-row window -> MUST NOT overwrite ['1', '2'] back to ['1']!
+			// EDGE_CASE: B's queued saves for its 1-row window run after it becomes leader and must not overwrite ['1', '2'].
 			tabA.$client.dispose();
 			await expect.poll(() => tabB.$client.role()).toBe('leader');
 			await expect.poll(() => wB.status()).toBe('live');
@@ -1804,7 +1797,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			expect((await store.load(savedKey))?.ids).toEqual(['1', '2']);
 			expect(savedLengths).toEqual([1, 2]);
 
-			// Reopening from cache restores BOTH rows ['1', '2'].
 			reopened = connect(c, {
 				multiTab: false,
 				transport: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) }),
@@ -1826,12 +1818,11 @@ describe('Multi-tab cache ownership and handoff', () => {
 	it('preserves 3-tab handoffs (A->B->C, A->C), aliased feeds, non-meta pagination, terminal-page ordering, and in-flight joiner dedup', async () => {
 		const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
 
-		// Part A: 3-tab A:null(1) -> C:omitted(2) -> B:null(3) across all 3 handoffs x 3 delta placements using an ALIASED metadata collection!
 		for (const handoff of ['A->B->C', 'A->C-B-closed', 'A->C-A-window-closed'] as const) {
 			for (const deltaMode of ['none', 'between-C-and-B', 'after-B'] as const) {
 				let currentMeta: JsonValue | undefined = null;
 				let rowTitle = 'one';
-				// Contract key 'items' differs from wire name 'articles' (explicitly testing aliased lookup).
+				// EDGE_CASE: Contract key 'items' differs from wire name 'articles'; this tests the aliased lookup.
 				const articles = collection('articles', {
 					params: paramsCodec,
 					item: rowCodec,
@@ -1921,14 +1912,12 @@ describe('Multi-tab cache ownership and handoff', () => {
 							.toBe(true);
 					};
 
-					// C refreshes to omitted(2).
 					currentMeta = undefined;
 					await wC.refresh();
 					if (deltaMode === 'between-C-and-B') {
 						await publishDelta('mid');
 					}
 
-					// B refreshes to null(3).
 					currentMeta = null;
 					await wB.refresh();
 					if (deltaMode === 'after-B') {
@@ -1952,7 +1941,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 						await expect.poll(() => tabC!.$client.role()).toBe('leader');
 						await expect.poll(() => wC!.status()).toBe('live');
 					} else {
-						// A closes only its window while B stays open.
 						wA.dispose();
 						await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
 						wB.dispose();
@@ -1962,7 +1950,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 						await expect.poll(() => wC!.status()).toBe('live');
 					}
 
-					// Flush an observable barrier on C via another board before asserting storage & reopen.
+					// EDGE_CASE: A window on another board through C is an observable barrier before the storage assertion.
 					const wBarrier = tabC.items({ board: 'barrier' }).window();
 					await expect.poll(() => wBarrier.status()).toBe('live');
 					await expect.poll(() => counted.keys().some((k) => k !== key)).toBe(true);
@@ -1987,7 +1975,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part B: Non-meta collection pagination A -> B -> C and A -> C (with & without delta between reads) preserves hasMore() === false.
 		for (const [handoff, withDelta] of [
 			['A->B->C', false],
 			['A->C', false],
@@ -2117,7 +2104,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part C: Older terminal empty-extend() (B: next:'end', null) MUST NOT overwrite newer refresh (A: next:'cursor-1', omitted).
 		{
 			let page1Meta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -2180,19 +2166,16 @@ describe('Multi-tab cache ownership and handoff', () => {
 				await expect.poll(() => counted.keys().length > 0).toBe(true);
 				const key = counted.keys()[0]!;
 
-				// B completes older empty terminal extend() with meta: null.
 				await wB.extend();
 				await expect.poll(async () => (await store.load(key))?.next).toBe('end');
 				const afterB = (await store.load(key))?.savedAt ?? 0;
 
-				// A subsequently refreshes to newer page 1 (cursor-1, omitted metadata).
 				page1Meta = undefined;
 				await wA.refresh();
 				await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
 				const afterA = (await store.load(key))?.savedAt ?? 0;
 				expect(afterA).toBeGreaterThan(afterB);
 
-				// Ownership transfers A -> B: B's older terminal record MUST NOT overwrite A!
 				wA.dispose();
 				tabA.$client.dispose();
 				await expect.poll(() => tabB.$client.role()).toBe('leader');
@@ -2214,7 +2197,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part D: In-flight joiner deduplication writes ONCE for BOTH non-meta AND meta-bearing collections.
 		for (const withMeta of [false, true]) {
 			const items = withMeta
 				? collection('items', {
@@ -2306,7 +2288,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part E: Follower cache_owner claim (savedAt > 0) notifies only the leader; sibling followers ignore it until the leader publishes (savedAt === undefined).
+		// EDGE_CASE: A follower cache_owner claim (savedAt > 0) notifies only the leader; sibling followers ignore it until the leader publishes (savedAt === undefined).
 		{
 			const bus = createMemoryMultiTabBus();
 			const leader = new TransportLeader({
@@ -2366,7 +2348,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 	it('delta after handoff never regresses newer snapshot metadata, pagination, competing handles, or terminal ordering', async () => {
 		const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
 
-		// Part A: 3-tab metadata A:null(1) -> C:omitted(2) -> B:null(3), handoff A->B->C & A->C (B closed first), then delta on C.
 		for (const handoff of ['A->B->C', 'A->C'] as const) {
 			let currentMeta: JsonValue | undefined = null;
 			let rowTitle = 'init';
@@ -2463,7 +2444,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 				await expect.poll(() => tabC!.$client.role()).toBe('leader');
 				await expect.poll(() => wC!.status()).toBe('live');
 
-				// Post-handoff live deltas (cp=1, cp=2) on stale snapshot window C MUST advance storage checkpoint & row while preserving newer meta & savedAt!
+				// EDGE_CASE: Window C is a stale snapshot, so these live deltas must advance the checkpoint and row without rolling back newer meta and savedAt.
 				rowTitle = 'v1';
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
 					emit.upsert({ id: '1', score: 1, title: 'v1' });
@@ -2477,7 +2458,7 @@ describe('Multi-tab cache ownership and handoff', () => {
 				});
 				await expect.poll(() => wC!.row('1')?.title).toBe('v2');
 
-				// Dispose surviving client and inspect storage BEFORE online reopen/replay.
+				// EDGE_CASE: Storage is read before any online reopen or replay, so the assertions cannot pass through replay.
 				wC!.dispose();
 				tabC!.$client.dispose();
 				await expect.poll(async () => (await store.load(key))?.checkpoint).toBe(2);
@@ -2506,7 +2487,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part B: 3-tab non-meta pagination A:end -> C:cursor-1 -> B:end, handoff A->B->C & A->C, then delta on C.
 		for (const handoff of ['A->B->C', 'A->C'] as const) {
 			let rowTitle = 'one';
 			const items = collection('items', {
@@ -2634,7 +2614,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part C: Competing handles in one client (multiTab false & true) + older terminal vs newer refresh + post-handoff delta.
 		for (const multiTab of [false, true]) {
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -2712,7 +2691,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 			}
 		}
 
-		// Part D: Older terminal empty-extend() (B: next:'end', null) vs newer refresh (A: next:'cursor-1', omitted) + delta after A->B handoff.
 		{
 			let page1Meta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -2897,26 +2875,23 @@ describe('Multi-tab cache ownership and handoff', () => {
 					await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 					hSeed.dispose();
 
-					// 1) B refreshes old -> new; pause its storage commit.
 					pauseSaveB = true;
 					setMeta('new');
 					await hB.refresh();
 					await saveEntered.promise;
 
-					// 2) Dispose B while saveAtomic is unfinished, allowing teardown notification to deliver.
+					// EDGE_CASE: B is disposed while its saveAtomic is unfinished, so the teardown notification still delivers.
 					hB.dispose();
 					appB.$client.dispose();
 
-					// 3) A begins opening AFTER B disposed and reads 'old'.
+					// EDGE_CASE: A opens only after B is disposed, so its read sees the pre-refresh 'old' meta.
 					pauseReadA = true;
 					hA = appA.items({ board: 'x1' }).window();
 					await readEntered.promise;
 
-					// 4) Complete B's save and confirm storage holds 'new'.
 					saveRelease.resolve();
 					await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
 
-					// 5) Release A's delayed read and deliver another delta.
 					readRelease.resolve();
 					await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
@@ -3017,18 +2992,17 @@ describe('Multi-tab cache ownership and handoff', () => {
 					const key = countedB.keys()[0]!;
 					await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 
-					// 1) B refreshes old -> new with storage commit paused.
 					pauseSaveB = true;
 					setMeta('new');
 					await hB.refresh();
 					await saveEntered.promise;
 
-					// 2) Dispose B BEFORE A is even constructed (A never receives teardown cache_saved).
+					// EDGE_CASE: B is disposed before A is constructed, so A never receives the teardown cache_saved message.
 					hB.dispose();
 					appB.$client.dispose();
 					await bus.locks.request(channel, {}, async () => {});
 
-					// 3) Create brand-new client A and open the cached window while B's saveAtomic holds cacheLock.
+					// EDGE_CASE: A opens its window while B's saveAtomic still holds cacheLock.
 					pauseReadA = adapterMode !== 'unmodified-memory';
 					appA = connect(c, {
 						tabId: 'tab-a',
@@ -3044,12 +3018,10 @@ describe('Multi-tab cache ownership and handoff', () => {
 						await new Promise((r) => setTimeout(r, 15));
 					}
 
-					// 4) Complete B's commit and release A's read (if delayed).
 					saveRelease.resolve();
 					await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
 					readRelease.resolve();
 
-					// 5) Deliver authoritative row delta; A must show 'new' metadata and persist checkpoint 1.
 					await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
 						emit.upsert({ id: '1', score: 1, title: 'v1' });
@@ -3073,7 +3045,6 @@ describe('Multi-tab cache ownership and handoff', () => {
 
 describe('Cache metadata, freshness, and deduplication', () => {
 	it('cache preserves undefined vs null meta, re-persists after clearAll + reopen, and retires closed-window fingerprints', async () => {
-		// (a) & (b): meta omitted -> null at the same checkpoint, and clearAll + reopen persists again.
 		const log = txLog();
 		const metaCodec = defineCodec<JsonValue>({ decode: (v) => v, encode: (v) => v });
 		const items = collection('items', {
@@ -3117,13 +3088,12 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			const key = cache.keys()[0]!;
 			expect((await sharedStore.load(key))?.meta).toBeUndefined();
 
-			// Change meta from omitted (undefined) to explicit null at the SAME checkpoint 0.
 			currentMeta = null;
 			await w1.refresh();
 			await expect.poll(() => cache.writes()).toBe(2);
 			expect((await sharedStore.load(key))?.meta).toBeNull();
 
-			// clearAll() + reopen must persist again instead of being suppressed by stale in-memory fingerprint.
+			// EDGE_CASE: A stale in-memory fingerprint must not suppress the save after clearAll().
 			w1.dispose();
 			await sharedStore.clearAll();
 			expect(await sharedStore.load(key)).toBeUndefined();
@@ -3139,7 +3109,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			server.dispose();
 		}
 
-		// (c): Opening and closing 120 distinct windows leaves no stale fingerprint preventing re-persistence on either tab.
 		const { c: c2, server: restartedServer } = makeSimpleServer();
 		const bus = createMemoryMultiTabBus();
 		const store2 = memoryCacheAdapter();
@@ -3171,7 +3140,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				}
 			}
 			await expect.poll(() => leaderCache.writes()).toBe(120);
-			// Clear store and open b-0 on the previously idle follower: must persist cleanly without stale fingerprint.
+			// EDGE_CASE: The previously idle follower must persist after clearAll() without a stale in-memory fingerprint.
 			await store2.clearAll();
 			const fw = follower.items({ board: 'b-0' }).window();
 			try {
@@ -3241,28 +3210,24 @@ describe('Cache metadata, freshness, and deduplication', () => {
 		const w1 = app.items({ board: 'x1' }).window();
 		let w2: ReturnType<ReturnType<typeof app.items>['window']> | undefined;
 		try {
-			// 1. Persist omitted (undefined) metadata at checkpoint 0.
 			await expect.poll(() => w1.status()).toBe('live');
 			await expect.poll(() => savedKey.length > 0).toBe(true);
 			expect((await store.load(savedKey))?.meta).toBeUndefined();
 
-			// 2. Refresh to null metadata at the SAME checkpoint 0 and hold its save in flight.
 			currentMeta = null;
 			await w1.refresh();
 			await nullSaveStarted.promise;
 
-			// 3. While null save is still blocked, refresh back to omitted metadata and dispose immediately.
 			currentMeta = undefined;
 			await w1.refresh();
 			w1.dispose();
 
-			// 4. Release the delayed null save: the queued omitted-metadata save must run after it and win.
+			// EDGE_CASE: The queued omitted-metadata save must run after the blocked null save and win.
 			nullSaveRelease.resolve();
 			await expect.poll(async () => (await store.load(savedKey))?.meta).toBeUndefined();
 			await new Promise((resolve) => setTimeout(resolve, 25));
 			expect((await store.load(savedKey))?.meta).toBeUndefined();
 
-			// 5. Reopen a window from cache: must hydrate undefined (never null).
 			w2 = app.items({ board: 'x1' }).window();
 			await expect.poll(() => w2!.status()).toBe('live');
 			expect(w2.meta()).toBeUndefined();
@@ -3349,8 +3314,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			};
 		};
 
-		// Scenarios 1 & 2 (both in-memory and async Web Locks / BroadcastChannel, both null -> undefined and undefined -> null):
-		// Follower owns key and blocks its save -> leader opens same window, takes ownership, refreshes to nextMeta, and disposes BEFORE follower releases.
+		// EDGE_CASE: The follower owns the key and blocks its save; the leader's refresh is causally newer and disposes before the follower releases.
 		for (const asyncTransport of [false, true]) {
 			for (const [initialMeta, nextMeta] of [
 				[null, undefined],
@@ -3397,12 +3361,11 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					await expect
 						.poll(() => leader.$client.role() === 'leader' && follower.$client.role() === 'follower')
 						.toBe(true);
-					// Follower opens window first and owns key; its initialMeta save blocks on the per-key lock.
+					// EDGE_CASE: The follower opens first and owns the key; its initialMeta save blocks on the per-key lock.
 					wFollower = follower.items({ board: 'x1' }).window();
 					await expect.poll(() => wFollower!.status()).toBe('live');
 					await followerBlocked.promise;
 
-					// Leader opens the same window (taking ownership), refreshes to nextMeta, and disposes BEFORE follower's save releases.
 					wLeader = leader.items({ board: 'x1' }).window();
 					await expect.poll(() => wLeader!.status()).toBe('live');
 					setMeta(nextMeta);
@@ -3411,7 +3374,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					wLeader.dispose();
 					leader.$client.dispose();
 
-					// Release follower's blocked save: leader's causally newer nextMeta save MUST win!
+					// EDGE_CASE: The leader's nextMeta save is causally newer, so it must win over the follower's blocked initialMeta save.
 					followerRelease.resolve();
 					await expect
 						.poll(async () => {
@@ -3422,7 +3385,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					await new Promise((resolve) => setTimeout(resolve, 25));
 					expect((await store.load(savedKey))?.meta).toBe(nextMeta);
 
-					// Reopen from cache: must hydrate nextMeta (never rolled back to initialMeta).
 					reopened = connect(c, {
 						multiTab: false,
 						transport: httpSseTransport(base, {
@@ -3446,7 +3408,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// Scenario 3: unblocked ownership transfer after refresh (both null -> undefined and undefined -> null) never rolls persisted meta back.
 		for (const [initialMeta, nextMeta] of [
 			[null, undefined],
 			[undefined, null]
@@ -3487,12 +3448,11 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				await expect.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live').toBe(true);
 				await expect.poll(() => persistedMetas).toEqual([initialMeta]);
 
-				// Leader refreshes to nextMeta (persisting nextMeta while follower still holds stale initialMeta).
+				// EDGE_CASE: The follower still holds stale initialMeta when the leader persists nextMeta; the transfer must not roll back.
 				setMeta(nextMeta);
 				await wLeader.refresh();
 				await expect.poll(() => persistedMetas).toEqual([initialMeta, nextMeta]);
 
-				// Transfer ownership (close leader window, then dispose leader so follower becomes leader).
 				wLeader.dispose();
 				await new Promise((resolve) => setTimeout(resolve, 25));
 				expect((await store.load(savedKey))?.meta).toBe(nextMeta);
@@ -3503,7 +3463,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				await expect.poll(() => wFollower.status()).toBe('live');
 				await new Promise((resolve) => setTimeout(resolve, 35));
 
-				// Persisted metadata must remain nextMeta (never rolling back initialMeta -> nextMeta -> initialMeta).
 				expect((await store.load(savedKey))?.meta).toBe(nextMeta);
 				expect(persistedMetas).toEqual([initialMeta, nextMeta]);
 			} finally {
@@ -3593,13 +3552,13 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				try {
 					await saveStarted.promise;
 
-					// A starts a slow speculative refresh reading staleMeta (snapshotSeq = 2).
+					// EDGE_CASE: A's slow speculative refresh reads staleMeta at snapshotSeq 2, before B reads at snapshotSeq 3.
 					currentMeta = staleMeta;
 					delayCheck = true;
 					staleRefresh = wA.refresh();
 					await checkEntered.promise;
 
-					// B joins and reads initialMeta (snapshotSeq = 3), identical content to A's blocked initial write (1).
+					// EDGE_CASE: B reads initialMeta, identical content to A's blocked initial write, so B's save deduplicates.
 					currentMeta = initialMeta;
 					tabB = connect(c, {
 						tabId: 'tab-b',
@@ -3612,13 +3571,13 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					await expect.poll(() => wB!.status()).toBe('live');
 
 					if (closeWhileQueued) {
-						// Case (b): Close B WHILE B's deduplication is still queued behind A's blocked save!
+						// EDGE_CASE: B closes while its deduplication is still queued behind A's blocked save.
 						wB.dispose();
 						tabB.$client.dispose();
 						saveRelease.resolve();
 						await expect.poll(() => counted.writes()).toBe(1);
 					} else {
-						// Case (a): Release A's initial write (1); B deduplicates via touchSavedAt (0 extra saveAtomic writes), then B closes.
+						// EDGE_CASE: B deduplicates via touchSavedAt with 0 extra saveAtomic writes, then closes.
 						saveRelease.resolve();
 						await expect.poll(() => counted.writes()).toBe(1);
 						const keyBeforeClose = counted.keys()[0]!;
@@ -3631,19 +3590,26 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					}
 
 					const key = counted.keys()[0]!;
-					// Wait for B's touchSavedAt to durably bump storage savedAt past A's initial write (1 -> 3).
+					// EDGE_CASE: Wait until B's touchSavedAt durably bumps savedAt past A's initial write before releasing A's stale refresh.
 					await expect
 						.poll(async () => (await store.load(key))?.savedAt ?? 0)
 						.toBeGreaterThan(initialSavedAt);
 
-					// Release A's slow speculative refresh (2) — must be rejected by storage's durably touched savedAt (3)!
 					checkRelease.resolve();
 					await staleRefresh;
 
 					const wBarrierA = tabA.items({ board: 'barrier-a' }).window();
 					await expect.poll(() => wBarrierA.status()).toBe('live');
 					await expect
-						.poll(() => counted.keys().filter((k) => k !== key).length)
+						.poll(() => {
+							let count = 0;
+							for (const k of counted.keys()) {
+								if (k !== key) {
+									count++;
+								}
+							}
+							return count;
+						})
 						.toBeGreaterThanOrEqual(closeWhileQueued ? 1 : 2);
 					wBarrierA.dispose();
 
@@ -3747,7 +3713,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					const key = counted.keys()[0]!;
 					await expect.poll(async () => (await store.load(key))?.meta).toBeNull();
 
-					// Start h2 whose readForOpen captures the older record (or undefined) and pauses.
+					// EDGE_CASE: h2's readForOpen captures the older record (or undefined) and pauses before it resolves.
 					pauseNextRead = true;
 					h2 = app.items({ board: 'x1' }).window();
 					let h2SawStaleMeta = false;
@@ -3758,7 +3724,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					});
 					await readPaused.promise;
 
-					// Start slow older speculative refresh on h1 (stale null), then complete newer refresh on h3 (omitted).
+					// EDGE_CASE: The older speculative refresh on h1 (stale null) is still in flight when h3's newer omitted-meta refresh completes.
 					delayCheck = true;
 					const olderRefresh = h1.refresh();
 					await checkEntered.promise;
@@ -3769,14 +3735,12 @@ describe('Cache metadata, freshness, and deduplication', () => {
 					await h3.refresh();
 					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
 
-					// Release h2's delayed readForOpen (older record / undefined) — must neither hydrate stale meta nor clobber #persisted!
 					readRelease.resolve();
 					await expect.poll(() => h2!.status()).toBe('live');
 					stopH2();
 					expect(h2SawStaleMeta).toBe(false);
 					expect(h2.meta()).toBeUndefined();
 
-					// Now release older speculative refresh — must still be rejected!
 					checkRelease.resolve();
 					await olderRefresh;
 					const wBarrier = app.items({ board: 'barrier' }).window();
@@ -3801,7 +3765,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 	it('guards wider-sibling merges, removal+update advancement, in-flight load disposal, queued snapshot deltas, last-sibling delayed readForOpen, and touchSavedAt fallback', async () => {
 		const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
 
-		// 1) Wider sibling + narrow paginated window + out-of-range insert + update: must NOT persist checkpoint: 2 missing row '3'; reopen recovers [1, 2, 3].
+		// EDGE_CASE: Row 3 is outside the narrow window's range but inside the wider sibling's, so checkpoint 2 must not persist without it.
 		{
 			const db = new Map<string, { id: string; score: number; title: string }>([
 				['1', { id: '1', score: 1, title: 'one' }],
@@ -3885,7 +3849,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				wB.dispose();
 				tabB.$client.dispose();
 
-				// Commit row 3 (outside wNarrowA.range, inside wWide.range -> present in replica.rows!) then update row 1.
 				db.set('3', { id: '3', score: 3, title: 'three' });
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
 					emit.upsert(db.get('3')!);
@@ -3923,7 +3886,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// 2) Row removal (cp=1) + update (cp=2) after mismatched handoff (matching & non-matching pagination envelopes).
 		for (const matchingCoverage of [true, false]) {
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -4040,7 +4002,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// 3) Disposal during asynchronous cache.load() on delta cp=2: storage holds checkpoint: 2 before replay.
+		// EDGE_CASE: Storage must hold checkpoint 2 before replay, even when disposal happens during the asynchronous cache.load() for delta cp=2.
 		{
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -4113,7 +4075,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				});
 				await loadEntered.promise;
 
-				// Dispose while cache.load() for delta cp=2 is in flight!
 				h1.dispose();
 				app.$client.dispose();
 				loadRelease.resolve();
@@ -4131,7 +4092,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// 4) Newer captured snapshot queued behind blocked write + 2 deltas arriving before unblock.
+		// EDGE_CASE: h2's newer captured snapshot is queued behind a blocked write, and two deltas arrive before it unblocks.
 		{
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -4185,7 +4146,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				await expect.poll(() => counted.keys().length > 0).toBe(true);
 				const key = counted.keys()[0]!;
 
-				// Block a write from h1, then queue h2's newer captured snapshot behind it.
 				blockNextSave = true;
 				await h1.refresh();
 				await saveStarted.promise;
@@ -4194,7 +4154,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				await h2.refresh();
 				h2.dispose();
 
-				// Commit 2 deltas on h1 while h2's captured snapshot is still queued behind the blocked write.
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
 					emit.upsert({ id: '1', score: 1, title: 'v1' });
 				});
@@ -4221,7 +4180,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// 5) Delayed readForOpen() when last installed sibling closes BEFORE readForOpen() resolves, followed by a delta.
+		// EDGE_CASE: The last installed sibling closes before readForOpen() resolves, and a delta follows.
 		for (const multiTab of [false, true]) {
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -4302,7 +4261,6 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
 				const savedByH3 = (await store.load(key))?.savedAt ?? 0;
 
-				// Close ALL installed siblings BEFORE h2's readForOpen() resolves!
 				h1.dispose();
 				h3.dispose();
 				readRelease.resolve();
@@ -4333,7 +4291,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 			}
 		}
 
-		// 6) Single-tab custom adapter omitting touchSavedAt advances durable savedAt on identical-content dedup.
+		// EDGE_CASE: Single-tab custom adapter omitting touchSavedAt advances durable savedAt on identical-content dedup.
 		{
 			const items = collection('items', {
 				params: paramsCodec,
@@ -4384,7 +4342,7 @@ describe('Cache metadata, freshness, and deduplication', () => {
 				cache: counted.cache,
 				cacheSaveDebounceMs: 10
 			});
-			// Open h1 and h2 concurrently so both pass readForOpen on the empty cache; h1 persists S1 first, then h2 deduplicates S2 > S1 via fallback saveAtomic.
+			// EDGE_CASE: Both windows pass readForOpen on the empty cache; h2 then dedupes via fallback saveAtomic.
 			const h1 = app.items({ board: 'x1' }).window();
 			const h2 = app.items({ board: 'x1' }).window();
 			try {
@@ -4530,7 +4488,7 @@ describe('Snapshot sequence ordering', () => {
 			};
 		};
 
-		// Case 1: Delayed follower snapshot response arrives AFTER leader persisted newer metadata (both directions, in-memory + async bus).
+		// EDGE_CASE: The follower's snapshot response arrives after the leader persisted newer metadata (both directions, in-memory and async bus).
 		for (const asyncTransport of [false, true]) {
 			for (const [staleMeta, freshMeta] of [
 				[null, undefined],
@@ -4605,22 +4563,18 @@ describe('Snapshot sequence ordering', () => {
 					await expect.poll(() => wLeader.status() === 'live' && wFollower.status() === 'live').toBe(true);
 					await expect.poll(() => savedKey.length > 0).toBe(true);
 
-					// Follower starts an older snapshot reading staleMeta, delayed before returning.
 					delayFollowerSnap = true;
 					const delayedFollowerRefresh = wFollower.refresh();
 					await followerSnapStarted.promise;
 
-					// Server advances to freshMeta; leader refreshes and persists freshMeta FIRST.
 					currentMeta = freshMeta;
 					await wLeader.refresh();
 					await expect.poll(async () => (await store.load(savedKey))?.meta).toBe(freshMeta);
 
-					// Delayed follower snapshot (staleMeta) now finishes AFTER leader persisted freshMeta.
 					followerSnapRelease.resolve();
 					await delayedFollowerRefresh;
 					expect(wFollower.meta()).toBe(staleMeta);
 
-					// Transfer ownership (close leader window + dispose leader -> follower becomes leader): storage MUST keep freshMeta!
 					wLeader.dispose();
 					leader.$client.dispose();
 					await expect.poll(() => follower.$client.role()).toBe('leader');
@@ -4651,7 +4605,6 @@ describe('Snapshot sequence ordering', () => {
 			}
 		}
 
-		// Case 2: Identical-fingerprint refresh preserves newer freshness (null -> follower omitted -> leader null -> transfer keeps null).
 		for (const asyncTransport of [false, true]) {
 			let currentMeta: JsonValue | undefined = null;
 			const items = collection('items', {
@@ -4712,12 +4665,11 @@ describe('Snapshot sequence ordering', () => {
 				await expect.poll(async () => (savedKey ? (await store.load(savedKey))?.meta : 'unset')).toBeNull();
 				const initialSavedAt = (await store.load(savedKey))?.savedAt ?? 0;
 
-				// Follower refreshes to omitted metadata (older than leader's upcoming refresh back to null).
 				currentMeta = undefined;
 				await wFollower.refresh();
 				expect(wFollower.meta()).toBeUndefined();
 
-				// Leader refreshes BACK to null: identical content fingerprint, but MUST advance stored savedAt!
+				// EDGE_CASE: An identical content fingerprint still advances stored savedAt, so the later ownership transfer keeps null.
 				currentMeta = null;
 				await wLeader.refresh();
 				await expect
@@ -4725,7 +4677,6 @@ describe('Snapshot sequence ordering', () => {
 					.toBeGreaterThan(initialSavedAt);
 				expect((await store.load(savedKey))?.meta).toBeNull();
 
-				// Ownership transfers to follower (still holding stale omitted): storage MUST stay null!
 				wLeader.dispose();
 				leader.$client.dispose();
 				await expect.poll(() => follower.$client.role()).toBe('leader');
@@ -4752,7 +4703,6 @@ describe('Snapshot sequence ordering', () => {
 			}
 		}
 
-		// Case 3: Empty final extend() returning 0 additional rows, meta: null, and next: 'end' persists cleanly.
 		for (const multiTab of [false, true]) {
 			const items = collection('items', {
 				params: paramsCodec,
@@ -4823,7 +4773,6 @@ describe('Snapshot sequence ordering', () => {
 				await expect.poll(async () => (await store.load(savedKey))?.next).toBe('end');
 				expect((await store.load(savedKey))?.meta).toBeNull();
 
-				// Reopen from cache: must hydrate meta === null and hasMore() === false!
 				win.dispose();
 				app.$client.dispose();
 				reopened = connect(c, {
@@ -4852,7 +4801,6 @@ describe('Snapshot sequence ordering', () => {
 				? wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) })
 				: httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
 
-		// Part A: Slow check() (non-speculative & speculativeRead) + lens scopes() across Promise & Effect servers, SSE & WS.
 		for (const [driver, transportKind] of [
 			['promise', 'sse'],
 			['effect', 'ws']
@@ -5009,7 +4957,7 @@ describe('Snapshot sequence ordering', () => {
 					await expect.poll(() => counted.keys().find((k) => k.includes('items'))).toBeDefined();
 					const key = counted.keys().find((k) => k.includes('items'))!;
 
-					// Non-speculative: slow check() runs BEFORE cut(), so follower reads null(S1), leader reads omitted(S2 > S1).
+					// EDGE_CASE: Non-speculative: the slow check() runs before cut(), so the follower reads null (S1) and the leader reads omitted (S2 > S1).
 					// Speculative: cut() runs at read entry BEFORE slow check(), so leader reads null(S1), follower reads omitted(S2 > S1).
 					delayCheck = true;
 					const delayedLeader = wL.refresh();
@@ -5027,7 +4975,7 @@ describe('Snapshot sequence ordering', () => {
 					}
 					await expect.poll(async () => (await store.load(key))?.meta).toBeUndefined();
 
-					// Lens slow scopes() allocates snapshotSeq AFTER scopes() completes.
+					// EDGE_CASE: Lens slow scopes() allocates snapshotSeq after scopes() completes.
 					if (lL && lF) {
 						await expect.poll(() => lL.status() === 'live' && lF.status() === 'live').toBe(true);
 						await expect.poll(() => counted.keys().find((k) => k.includes('summary'))).toBeDefined();
@@ -5064,7 +5012,6 @@ describe('Snapshot sequence ordering', () => {
 			}
 		}
 
-		// Part B: Two handles on the same cache key in one client (multiTab false & true, blocked & unblocked, both metadata directions).
 		for (const multiTab of [false, true]) {
 			for (const blockedPredecessor of [false, true]) {
 				for (const [staleMeta, freshMeta] of [
@@ -5145,16 +5092,14 @@ describe('Snapshot sequence ordering', () => {
 							await blockSaveStarted.promise;
 						}
 
-						// h1 starts an older speculative read (staleMeta) whose check() finishes LAST.
+						// EDGE_CASE: h1's older speculative read (staleMeta) finishes its check() last.
 						delayCheck = true;
 						const staleRead = h1.refresh();
 						await checkEntered.promise;
 
-						// h2 reads freshMeta (higher snapshotSeq) and queues/persists it FIRST.
 						currentMeta = freshMeta;
 						await h2.refresh();
 
-						// h1's older response arrives last and MUST NOT discard or overwrite h2's freshMeta!
 						checkRelease.resolve();
 						await staleRead;
 						blockSaveRelease.resolve();
@@ -5190,7 +5135,6 @@ describe('Snapshot sequence ordering', () => {
 			}
 		}
 
-		// Part C: Hot-path serialization count — single-tab snapshot exports once (not twice) and cache hydration exports 0 times.
 		{
 			const exportSpy = vi.spyOn(ClientKernel.prototype, 'exportCacheRecord');
 			const { c, server } = makeSimpleServer();
@@ -5252,7 +5196,7 @@ describe('Snapshot sequence ordering', () => {
 		const metaCodec = defineCodec<JsonValue>({ decode: (input) => input, encode: (value) => value });
 		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
 		try {
-			// Part A: Independent ServerKernel instances sharing memoryLog & txLog keep nextSnapshotSeq strictly increasing under frozen Date.now without advancing log.head.
+			// EDGE_CASE: Date.now is frozen, so nextSnapshotSeq must keep increasing without advancing log.head.
 			const items = collection('items', {
 				params: paramsCodec,
 				item: rowCodec,
@@ -5272,7 +5216,6 @@ describe('Snapshot sequence ordering', () => {
 				expect(sharedLog.head(principal.tenantId)).toBe(0);
 			}
 
-			// Part B: End-to-end restart sharing exact journal & epoch under frozen clock persists final empty extend() AND accepts same-ms metadata refresh in both multiTab modes.
 			for (const multiTab of [false, true]) {
 				let page1Meta: JsonValue | undefined = undefined;
 				let endMeta: JsonValue | undefined = null;
@@ -5323,7 +5266,7 @@ describe('Snapshot sequence ordering', () => {
 					const seq1 = (await store.load(key))?.savedAt ?? 0;
 					expect(seq1).toBeGreaterThan(0);
 
-					// Restart with a fresh ServerKernel sharing the exact same journal & epoch at the EXACT same frozen Date.now()!
+					// EDGE_CASE: The restarted ServerKernel shares the same journal and epoch at the same frozen Date.now().
 					restartedServer = serve(c, handlers, { log, authenticate: () => principal });
 					activeServer = restartedServer;
 					server1.dispose();
@@ -5334,14 +5277,13 @@ describe('Snapshot sequence ordering', () => {
 					expect(afterExtend?.meta).toBeNull();
 					expect(afterExtend?.savedAt ?? 0).toBeGreaterThan(seq1);
 
-					// Same-ms metadata refresh after restart (null -> 'fresh') is also accepted and advances savedAt!
+					// EDGE_CASE: A same-ms metadata refresh after restart must still be accepted and advance savedAt.
 					page1Meta = 'fresh';
 					await win.refresh();
 					await expect.poll(async () => (await store.load(key))?.meta).toBe('fresh');
 					const afterRefresh = await store.load(key);
 					expect(afterRefresh?.savedAt ?? 0).toBeGreaterThan(afterExtend?.savedAt ?? 0);
 
-					// And a second empty extend() returns to next:'end', meta:null and persists cleanly for reopen!
 					endMeta = null;
 					await win.extend();
 					await expect.poll(async () => (await store.load(key))?.next).toBe('end');
@@ -5387,7 +5329,6 @@ describe('Snapshot sequence ordering', () => {
 			});
 			const c = contract({ items });
 
-			// Custom SyncLog omitting nextSnapshotSeq entirely.
 			const baseMem = memoryLog({ epoch: 'e-custom-log' });
 			const customSyncLog: SyncLog = {
 				_tier: 'memory',
@@ -5406,7 +5347,7 @@ describe('Snapshot sequence ordering', () => {
 				stats: () => baseMem.stats()
 			};
 
-			// Custom TxLogStorageAdapter omitting nextSnapshotSeq entirely, freshly wrapped in txLog(adapter) on each restart.
+			// EDGE_CASE: txLog(adapter) is re-wrapped on each restart; the adapter omits nextSnapshotSeq.
 			const baseTx = createMemoryTxLogAdapter({ epoch: 'e-custom-tx' });
 			const customTxAdapter: TxLogStorageAdapter = {
 				get epoch() {
@@ -5426,16 +5367,19 @@ describe('Snapshot sequence ordering', () => {
 				stats: () => baseTx.stats()
 			};
 
-			// Part A: Independently imported fresh ESM modules under frozen Date.now stay strictly monotonic with 0 head advance.
 			const freshUrl = (rel: string, tag: string) => new URL(`${rel}?fresh=${tag}`, import.meta.url).href;
-			const skMod1 = (await import(freshUrl('../../src/core/server-kernel.ts', 'fresh-mod-1'))) as {
-				ServerKernel: typeof ServerKernel;
-			};
-			const skMod2 = (await import(freshUrl('../../src/core/server-kernel.ts', 'fresh-mod-2'))) as {
-				ServerKernel: typeof ServerKernel;
-			};
-			const logMod1 = (await import(freshUrl('../../src/core/log.ts', 'fresh-mod-1'))) as { txLog: typeof txLog };
-			const logMod2 = (await import(freshUrl('../../src/core/log.ts', 'fresh-mod-2'))) as { txLog: typeof txLog };
+			const loadKernel = (tag: string) =>
+				// SAFETY: a dynamic import of a fresh query URL is typed any; it loads the same ServerKernel source.
+				import(freshUrl('../../src/core/server-kernel.ts', tag)) as Promise<{
+					ServerKernel: typeof ServerKernel;
+				}>;
+			const loadLog = (tag: string) =>
+				// SAFETY: a dynamic import of a fresh query URL is typed any; it loads the same txLog source.
+				import(freshUrl('../../src/core/log.ts', tag)) as Promise<{ txLog: typeof txLog }>;
+			const skMod1 = await loadKernel('fresh-mod-1');
+			const skMod2 = await loadKernel('fresh-mod-2');
+			const logMod1 = await loadLog('fresh-mod-1');
+			const logMod2 = await loadLog('fresh-mod-2');
 
 			const kLog1 = new skMod1.ServerKernel(c, customSyncLog);
 			const kLog2 = new skMod2.ServerKernel(c, customSyncLog);
@@ -5451,13 +5395,11 @@ describe('Snapshot sequence ordering', () => {
 			const sFrozen2 = kFrozen2.nextSnapshotSeq();
 			expect(sFrozen2).toBeGreaterThan(sFrozen1);
 
-			// Freezing customSyncLog & customTxAdapter AFTER first allocation must remain strictly monotonic across fresh ESM imports!
+			// EDGE_CASE: Freezing customSyncLog and customTxAdapter after the first allocation keeps the sequence strictly monotonic across fresh ESM imports.
 			const lateFrozenLog = { ...customSyncLog };
 			const lateFrozenTx = { ...customTxAdapter };
-			const skMod3 = (await import(freshUrl('../../src/core/server-kernel.ts', 'fresh-mod-3'))) as {
-				ServerKernel: typeof ServerKernel;
-			};
-			const logMod3 = (await import(freshUrl('../../src/core/log.ts', 'fresh-mod-3'))) as { txLog: typeof txLog };
+			const skMod3 = await loadKernel('fresh-mod-3');
+			const logMod3 = await loadLog('fresh-mod-3');
 			const sLateLog1 = new skMod1.ServerKernel(c, lateFrozenLog).nextSnapshotSeq();
 			const sLateTx1 = new skMod1.ServerKernel(c, logMod1.txLog(lateFrozenTx)).nextSnapshotSeq();
 			Object.freeze(lateFrozenLog);
@@ -5476,7 +5418,6 @@ describe('Snapshot sequence ordering', () => {
 			expect(sTx2).toBeGreaterThan(sTx1);
 			expect(customTxAdapter.head(principal.tenantId)).toBe(0);
 
-			// Part B: End-to-end serve() restart across both custom SyncLog and fresh txLog(customTxAdapter) in multiTab false & true.
 			for (const kind of ['customLog', 'customTx'] as const) {
 				for (const multiTab of [false, true]) {
 					let page1Meta: JsonValue | undefined = undefined;

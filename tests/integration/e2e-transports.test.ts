@@ -42,7 +42,7 @@ import {
 	PROTOCOL_VERSION,
 	syncError
 } from '../../src/shared/index.ts';
-import type { ClientWireFrame, ResFrame, SnapshotReqFrame, SubFrame, WelcomeFrame } from '../../src/shared/index.ts';
+import type { ClientWireFrame, ResFrame, SnapshotReqFrame, WelcomeFrame } from '../../src/shared/index.ts';
 
 const params = { board: 'main' };
 const principal = { tenantId: 'tenant', principalId: 'reader', actorId: 'reader', authSession: 'session' };
@@ -100,7 +100,10 @@ function gate() {
 }
 
 function database(initial: readonly Note[] = []) {
-	const rows = new Map(initial.map((item) => [item.id, item]));
+	const rows = new Map<string, Note>();
+	for (const item of initial) {
+		rows.set(item.id, item);
+	}
 	const headFor = (item: Note) => row('head-' + item.id, item.title);
 	const commits: string[] = [];
 	let includeHeads = true;
@@ -118,7 +121,12 @@ function database(initial: readonly Note[] = []) {
 				check,
 				async snapshot({ after, limit, signal }) {
 					await beforeRead(after, signal);
-					const eligible = Array.from(rows.values()).filter(({ id }) => after === undefined || id > after);
+					const eligible: Note[] = [];
+					for (const item of rows.values()) {
+						if (after === undefined || item.id > after) {
+							eligible.push(item);
+						}
+					}
 					eligible.sort((left, right) => left.id.localeCompare(right.id));
 					const items = eligible.slice(0, limit);
 					const last = items.at(-1)?.id;
@@ -520,7 +528,7 @@ describe.each(['httpSse', 'ws'] as const)('%s conformance', (kind) => {
 			for (const action of ['create', 'rename']) {
 				const attempts = wire.actions().filter((frame) => frame.action === action);
 				expect(attempts.map(({ attempt }) => attempt)).toEqual([1, 2]);
-				expect(new Set(attempts.map(({ mutationId }) => mutationId)).size).toBe(1);
+				expect(attempts.every(({ mutationId }) => mutationId === attempts[0]?.mutationId)).toBe(true);
 			}
 			expect(db.commits).toEqual(['create:unsafe', 'rename:retried']);
 		} finally {
@@ -754,7 +762,7 @@ describe('WebSocket read controls', () => {
 		const app = client(wire, { cache });
 		using _session = app.$client;
 		using window = app.notes(params).window({ limit: 8 });
-		await expect.poll(() => window.ids()).toEqual(items.slice(0, 8).map(({ id }) => id));
+		await expect.poll(() => window.ids()).toEqual(Array.from({ length: 8 }, (_, i) => items[i]!.id));
 		const chunks = wire.snapshotChunks();
 		expect(chunks.length).toBeGreaterThan(1);
 		expect(chunks.map(({ chunkId }) => chunkId)).toEqual(chunks.map((_, i) => i));
@@ -1531,10 +1539,13 @@ describe.each(['httpSse', 'ws'] as const)('%s shared connection', (kind) => {
 			[40, 40, 40, 100].map((count) => seed(count).map(({ id }) => id))
 		);
 		await expect.poll(() => windows[3]?.row('055')?.title).toBe('wide');
-		const payloads = wire.incoming
-			.slice(start)
-			.map((line) => parseWireLine(line))
-			.filter((line) => line.kind === 'coalesced');
+		const payloads = [];
+		for (const line of wire.incoming.slice(start)) {
+			const parsed = parseWireLine(line);
+			if (parsed.kind === 'coalesced') {
+				payloads.push(parsed);
+			}
+		}
 		expect(payloads.map((line) => line.targets.length).sort((a, b) => a - b)).toEqual([1, 1, 3, 3]);
 		writerSession.dispose();
 
@@ -1576,10 +1587,7 @@ describe.each(['httpSse', 'ws'] as const)('%s shared connection', (kind) => {
 				.toBe(true);
 			await expect.poll(() => server.stats().router.subscriptions).toBe(6);
 			expect(
-				wire.sent
-					.slice(before)
-					.filter((frame): frame is SubFrame => frame.t === 'sub')
-					.flatMap((frame) => frame.add ?? [])
+				wire.sent.flatMap((frame, i) => (i >= before && frame.t === 'sub' ? (frame.add ?? []) : []))
 			).toEqual(
 				expect.arrayContaining([
 					expect.objectContaining({ feed: 'notes' }),
@@ -1587,15 +1595,13 @@ describe.each(['httpSse', 'ws'] as const)('%s shared connection', (kind) => {
 				])
 			);
 			await expect
-				.poll(() =>
-					wire
-						.actions()
-						.slice(-2)
-						.map(({ attempt }) => attempt)
-				)
+				.poll(() => {
+					const actions = wire.actions();
+					return [actions.at(-2)?.attempt, actions.at(-1)?.attempt];
+				})
 				.toEqual([1, 2]);
 			const attempts = wire.actions().slice(-2);
-			expect(new Set(attempts.map(({ mutationId }) => mutationId)).size).toBe(1);
+			expect(attempts.every(({ mutationId }) => mutationId === attempts[0]?.mutationId)).toBe(true);
 			expect(await write).toEqual(row('000', 'handoff'));
 			expect(db.commits.filter((commit) => commit === 'rename:handoff')).toHaveLength(1);
 			expect(server.stats().router.connections).toBe(1);
@@ -1603,7 +1609,7 @@ describe.each(['httpSse', 'ws'] as const)('%s shared connection', (kind) => {
 			await follower.notes(params).act.rename(row('000', 'after'));
 			await expect
 				.poll(() =>
-					windows.filter((_, i) => group.apps[i] !== leader).map((window) => window.row('000')?.title)
+					windows.flatMap((window, i) => (group.apps[i] === leader ? [] : [window.row('000')?.title]))
 				)
 				.toEqual(['after', 'after', 'after']);
 		} finally {
@@ -2017,7 +2023,7 @@ it('maps plain non-2xx HTTP responses in httpSseTransport to typed SyncErrors pr
 			transport.snapshot({ t: 'req', reqId: `r-${entry.status}`, op: 'snapshot', feed: 'notes', params })
 		).rejects.toMatchObject({ _tag: entry.tag, status: entry.status, message: entry.message });
 	}
-	// 3xx redirect does not throw RangeError; non-2xx with ok:true frame is rejected.
+	// EDGE_CASE: 3xx redirect does not throw RangeError; non-2xx with ok:true frame is rejected.
 	const redirectTransport = httpSseTransport('http://sync.local/api/sync', {
 		fetch: async () => new Response('', { status: 302 })
 	});
@@ -2097,6 +2103,7 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 			}
 		)
 	);
+	// SAFETY: the in-process test server writes this JSON body, whose shape is declared here.
 	const controlBody = (await controlRes.json()) as {
 		ok: boolean;
 		frames: Array<{ t: string; results?: Array<{ subId: string; status: string }> }>;
@@ -2116,7 +2123,7 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 		}
 	}
 	expect(subResult.results?.[0]).toMatchObject({ subId: 's1', status: 'snapshot_required' });
-	// Fetching a fresh snapshot grants one attach at that cut without looping, while a later stale reconnect requires a new snapshot.
+	// EDGE_CASE: fetching a fresh snapshot grants one attach at that cut without looping, while a later stale reconnect requires a new snapshot.
 	const snapRes = await server.fetch(
 		new Request('http://sync.local/api/sync/settings', {
 			method: 'POST',
@@ -2130,6 +2137,7 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 			})
 		})
 	);
+	// SAFETY: the in-process test server writes this JSON body, whose shape is declared here.
 	const snapBody = (await snapRes.json()) as { ok: boolean; at: number; epoch: string };
 	expect(snapBody.ok).toBe(true);
 	const attachRes = await server.fetch(
@@ -2156,6 +2164,7 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 			}
 		)
 	);
+	// SAFETY: the in-process test server writes this JSON body, whose shape is declared here.
 	expect(((await attachRes.json()) as { ok: boolean }).ok).toBe(true);
 	let attachResult: { t: string; results?: Array<{ subId: string; gen: number; status: string }> } | undefined;
 	while (!attachResult) {
@@ -2274,6 +2283,7 @@ describe.each(['Promise', 'Effect'] as const)('%s server ergonomics', (driver) =
 				return { at: 0, items: [row('first')], bound: ['first'], next: 'page-2' };
 			}
 			if (target.board === 'null-cut') {
+				// SAFETY: deliberately invalid page: the 'null-cut' board checks that a null cut is rejected.
 				return { at: null as never, items: [] };
 			}
 			if (target.board === 'race') {
@@ -2552,8 +2562,7 @@ describe.each(['Promise', 'Effect'] as const)('%s server ergonomics', (driver) =
 					text()
 						.join('')
 						.split('\n')
-						.filter((line) => line.startsWith('data: '))
-						.map((line) => parseWireLine(line.slice(6)));
+						.flatMap((line) => (line.startsWith('data: ') ? [parseWireLine(line.slice(6))] : []));
 				return {
 					deltas: () =>
 						lines().flatMap((line) => (line.kind === 'coalesced' ? [decodeReplay(line.bodyJson)] : [])),
@@ -2574,12 +2583,7 @@ describe.each(['Promise', 'Effect'] as const)('%s server ergonomics', (driver) =
 				})
 			).toBe(1);
 			expect(await server.commit('settings', target, (emit) => emit.set('changed'))).toBe(2);
-			expect(
-				a
-					.deltas()
-					.flatMap(({ ops }) => ops)
-					.filter(({ op }) => op !== 'advance')
-			).toEqual([
+			expect(a.deltas().flatMap(({ ops }) => ops.filter(({ op }) => op !== 'advance'))).toEqual([
 				{ op: 'upsert', key: 'one', row: row('one'), sortKey: ['one'], rev: 1 },
 				{ op: 'append', key: 'one', field: 'title', textGen: 1, baseOffset: 3, chunk: ' more', rev: 2 },
 				{ op: 'remove', key: 'gone', rev: 3 },

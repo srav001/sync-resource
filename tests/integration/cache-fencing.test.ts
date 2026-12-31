@@ -90,7 +90,7 @@ describe('Scope revocation and eviction ordering', () => {
 	});
 
 	it('suspended follower enforces revocation on resume and re-registers after leader expiry', async () => {
-		// (a) Revocation while suspended must be enforced immediately on resume even when leader term is unchanged.
+		// EDGE_CASE: revocation while suspended must be enforced immediately on resume, even when the leader term is unchanged.
 		{
 			let allowBoardB = true;
 			const log = txLog();
@@ -162,7 +162,6 @@ describe('Scope revocation and eviction ordering', () => {
 			}
 		}
 
-		// (b) Follower suspended past leader expiry re-registers on resume with 1 active server sub and receives updates.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const bus = createMemoryMultiTabBus();
@@ -189,7 +188,6 @@ describe('Scope revocation and eviction ordering', () => {
 				await expect.poll(() => server.stats().router.subscriptions).toBe(2);
 
 				followerPage.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-				// Wait for leader to expire the silent suspended follower and drop its server subscription.
 				await expect.poll(() => server.stats().router.subscriptions).toBe(1);
 
 				followerPage.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
@@ -277,7 +275,7 @@ describe('Scope revocation and eviction ordering', () => {
 				hB = appB.items({ board: 'x1' }).window();
 				await expect.poll(() => hB!.status()).toBe('live');
 
-				// Delay Tab A's cache opening after reading the pre-revocation record & permit.
+				// EDGE_CASE: Tab A's cache opening is delayed after it reads the pre-revocation record and permit.
 				pauseRead = true;
 				hA = appA.items({ board: 'x1' }).window();
 				unsubA = hA.subscribeIds(() => {
@@ -285,7 +283,7 @@ describe('Scope revocation and eviction ordering', () => {
 				});
 				await readEntered.promise;
 
-				// Revoke scope while Tab B holds the active subscription; resume Tab A immediately (0ms) after storage eviction.
+				// EDGE_CASE: revoke scope while Tab B holds the active subscription; resume Tab A immediately (0ms) after storage eviction.
 				setAllow(false);
 				server.revokeScope(principal.principalId, makeScopeKey('items', { board: 'x1' }));
 				await revokedEvicted.promise;
@@ -301,7 +299,6 @@ describe('Scope revocation and eviction ordering', () => {
 				await expect.poll(async () => (await store.load(key))?.meta).toBe('after-revoke');
 				expect(saveResults.every(Boolean)).toBe(true);
 
-				// Subsequent delta also persists cleanly under the refreshed CachePermit.
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
 					emit.upsert({ id: '1', score: 1, title: 'after-delta' });
 				});
@@ -407,7 +404,7 @@ describe('Scope revocation and eviction ordering', () => {
 						});
 						await readEntered.promise;
 
-						// Dispose Tab B directly inside its revoked callback (logout pattern).
+						// EDGE_CASE: dispose Tab B inside its revoked callback (logout pattern).
 						unsubB = hB.subscribeIds(() => {
 							if (hB!.status() === 'revoked') {
 								hB!.dispose();
@@ -480,7 +477,7 @@ describe('Scope revocation and eviction ordering', () => {
 			const evictedGate = gate();
 			const trackedKeys = new Set<string>();
 
-			// Real local HTTP server forwarding to server.fetch() so two OS worker threads use real httpSseTransport.
+			// EDGE_CASE: a real local HTTP server forwards to server.fetch() so two OS worker threads use the real httpSseTransport.
 			const httpServer = http.createServer(async (req, res) => {
 				try {
 					const chunks: Buffer[] = [];
@@ -490,6 +487,7 @@ describe('Scope revocation and eviction ordering', () => {
 					const target = new URL(req.url ?? '/', 'http://127.0.0.1');
 					const init: RequestInit = {
 						method: req.method,
+						// SAFETY: Node stores request headers as strings, except set-cookie, which no request in this test sends.
 						headers: req.headers as Record<string, string>,
 						body:
 							req.method !== 'GET' && req.method !== 'HEAD' && chunks.length
@@ -578,6 +576,7 @@ describe('Scope revocation and eviction ordering', () => {
 							case 'readForOpen': {
 								const key = String(args[0]);
 								trackedKeys.add(key);
+								// SAFETY: the worker's cache proxy forwards the adapter's own positional arguments, so each args[n] has that parameter's type.
 								return store.readForOpen!(
 									key,
 									args[1] as Parameters<NonNullable<CacheAdapter['readForOpen']>>[1]
@@ -586,6 +585,7 @@ describe('Scope revocation and eviction ordering', () => {
 							case 'saveAtomic': {
 								const key = String(args[0]);
 								trackedKeys.add(key);
+								// SAFETY: the worker's cache proxy forwards the adapter's own positional arguments, so each args[n] has that parameter's type.
 								return store.saveAtomic(
 									key,
 									args[1] as CachedWindowRecord,
@@ -594,6 +594,7 @@ describe('Scope revocation and eviction ordering', () => {
 								);
 							}
 							case 'touchSavedAt':
+								// SAFETY: the worker's cache proxy forwards the adapter's own positional arguments, so each args[n] has that parameter's type.
 								return store.touchSavedAt!(
 									String(args[0]),
 									args[1] as Parameters<NonNullable<CacheAdapter['touchSavedAt']>>[1],
@@ -604,6 +605,7 @@ describe('Scope revocation and eviction ordering', () => {
 							case 'clearAll':
 								return store.clearAll();
 							case 'revokeScope': {
+								// SAFETY: the worker's cache proxy forwards the adapter's own positional arguments, so each args[n] has that parameter's type.
 								await store.revokeScope!(
 									args[0] as Parameters<NonNullable<CacheAdapter['revokeScope']>>[0]
 								);
@@ -776,11 +778,11 @@ describe('Scope revocation and eviction ordering', () => {
 				await seeded;
 				await expect
 					.poll(async () => {
-						const k = [...trackedKeys][0];
+						const k = trackedKeys.values().next().value;
 						return k ? (await store.load(k))?.meta : undefined;
 					})
 					.toBe('old');
-				const key = [...trackedKeys][0]!;
+				const key = trackedKeys.values().next().value!;
 
 				workerA = new Worker(workerCode, {
 					eval: true,
@@ -822,10 +824,8 @@ describe('Scope revocation and eviction ordering', () => {
 					}
 				});
 
-				// Wait until Worker A has read 'old' and blocked its thread on Atomics.wait.
 				await expect.poll(() => Atomics.load(sab, 0)).toBe(1);
 
-				// Revoke scope while Worker A's thread is blocked; wait until Worker B evicts storage and releases evictLock.
 				const scopeKey = makeScopeKey('items', { board: 'x1' });
 				setAllow(false);
 				server.revokeScope(principal.principalId, scopeKey);
@@ -837,7 +837,7 @@ describe('Scope revocation and eviction ordering', () => {
 					setMeta('new');
 					setAllow(true);
 				}
-				// Wake Worker A after eviction and lock release so it resumes on microtasks before queued BroadcastChannel delivery.
+				// EDGE_CASE: wake Worker A after eviction and lock release so it resumes on microtasks before queued BroadcastChannel delivery.
 				Atomics.store(sab, 1, 1);
 				Atomics.notify(sab, 1);
 
@@ -932,12 +932,12 @@ describe('Scope revocation and eviction ordering', () => {
 							const key = countedB.keys()[0]!;
 							await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 
-							// Hold Tab B's CacheWorkQueue open with an unrelated cache read so B's eviction acquires evictLock and waits.
+							// EDGE_CASE: hold Tab B's CacheWorkQueue open with an unrelated cache read so B's eviction acquires evictLock and waits.
 							pauseUnrelated = true;
 							hOther = appB.items({ board: 'other' }).window();
 							await unrelatedEntered.promise;
 
-							// Synchronous logout disposal on revocation.
+							// EDGE_CASE: dispose synchronously inside the revocation callback, as logout does.
 							const revokedB = gate();
 							const unsubB = hB.subscribeIds(() => {
 								if (hB.status() === 'revoked') {
@@ -952,7 +952,6 @@ describe('Scope revocation and eviction ordering', () => {
 							await revokedB.promise;
 							unsubB();
 
-							// Confirm B holds evictLock and storage still contains the pre-eviction record.
 							let evictLockFree = true;
 							await bus.locks.request(
 								`sync-resource:evict:${scopeKey}`,
@@ -970,7 +969,7 @@ describe('Scope revocation and eviction ordering', () => {
 							}
 							saveResults.length = 0;
 
-							// Late opener A arrives AFTER cache_evict was broadcast while evictLock is still held.
+							// EDGE_CASE: late opener A arrives after cache_evict is broadcast, while evictLock is still held.
 							if (!appA) {
 								appA = connect(c, {
 									tabId: 'tab-a',
@@ -988,7 +987,6 @@ describe('Scope revocation and eviction ordering', () => {
 							await new Promise((r) => setTimeout(r, 15));
 							expect(observedMetas).not.toContain('old');
 
-							// Release unrelated read so B completes eviction and releases evictLock.
 							unrelatedRelease.resolve();
 							if (!reauthorize) {
 								await expect.poll(() => hA!.status()).toBe('revoked');
@@ -1316,16 +1314,13 @@ describe('Delayed hydration and BFCache restoration', () => {
 						await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 						hSeed.dispose();
 
-						// 1) Tab A begins opening and pauses after reading 'old'.
 						pauseRead = true;
 						hA = appA.items({ board: 'x1' }).window();
 						await readEntered.promise;
 
-						// 2) Suspend Tab A via persisted pagehide (BFCache).
 						targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 						await expect.poll(() => appA.$client.isConnected()).toBe(false);
 
-						// 3) While Tab A is suspended, Tab B refreshes old -> new (and optionally closes).
 						setMeta('new');
 						await hB.refresh();
 						await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
@@ -1334,7 +1329,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 							appB.$client.dispose();
 						}
 
-						// 4) Resume Tab A via persisted pageshow and release its pre-suspend read.
 						targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
 						readRelease.resolve();
 
@@ -1415,7 +1409,7 @@ describe('Delayed hydration and BFCache restoration', () => {
 					let hB: ReturnType<ReturnType<typeof appB.items>['window']> | undefined;
 					try {
 						if (initialSource === 'hydrated') {
-							// Seed cache first so Tab A hydrates from cache on initial open.
+							// EDGE_CASE: seed the cache first so Tab A hydrates from it on its initial open.
 							const seeder = connect(c, {
 								tabId: 'seeder',
 								multiTab: false,
@@ -1437,28 +1431,23 @@ describe('Delayed hydration and BFCache restoration', () => {
 						const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
 						await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 
-						// 1) Suspend already-mounted Tab A via persisted pagehide (BFCache).
 						targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 						await expect.poll(() => appA.$client.isConnected()).toBe(false);
 
-						// 2) While Tab A is suspended, Tab B revokes scope and evicts storage (invalidating Tab A's permit).
 						setAllow(false);
 						server.revokeScope(principal.principalId, makeScopeKey('items', { board: 'x1' }));
 						await expect.poll(async () => await store.load(key)).toBeUndefined();
 
-						// 3) Reauthorize with new metadata and close Tab B.
 						setMeta('new');
 						setAllow(true);
 						hB.dispose();
 						appB.$client.dispose();
 						saveResults.length = 0;
 
-						// 4) Restore Tab A via persisted pageshow -> revalidates window and renews permit.
 						targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
 						await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
 						await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
 
-						// 5) Explicit refresh and authoritative delta both persist with renewed permit.
 						await hA.refresh();
 						await server.commit(
 							'items',
@@ -1577,11 +1566,10 @@ describe('Delayed hydration and BFCache restoration', () => {
 							const key = (countedA.keys()[0] ?? countedB.keys()[0])!;
 							await expect.poll(async () => (await store.load(key))?.meta).toBe('old');
 
-							// 1) Suspend mounted Tab A via persisted pagehide.
 							targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 							await expect.poll(() => appA.$client.isConnected()).toBe(false);
 
-							// 2) Hold B's eviction on evictLock behind an unrelated read.
+							// EDGE_CASE: hold B's eviction on evictLock behind an unrelated read.
 							pauseUnrelated = true;
 							hOther = appB.items({ board: 'other' }).window();
 							await unrelatedEntered.promise;
@@ -1610,11 +1598,10 @@ describe('Delayed hydration and BFCache restoration', () => {
 							setAllow(true);
 							saveResults.length = 0;
 
-							// 3) Resume Tab A BEFORE B's eviction finishes.
+							// EDGE_CASE: resume Tab A BEFORE B's eviction finishes.
 							targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
 							await expect.poll(() => hA!.status()).toBe('repairing');
 
-							// 4) Release B's unrelated read so eviction completes, then refresh & commit delta on A.
 							unrelatedRelease.resolve();
 							await expect.poll(() => hA!.status() === 'live' && hA!.meta() === 'new').toBe(true);
 							await expect.poll(async () => (await store.load(key))?.meta).toBe('new');
@@ -1649,7 +1636,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 	}, 45_000);
 
 	it('reauthorized non-hydrating openers and BFCache-resumed tabs preserve cache accessGen after another tab repopulates storage', async () => {
-		// Minimal load-only CacheAdapter enforcing monotonic accessGen without readForOpen.
 		const createLoadOnlyCache = (): CacheAdapter => {
 			const records = new Map<string, CachedWindowRecord>();
 			return {
@@ -1686,8 +1672,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 			};
 		};
 
-		// Sequence A: Revoke + evict -> reauth -> B populates at accessGen 1 -> B refreshes & disposes in-flight ->
-		// A opens with unmodified memory cache (or load-only adapter) -> A refreshes & receives 2 deltas -> reopen sees 'from-A' at checkpoint 2.
 		for (const adapterKind of ['memory', 'load-only'] as const) {
 			const { c, server, setMeta, setAllow } = makeMetaServer('initial');
 			const store = adapterKind === 'memory' ? memoryCacheAdapter() : createLoadOnlyCache();
@@ -1696,7 +1680,7 @@ describe('Delayed hydration and BFCache restoration', () => {
 			const makeTransport = () =>
 				httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
 
-			// 1) Seed, revoke, and complete eviction (creating accessGen 1 tombstone).
+			// EDGE_CASE: seed, revoke and complete eviction; this leaves an accessGen 1 tombstone.
 			const countedSeed = countingCache(store);
 			const seeder = connect(c, {
 				tabId: 'seeder',
@@ -1726,8 +1710,8 @@ describe('Delayed hydration and BFCache restoration', () => {
 				await expect.poll(async () => await store.load(key)).toBeUndefined();
 				hs.dispose();
 				if (adapterKind === 'load-only') {
-					// Load-only adapters have no tombstone readForOpen, so let the revoked seeder
-					// repopulate storage at its kernel's incremented accessGen (1) before closing.
+					// EDGE_CASE: load-only adapters have no tombstone readForOpen, so the revoked seeder
+					// repopulates storage at its kernel's incremented accessGen (1) before closing.
 					await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
 					setMeta('from-B-0');
 					setAllow(true);
@@ -1743,7 +1727,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 				await bus.locks.request(channel, {}, async () => {});
 				await bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, async () => {});
 
-				// 2) Reauthorize and let B populate storage at accessGen 1.
 				setMeta('from-B-0');
 				setAllow(true);
 				let pauseSaveB = false;
@@ -1771,7 +1754,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 				await expect.poll(async () => (await store.load(key))?.meta).toBe('from-B-0');
 				expect((await store.load(key))?.accessGen).toBeGreaterThanOrEqual(1);
 
-				// 3) B refreshes to 'from-B' and disposes while saveAtomic is still in flight.
 				pauseSaveB = true;
 				setMeta('from-B');
 				await hB.refresh();
@@ -1780,7 +1762,7 @@ describe('Delayed hydration and BFCache restoration', () => {
 				appB.$client.dispose();
 				await bus.locks.request(channel, {}, async () => {});
 
-				// 4) A opens with unmodified memory cache (or load-only adapter) while B's saveAtomic holds cacheLock.
+				// EDGE_CASE: A opens while B's saveAtomic holds cacheLock, with an unmodified memory cache (or load-only adapter).
 				appA = connect(c, {
 					tabId: 'tab-a',
 					multiTab: { channelName: channel, port: bus.createTabPort('tab-a'), locks: bus.locks },
@@ -1793,7 +1775,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 				saveRelease.resolve();
 				await expect.poll(() => hA!.status()).toBe('live');
 
-				// 5) A refreshes to 'from-A' and receives two authoritative deltas.
 				setMeta('from-A');
 				await hA.refresh();
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
@@ -1810,7 +1791,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 					})
 					.toBe(true);
 
-				// 6) Close A and reopen; reopened window must hydrate 'from-A' and latest row.
 				hA.dispose();
 				appA.$client.dispose();
 				await bus.locks.request(channel, {}, async () => {});
@@ -1840,7 +1820,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 			}
 		}
 
-		// Sequence B: BFCache restoration after another tab revokes and repopulates storage at accessGen 1.
 		for (const adapterKind of ['memory', 'load-only'] as const) {
 			const { c, server, setMeta, setAllow } = makeMetaServer('before-hide');
 			const store = adapterKind === 'memory' ? memoryCacheAdapter() : createLoadOnlyCache();
@@ -1880,11 +1859,9 @@ describe('Delayed hydration and BFCache restoration', () => {
 				const key = countedB.keys()[0]!;
 				await expect.poll(async () => (await store.load(key))?.meta).toBe('before-hide');
 
-				// 1) Suspend Tab A via persisted pagehide.
 				targetA.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 				await expect.poll(() => appA.$client.isConnected()).toBe(false);
 
-				// 2) Tab B revokes access and evicts storage, then closes.
 				const scopeKey = makeScopeKey('items', { board: 'x1' });
 				setAllow(false);
 				server.revokeScope(principal.principalId, scopeKey);
@@ -1906,7 +1883,7 @@ describe('Delayed hydration and BFCache restoration', () => {
 					appB.$client.dispose();
 					await bus.locks.request(channel, {}, async () => {});
 
-					// 3) Reauthorized Tab C repopulates storage at accessGen 1 (replacing tombstone), then closes.
+					// EDGE_CASE: reauthorized Tab C repopulates storage at accessGen 1, replacing the tombstone.
 					setMeta('from-C');
 					setAllow(true);
 					appC = connect(c, {
@@ -1925,7 +1902,6 @@ describe('Delayed hydration and BFCache restoration', () => {
 					await bus.locks.request(channel, {}, async () => {});
 				}
 
-				// 4) Tab A returns from BFCache, refreshes to 'from-A', and receives an authoritative delta.
 				setMeta('from-A');
 				targetA.dispatchEvent(new TestPageTransitionEvent('pageshow', true));
 				await expect.poll(() => hA.status() === 'live' && hA.meta() === 'from-A').toBe(true);
@@ -1955,7 +1931,7 @@ describe('Delayed hydration and BFCache restoration', () => {
 
 describe('Lock adapter compatibility', () => {
 	it('exclusive-only 3.3.0 LockAdapter opens concurrent cached windows cleanly with 1 read each and zero livelock', async () => {
-		// Unmodified 3.3.0-style exclusive-only LockAdapter (ignores any optional mode property).
+		// EDGE_CASE: unmodified 3.3.0-style exclusive-only LockAdapter (ignores any optional mode property).
 		const createLegacyExclusiveLocks = (): LockAdapter => {
 			const held = new Map<string, () => void>();
 			const queues = new Map<string, (() => void)[]>();
@@ -2011,7 +1987,6 @@ describe('Lock adapter compatibility', () => {
 		const bus = createMemoryMultiTabBus();
 		const makeTransport = () => httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) });
 
-		// Seed cache first.
 		const seederCount = countingCache(store);
 		const seeder = connect(c, {
 			tabId: 'seeder',
@@ -2056,7 +2031,6 @@ describe('Lock adapter compatibility', () => {
 			cacheSaveDebounceMs: 10
 		});
 
-		// Open two identical windows concurrently on one client AND a third concurrently on a second tab.
 		const hA1 = appA.items({ board: 'x1' }).window();
 		const hA2 = appA.items({ board: 'x1' }).window();
 		const windowB = appB.items({ board: 'x1' }).window();
@@ -2086,7 +2060,6 @@ describe('Lock adapter compatibility', () => {
 
 describe('Teardown announcements on pagehide', () => {
 	it('persisted pagehide emits a single teardown cache_saved broadcast with zero duplicates in multi-tab and flushes once in standalone', async () => {
-		// Part A: Multi-tab persisted pagehide emits 1 teardown cache_saved (never 2 identical) and zero duplicates.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const store = memoryCacheAdapter();
@@ -2132,11 +2105,11 @@ describe('Teardown announcements on pagehide', () => {
 				savedAts.length = 0;
 
 				target.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
-				// Exactly 1 teardown notification synchronously (role-change alone, not doubled by #pageHide).
+				// EDGE_CASE: exactly 1 teardown notification synchronously; the role change alone emits it and #pageHide must not double it.
 				expect(savedAts.length).toBe(1);
 				await expect.poll(() => counted.writes()).toBe(2);
 				await new Promise((r) => setTimeout(r, 20));
-				// Total cache_saved broadcasts across pagehide + storage completion must remain 1.
+				// EDGE_CASE: the total across pagehide and storage completion must stay 1, so it is checked after a short wait.
 				expect(savedAts.length).toBe(1);
 			} finally {
 				h.dispose();
@@ -2145,7 +2118,6 @@ describe('Teardown announcements on pagehide', () => {
 			}
 		}
 
-		// Part B: Standalone persisted pagehide flushes pending debounced save once.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const store = memoryCacheAdapter();
@@ -2309,7 +2281,11 @@ describe('Cache permits before subscription and explicit reads', () => {
 						sendControl(frames) {
 							for (const frame of frames) {
 								if (frame.t === 'sub') {
-									activity.adds += frame.add?.filter((add) => add.subId === 'tab-a.1').length ?? 0;
+									for (const add of frame.add ?? []) {
+										if (add.subId === 'tab-a.1') {
+											activity.adds++;
+										}
+									}
 								}
 							}
 							return connection.sendControl(frames);
@@ -2690,7 +2666,7 @@ describe('Cache permits before subscription and explicit reads', () => {
 					}
 					const frame = decodeServer(line);
 					if (frame.t === 'welcome') {
-						welcome.promise.then(deliver);
+						void welcome.promise.then(deliver);
 					} else {
 						deliver();
 						if (frame.t === 'subResult' && frame.results.some((r) => r.status === 'snapshot_required')) {

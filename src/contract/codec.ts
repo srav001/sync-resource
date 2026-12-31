@@ -37,6 +37,7 @@ export function defineCodec<W extends JsonValue, T = W>(spec: {
 	readonly decode: (wire: W) => T | Promise<T>;
 	readonly encode: (value: T) => W | Promise<W>;
 }): CustomCodec<W, T> {
+	// SAFETY: The literal supplies decode, encode and the 'custom' tag; the cast supplies the type-only members of EffectSchemaLike.
 	return { decode: spec.decode, encode: spec.encode, _codec: 'custom' } as CustomCodec<W, T>;
 }
 
@@ -103,10 +104,11 @@ function validatedValue(result: StandardSchemaResult<JsonValue>): JsonValue {
 			return result.value;
 		}
 		if (Array.isArray(issues) && issues.every(isIssue)) {
-			throw syncError(
-				'Validation',
-				issues.map((issue) => issue.message).join('; ') || 'Schema validation failed'
-			);
+			let message = issues[0]?.message ?? '';
+			for (let i = 1; i < issues.length; i++) {
+				message += `; ${issues[i]!.message}`;
+			}
+			throw syncError('Validation', message || 'Schema validation failed');
 		}
 	}
 	throw syncError('Validation', 'Invalid Standard Schema result');
@@ -121,6 +123,7 @@ function isAsyncResult(
 export const standardCodecAdapter: CodecAdapter = {
 	compile<S>(schema: S): RuntimeCodec<Wire<S>, Val<S>> {
 		if (isCustomCodec(schema)) {
+			// SAFETY: isCustomCodec narrowed schema to a CustomCodec, so its decode and encode are this S's codec functions.
 			return { decode: schema.decode, encode: schema.encode } as RuntimeCodec<Wire<S>, Val<S>>;
 		}
 		if (isStandardSchema(schema)) {
@@ -151,6 +154,7 @@ export const standardCodecAdapter: CodecAdapter = {
 					});
 				}
 			};
+			// SAFETY: codec validates with schema's Standard Schema, so wire values are JSON and decoded values are S's output.
 			return codec as RuntimeCodec<Wire<S>, Val<S>>;
 		}
 		throw syncError(

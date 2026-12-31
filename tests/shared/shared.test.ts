@@ -166,7 +166,10 @@ describe('errors and results', () => {
 
 	it('maps all tags to their public wire defaults', () => {
 		const isKnownTag = (tag: string): tag is SyncErrorTag => Object.hasOwn(defaults, tag);
-		for (const tag of Object.keys(defaults).filter(isKnownTag)) {
+		for (const tag of Object.keys(defaults)) {
+			if (!isKnownTag(tag)) {
+				continue;
+			}
 			const [status, retryable] = defaults[tag];
 			expect(syncErrorStatus(tag)).toBe(status);
 			expect(syncErrorDefaultRetryable(tag)).toBe(retryable);
@@ -396,7 +399,11 @@ function expectProtocolFailure(result: SyncResult<unknown>, message = 'Invalid w
 }
 
 function invalidVariants<T extends object>(frame: T, fields: { [K in keyof T]?: unknown }): object[] {
-	return Object.entries(fields).map(([key, value]) => ({ ...frame, [key]: value }));
+	const variants: object[] = [];
+	for (const [key, value] of Object.entries(fields)) {
+		variants.push({ ...frame, [key]: value });
+	}
+	return variants;
 }
 
 describe('wire protocol', () => {
@@ -471,7 +478,7 @@ describe('wire protocol', () => {
 
 	it('round-trips every server frame, delta operation and reset reason', () => {
 		const isResetReason = (reason: string): reason is ResetReason => Object.hasOwn(resetReasons, reason);
-		const frames = [
+		const frames: ServerWireFrame[] = [
 			welcome,
 			{
 				t: 'subResult',
@@ -485,13 +492,14 @@ describe('wire protocol', () => {
 			{ ...res, ok: false, error: wireError, actionError: { reason: 'unknown' }, outcomeUnknown: true },
 			{ t: 'delta', ...target, ...delta },
 			{ t: 'event', ...target, eventId: 'ev', payload: null },
-			{ t: 'revoked', ...target, scope: 'notes', reason: 'access changed' },
-			...Object.keys(resetReasons)
-				.filter(isResetReason)
-				.map((reason) => ({ t: 'reset' as const, ...target, reason })),
-			{ t: 'ping', ts: 1 },
-			{ t: 'pong', ts: 1 }
-		] satisfies ServerWireFrame[];
+			{ t: 'revoked', ...target, scope: 'notes', reason: 'access changed' }
+		];
+		for (const reason of Object.keys(resetReasons)) {
+			if (isResetReason(reason)) {
+				frames.push({ t: 'reset', ...target, reason });
+			}
+		}
+		frames.push({ t: 'ping', ts: 1 }, { t: 'pong', ts: 1 });
 		for (const frame of frames) {
 			expect(decodeServerFrame(encodeWireFrame(frame))).toStrictEqual(ok(frame));
 		}
@@ -540,7 +548,22 @@ describe('wire protocol', () => {
 	});
 
 	it('rejects malformed client fields in otherwise valid frames', () => {
-		const frames = [
+		const subAdds: unknown[] = [
+			null,
+			...invalidVariants(subAdd, {
+				subId: null,
+				feed: 1,
+				params: undefined,
+				at: '',
+				epoch: 1,
+				window: null,
+				attachedRefs: { tags: [1] }
+			}),
+			{ ...subAdd, window: { limit: '1' } },
+			{ ...subAdd, window: { after: 1 } },
+			{ ...subAdd, attachedRefs: [] }
+		];
+		const frames: unknown[] = [
 			null,
 			{ t: 'welcome' },
 			...invalidVariants(hello, {
@@ -553,21 +576,6 @@ describe('wire protocol', () => {
 			}),
 			{ t: 'sub', add: {} },
 			{ t: 'sub', remove: [{ ...target, gen: '2' }] },
-			...[
-				null,
-				...invalidVariants(subAdd, {
-					subId: null,
-					feed: 1,
-					params: undefined,
-					at: '',
-					epoch: 1,
-					window: null,
-					attachedRefs: { tags: [1] }
-				}),
-				{ ...subAdd, window: { limit: '1' } },
-				{ ...subAdd, window: { after: 1 } },
-				{ ...subAdd, attachedRefs: [] }
-			].map((entry) => ({ t: 'sub', add: [entry] })),
 			...invalidVariants(snapshot, {
 				reqId: null,
 				feed: null,
@@ -589,6 +597,9 @@ describe('wire protocol', () => {
 			{ t: 'credit', items: [{ add: 1 }] },
 			{ t: 'pong', ts: '' }
 		];
+		for (const entry of subAdds) {
+			frames.push({ t: 'sub', add: [entry] });
+		}
 		for (const frame of frames) {
 			expectProtocolFailure(decodeClientFrame(JSON.stringify(frame)));
 		}
@@ -598,7 +609,15 @@ describe('wire protocol', () => {
 	});
 
 	it('rejects malformed server fields in otherwise valid frames', () => {
-		const frames = [
+		const subResults: unknown[] = [
+			null,
+			{ status: 'resumed' },
+			...invalidVariants(
+				{ ...target, status: 'resumed', epoch: 'e', at: 1, error: wireError },
+				{ status: 'x', epoch: 1, at: '', error: {} }
+			)
+		];
+		const frames: unknown[] = [
 			[],
 			{ t: 'hello' },
 			...invalidVariants(welcome, {
@@ -611,14 +630,6 @@ describe('wire protocol', () => {
 				defaultCredit: '',
 				heartbeatMs: ''
 			}),
-			...[
-				null,
-				{ status: 'resumed' },
-				...invalidVariants(
-					{ ...target, status: 'resumed', epoch: 'e', at: 1, error: wireError },
-					{ status: 'x', epoch: 1, at: '', error: {} }
-				)
-			].map((entry) => ({ t: 'subResult', results: [entry] })),
 			...invalidVariants(
 				{ ...res, ok: true, data: null, epoch: 'e', chunkId: 1, done: true },
 				{
@@ -648,6 +659,9 @@ describe('wire protocol', () => {
 			),
 			{ t: 'ping', ts: '' }
 		];
+		for (const entry of subResults) {
+			frames.push({ t: 'subResult', results: [entry] });
+		}
 		for (const frame of frames) {
 			expectProtocolFailure(decodeServerFrame(JSON.stringify(frame)));
 		}
@@ -659,7 +673,7 @@ describe('wire protocol', () => {
 	});
 
 	it('rejects invalid fields in delta bodies and each operation', () => {
-		const invalidOps = [
+		const invalidOps: unknown[] = [
 			null,
 			{ op: 'unknown', key: 'a', rev: 1 },
 			...invalidVariants(ops[0], { key: 1, rev: '', row: undefined, sortKey: [{}], sourceScope: 1 }),
@@ -671,7 +685,7 @@ describe('wire protocol', () => {
 			...invalidVariants(ops[4], { kind: 1 }),
 			...invalidVariants(ops[5], { through: '' })
 		];
-		for (const body of [
+		const bodies: unknown[] = [
 			null,
 			...invalidVariants(delta, {
 				epoch: 1,
@@ -679,9 +693,12 @@ describe('wire protocol', () => {
 				throughInclusive: '',
 				ops: {},
 				includedMutations: [1]
-			}),
-			...invalidOps.map((op) => ({ ...delta, ops: [op] }))
-		]) {
+			})
+		];
+		for (const op of invalidOps) {
+			bodies.push({ ...delta, ops: [op] });
+		}
+		for (const body of bodies) {
 			expectProtocolFailure(decodeDeltaBody(JSON.stringify(body)));
 		}
 	});

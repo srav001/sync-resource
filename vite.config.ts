@@ -1,5 +1,7 @@
 import { defineConfig } from 'vite-plus';
 
+const IGNORE_PATTERNS = ['dist/**', 'tmp/**', '.tmp/**', '.github/**', 'tools/oxlint/**'];
+
 export default defineConfig({
 	pack: {
 		entry: {
@@ -17,9 +19,6 @@ export default defineConfig({
 		dts: true,
 		sourcemap: true
 	},
-	staged: {
-		'*': 'vp check --fix'
-	},
 	fmt: {
 		semi: true,
 		tabWidth: 4,
@@ -28,20 +27,23 @@ export default defineConfig({
 		singleQuote: true,
 		bracketSameLine: true,
 		trailingComma: 'none',
-		ignorePatterns: ['.tmp', 'dist', '.github/**', 'tools/oxlint/**'],
+		ignorePatterns: IGNORE_PATTERNS,
 		sortPackageJson: false,
 		sortImports: {}
 	},
 	lint: {
+		plugins: ['eslint', 'oxc', 'typescript', 'unicorn'],
+		categories: { correctness: 'error' },
 		jsPlugins: [
 			{ name: 'anti-slop', specifier: './tools/oxlint/index.ts' },
-			{ name: 'anti-slop-effect', specifier: './tools/oxlint/effect.ts' }
+			{ name: 'anti-slop-effect', specifier: './tools/oxlint/effect.ts' },
+			{ name: 'code-rules', specifier: './tools/oxlint/code-rules.ts' }
 		],
 		options: {
 			typeAware: true,
 			typeCheck: true
 		},
-		ignorePatterns: ['dist/**', '.github/**', 'tools/oxlint/**'],
+		ignorePatterns: IGNORE_PATTERNS,
 		overrides: [
 			{
 				files: ['src/**'],
@@ -51,8 +53,6 @@ export default defineConfig({
 					'anti-slop/no-known-value-widening': 'off',
 					'anti-slop/no-module-mocking': 'error',
 					'anti-slop/no-object-parameters': 'error',
-					'anti-slop/no-reflect-apply': 'error',
-					'anti-slop/no-reflect-get': 'error',
 					'anti-slop/no-runtime-typeof': ['error', { allowInTypeGuards: true }],
 					'anti-slop/no-shape-in-symbol-names': 'error',
 					'anti-slop/no-unknown-parameters': 'error',
@@ -60,17 +60,29 @@ export default defineConfig({
 					'anti-slop/no-unknown-type-aliases': 'error',
 					'anti-slop/no-unsafe-dictionary-type': 'error',
 					'anti-slop/no-widen-then-assert': 'error',
-					'anti-slop/require-safety-comment-for-type-assertion': 'off',
-					'anti-slop-effect/no-service-constructor-imports': 'error'
+					'anti-slop-effect/no-service-constructor-imports': 'error',
+					'anti-slop-effect/no-unowned-fork': 'error'
 				}
 			}
 		],
 		rules: {
+			'code-rules/comment-prefixes': 'error',
+			'code-rules/no-array-copy-chains': 'error',
+			'no-restricted-properties': [
+				'error',
+				{
+					object: 'Reflect',
+					property: 'get',
+					message: 'Use typed property access on a parsed domain type.'
+				},
+				{ object: 'Reflect', property: 'apply', message: 'Call the typed function directly.' }
+			],
+			'oxc/no-accumulating-spread': 'error',
 			'oxc/no-barrel-file': 'error',
+			'oxc/no-map-spread': 'error',
 			'no-unassigned-vars': 'off',
 			'unicorn/no-new-array': 'off',
 			'typescript/no-explicit-any': 'error',
-			'typescript/no-floating-promises': 'off',
 			'eslint/curly': 'error'
 		}
 	},

@@ -353,6 +353,7 @@ export class ClientKernel {
 		};
 		const window = events ? createWindow(identity) : this.replica.openWindow(identity);
 		window.status = 'loading';
+		// SAFETY: Without spec.config the replica calls a collection's sort and match on stored wire rows, so this fallback assumes they accept the wire shape.
 		window.config = spec.config ?? (feed?._kind === 'collection' ? (feed as ReplicaFeedConfig) : undefined);
 		this.#subscriptions.set(subId, {
 			window,
@@ -392,9 +393,13 @@ export class ClientKernel {
 	}
 
 	manifest(): readonly SubAddSpec[] {
-		return [...this.#subscriptions.values()]
-			.filter((sub) => !sub.held && sub.window.status !== 'revoked')
-			.map((sub) => this.#manifestEntry(sub));
+		const entries: SubAddSpec[] = [];
+		for (const sub of this.#subscriptions.values()) {
+			if (!sub.held && sub.window.status !== 'revoked') {
+				entries.push(this.#manifestEntry(sub));
+			}
+		}
+		return entries;
 	}
 
 	nextRequestId(): string {
@@ -424,7 +429,14 @@ export class ClientKernel {
 
 	enqueueMutation(spec: MutationSpec): PendingMutation {
 		const replica = this.replica.getOrCreateReplica(spec.feedName, spec.scopeKey, spec.isValue);
-		if (replica.windows.size && [...replica.windows.values()].every((window) => window.status === 'revoked')) {
+		let revoked = replica.windows.size > 0;
+		for (const window of replica.windows.values()) {
+			if (window.status !== 'revoked') {
+				revoked = false;
+				break;
+			}
+		}
+		if (revoked) {
 			throw syncError('Revoked', 'Scope access revoked.');
 		}
 		try {
@@ -777,18 +789,22 @@ export class ClientKernel {
 			}
 			items.push({ ...row, key });
 		}
-		const attached = Object.fromEntries(
-			Object.entries(cached.attached ?? {}).map(([kind, rows]) => [
-				kind,
-				Object.entries(rows).map(([key, row]) => ({ ...row, key }))
-			])
-		);
+		const attached: Record<string, RowRecord[]> = {};
+		for (const [kind, rows] of Object.entries(cached.attached ?? {})) {
+			const records: RowRecord[] = [];
+			for (const key in rows) {
+				if (Object.hasOwn(rows, key)) {
+					records.push({ ...rows[key]!, key });
+				}
+			}
+			attached[kind] = records;
+		}
 		const update = this.replica.hydrate(subId, window.gen, { ...cached, items, attached, at: cached.checkpoint });
 		if (!update) {
 			return { accepted: false, reason: 'obsolete' };
 		}
 		this.#accessGens.set(window.scopeKey, cached.accessGen ?? 0);
-		this.#transition(window, update);
+		this.#transition(window, update, undefined, cached.checkpoint);
 		return { accepted: true };
 	}
 
@@ -878,10 +894,14 @@ export class ClientKernel {
 			return undefined;
 		}
 		const { window, replica, epoch, accessGen } = resolved;
+		const attachedRefs = new Map<string, Set<string>>();
+		for (const [kind, refs] of window.attachedRefs) {
+			attachedRefs.set(kind, new Set(refs));
+		}
 		const snapWindow = {
 			...window,
 			ids: [...window.ids],
-			attachedRefs: new Map([...window.attachedRefs].map(([kind, refs]) => [kind, new Set(refs)])),
+			attachedRefs,
 			removedRevs: window.removedRevs && new Map(window.removedRevs)
 		};
 		const fullCoverage = hasFullWindowCoverage(window);
@@ -1004,6 +1024,7 @@ export class ClientKernel {
 						checkpoint: advanced.checkpoint,
 						accessGen: Math.max(base.accessGen ?? 0, accessGen),
 						ids: advanced.ids,
+						// oxlint-disable-next-line code-rules/no-array-copy-chains -- EDGE_CASE: Object.fromEntries keeps a "__proto__" key as an own property.
 						rows: Object.fromEntries(advanced.ids.map((key) => [key, cacheRow(advanced.rows.get(key)!)])),
 						attached: advanced.attached
 					}
@@ -1013,6 +1034,13 @@ export class ClientKernel {
 
 	#manifestEntry({ window, params, events, pendingGrant }: Subscription): SubAddSpec {
 		const usable = !window.debt && window.epoch !== undefined;
+		let attachedRefs: Record<string, string[]> | undefined;
+		if (usable && window.attachedRefs.size) {
+			attachedRefs = {};
+			for (const [kind, refs] of window.attachedRefs) {
+				attachedRefs[kind] = [...refs];
+			}
+		}
 		return {
 			subId: window.subId,
 			gen: window.gen,
@@ -1023,10 +1051,7 @@ export class ClientKernel {
 			at: usable ? window.at : undefined,
 			epoch: usable ? window.epoch : undefined,
 			cutGrant: usable ? pendingGrant : undefined,
-			attachedRefs:
-				usable && window.attachedRefs.size
-					? Object.fromEntries([...window.attachedRefs].map(([kind, refs]) => [kind, [...refs]]))
-					: undefined
+			attachedRefs
 		};
 	}
 
@@ -1297,15 +1322,11 @@ export class ClientKernel {
 				this.options.onMutationCoverage?.(window.subId, update.coveredMutations);
 			}
 			this.#queueSave(window, snapshotAt !== undefined);
+			const snapshot = snapshotAt === undefined ? undefined : { at: snapshotAt, epoch };
 			ledger =
 				window.authorized || update?.coveredMutations.length
-					? this.ledger.reconcileCoverage(
-							replica,
-							update?.changedRowKeys,
-							update?.coveredMutations,
-							snapshotAt === undefined ? undefined : { at: snapshotAt, epoch }
-						)
-					: update && this.ledger.rebaseRows(replica, update.changedRowKeys);
+					? this.ledger.reconcileCoverage(replica, update?.changedRowKeys, update?.coveredMutations, snapshot)
+					: update && this.ledger.rebaseRows(replica, update.changedRowKeys, snapshot);
 		}
 		const listeners = batch ?? new Set<Listener>();
 		this.#collect(scopeKey, update, ledger, listeners);
@@ -1398,9 +1419,16 @@ export class ClientKernel {
 		for (const { mutationId, error } of ledger?.cancelled ?? []) {
 			this.#commands.push({ type: 'mutationFailed', mutationId, error });
 		}
-		for (const key of new Set([...(update?.changedRowKeys ?? []), ...(ledger?.affectedKeys ?? [])])) {
-			for (const listener of this.#rowListeners.get(stableJson([scopeKey, key])) ?? []) {
-				listeners.add(listener);
+		if (this.#rowListeners.size) {
+			const changedRowKeys = update?.changedRowKeys;
+			for (const keys of [changedRowKeys, ledger?.affectedKeys]) {
+				for (const key of keys ?? []) {
+					if (keys === changedRowKeys || !changedRowKeys?.has(key)) {
+						for (const listener of this.#rowListeners.get(stableJson([scopeKey, key])) ?? []) {
+							listeners.add(listener);
+						}
+					}
+				}
 			}
 		}
 		for (const { kind, key } of update?.changedAttached ?? []) {

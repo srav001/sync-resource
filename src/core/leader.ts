@@ -9,7 +9,7 @@ import {
 	parseSubTarget,
 	parseWireLine
 } from '../shared/index.ts';
-import type { ClientWireFrame, JsonValue, Port, SyncWireError } from '../shared/index.ts';
+import type { ClientWireFrame, Port, SyncWireError } from '../shared/index.ts';
 
 export type LeaderRole = 'standalone' | 'electing' | 'leader' | 'follower';
 
@@ -597,9 +597,9 @@ export class TransportLeader {
 	}
 
 	#control(raw: string): void {
-		let value: JsonValue;
+		let value: unknown;
 		try {
-			value = JSON.parse(raw) as JsonValue;
+			value = JSON.parse(raw);
 		} catch {
 			return;
 		}

@@ -1,5 +1,5 @@
 import { defineRule } from "@oxlint/plugins";
-import type { ESTree, Variable } from "@oxlint/plugins";
+import type { ESTree, Scope, SourceCode, Variable } from "@oxlint/plugins";
 
 type BroadTypeKind = "top" | "object" | "record";
 
@@ -7,13 +7,13 @@ type KnownValueEvidence = {
   readonly type: ESTree.TSType | null;
 };
 
-const functionBoundaryTypes = new Set([
+const functionBoundaryTypes = [
   "ArrowFunctionExpression",
   "FunctionDeclaration",
   "FunctionExpression",
   "TSDeclareFunction",
   "TSEmptyBodyFunctionExpression",
-]);
+];
 
 function unwrapExpressionParentheses(expression: ESTree.Expression): ESTree.Expression {
   let current = expression;
@@ -162,28 +162,21 @@ function isDefinitelyNarrowerRecordType(type: ESTree.TSType): boolean {
 function functionBoundary(node: ESTree.Node): ESTree.Node | null {
   let current = node.parent;
   while (current !== null && current.type !== "Program") {
-    if (functionBoundaryTypes.has(current.type)) return current;
+    if (functionBoundaryTypes.includes(current.type)) return current;
     current = current.parent;
   }
   return null;
 }
 
 function resolvedVariableForIdentifier(
-  scopes: readonly {
-    readonly references: readonly {
-      readonly identifier: ESTree.Node;
-      readonly resolved: Variable | null;
-    }[];
-  }[],
+  sourceCode: SourceCode,
   identifier: ESTree.IdentifierReference,
 ): Variable | null {
-  for (const scope of scopes) {
-    const reference = scope.references.find(
-      (candidate) =>
-        candidate.identifier.start === identifier.start &&
-        candidate.identifier.end === identifier.end,
-    );
-    if (reference !== undefined) return reference.resolved;
+  let scope: Scope | null = sourceCode.getScope(identifier);
+  while (scope !== null) {
+    const variable = scope.set.get(identifier.name);
+    if (variable !== undefined) return variable;
+    scope = scope.upper;
   }
   return null;
 }
@@ -199,7 +192,7 @@ function variableDeclarator(variable: Variable): ESTree.VariableDeclarator | nul
 
 function knownValueEvidence(
   expression: ESTree.Expression,
-  scopes: Parameters<typeof resolvedVariableForIdentifier>[0],
+  sourceCode: SourceCode,
   boundary: ESTree.Node | null,
   visitedVariables: ReadonlySet<Variable>,
 ): KnownValueEvidence | null {
@@ -226,7 +219,7 @@ function knownValueEvidence(
   }
 
   if (unwrapped.type !== "Identifier") return null;
-  const variable = resolvedVariableForIdentifier(scopes, unwrapped);
+  const variable = resolvedVariableForIdentifier(sourceCode, unwrapped);
   if (variable === null || visitedVariables.has(variable)) return null;
 
   const annotatedIdentifier = variable.identifiers.find(
@@ -254,7 +247,7 @@ function knownValueEvidence(
 
   return knownValueEvidence(
     declarator.init,
-    scopes,
+    sourceCode,
     boundary,
     new Set([...visitedVariables, variable]),
   );
@@ -262,7 +255,7 @@ function knownValueEvidence(
 
 function widenedBinding(
   variable: Variable,
-  scopes: Parameters<typeof resolvedVariableForIdentifier>[0],
+  sourceCode: SourceCode,
 ): {
   readonly broadKind: BroadTypeKind;
   readonly evidence: KnownValueEvidence;
@@ -294,7 +287,7 @@ function widenedBinding(
     initializerAssertion !== null && initializerBroadKind !== null
       ? assertedExpression(initializerAssertion)
       : declarator.init;
-  const evidence = knownValueEvidence(originalExpression, scopes, boundary, new Set([variable]));
+  const evidence = knownValueEvidence(originalExpression, sourceCode, boundary, new Set([variable]));
   return evidence === null ? null : { broadKind, evidence, declaredAt: declarator.end, boundary };
 }
 
@@ -325,15 +318,23 @@ export const noWidenThenAssertRule = defineRule({
     },
   },
   createOnce(context) {
-    let scopes: Parameters<typeof resolvedVariableForIdentifier>[0] = [];
+    const widenedByVariable = new WeakMap<Variable, ReturnType<typeof widenedBinding>>();
+    const wideningFor = (variable: Variable): ReturnType<typeof widenedBinding> => {
+      const cached = widenedByVariable.get(variable);
+      if (cached !== undefined) return cached;
+      if (widenedByVariable.has(variable)) return null;
+      const widened = widenedBinding(variable, context.sourceCode);
+      widenedByVariable.set(variable, widened);
+      return widened;
+    };
 
     const checkAssertion = (node: ESTree.TSAsExpression | ESTree.TSTypeAssertion) => {
       const expression = assertedExpression(node);
       if (expression.type !== "Identifier") return;
 
-      const variable = resolvedVariableForIdentifier(scopes, expression);
+      const variable = resolvedVariableForIdentifier(context.sourceCode, expression);
       if (variable === null) return;
-      const widened = widenedBinding(variable, scopes);
+      const widened = wideningFor(variable);
       if (
         widened === null ||
         node.start <= widened.declaredAt ||
@@ -356,9 +357,6 @@ export const noWidenThenAssertRule = defineRule({
     };
 
     return {
-      Program() {
-        scopes = context.sourceCode.scopeManager.scopes;
-      },
       TSAsExpression: checkAssertion,
       TSTypeAssertion: checkAssertion,
     };

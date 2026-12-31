@@ -131,6 +131,15 @@ function app(w: ReturnType<typeof wire>, options?: Partial<ConnectOptions>) {
 	});
 }
 
+function lastAdd(adds: readonly SubAddSpec[], match: (add: SubAddSpec) => boolean): SubAddSpec {
+	for (let i = adds.length - 1; i >= 0; i--) {
+		if (match(adds[i]!)) {
+			return adds[i]!;
+		}
+	}
+	throw new Error('Expected matching sub add');
+}
+
 async function seed(
 	cache: CacheAdapter,
 	feedName: string,
@@ -142,6 +151,10 @@ async function seed(
 	const scopeKey = feedName + '\0' + stableJson(params);
 	const queryKey = stableJson([null, limit ?? null, null]);
 	const key = stableJson([reader, scopeKey, queryKey]);
+	const byKey: Record<string, Omit<(typeof rows)[number], 'key'>> = {};
+	for (const { key, ...entry } of rows) {
+		byKey[key] = entry;
+	}
 	const record: CachedWindowRecord = {
 		contractVersion: definition.version,
 		principalKey: reader,
@@ -152,7 +165,7 @@ async function seed(
 		checkpoint,
 		accessGen,
 		ids: rows.map(({ key }) => key),
-		rows: Object.fromEntries(rows.map(({ key, ...entry }) => [key, entry])),
+		rows: byKey,
 		range: {},
 		next: 'end'
 	};
@@ -307,9 +320,9 @@ it.each(['one frame', 'separate frames'])(
 		expect(observed.mock.results.at(-1)?.value).toBeUndefined();
 		w.snapshot(3, { items: [row] }, 0, 'new epoch');
 		await expect.poll(() => observed.mock.results.at(-1)?.value).toEqual(row.row);
-		const sub = w.adds.filter((add) => add.window?.limit === 1).at(-1)!;
+		const sub = lastAdd(w.adds, (add) => add.window?.limit === 1);
 		const denied = syncError('Forbidden', 'Board is private', { details: { board: 'main' } });
-		const siblingSub = w.adds.filter((add) => add.window?.limit === 2).at(-1)!;
+		const siblingSub = lastAdd(w.adds, (add) => add.window?.limit === 2);
 		const siblingError = syncError('Unauthorized', 'Sign in to read this page');
 		const firstDenial = { ...sub, status: 'denied', error: denied.toWire() } as const;
 		const ownDenial = { ...siblingSub, status: 'denied', error: siblingError.toWire() } as const;
@@ -393,7 +406,7 @@ it.each(['reads', 'writes'] as const)('orders cache work across scope eviction w
 		w.snapshot(0);
 		await refresh;
 		await expect.poll(() => saveAtomic.mock.calls.length).toBe(1);
-		const writerSub = w.adds.filter((sub) => sub.subId === w.reads[0]?.req.subId).at(-1)!;
+		const writerSub = lastAdd(w.adds, (sub) => sub.subId === w.reads[0]?.req.subId);
 		w.advance(writerSub, 0, 1);
 		w.advance(writerSub, 1, 2);
 		using pending = client.items(params).window({ limit: 2 });
@@ -526,7 +539,7 @@ it('exposes reactive Solid data state and errors for collections, lenses, and va
 		w.send({
 			t: 'subResult',
 			results: ['items', 'index', 'setting'].map((feed) => {
-				const { subId, gen } = w.adds.filter((sub) => sub.feed === feed).at(-1)!;
+				const { subId, gen } = lastAdd(w.adds, (sub) => sub.feed === feed);
 				return { subId, gen, status: 'denied' };
 			})
 		});

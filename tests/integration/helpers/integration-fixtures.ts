@@ -43,7 +43,7 @@ export function gate<T = void>() {
 	return { promise, resolve };
 }
 
-function decodeRaw(raw: string | Uint8Array): string {
+export function decodeRaw(raw: string | Uint8Array): string {
 	return typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
 }
 
@@ -258,9 +258,9 @@ export function countingCache(
 		writes: () => checkpoints.length,
 		checkpoints: () => [...checkpoints],
 		attemptedCheckpoints: (filterKey?: string) =>
-			attemptedEntries
-				.filter((entry) => filterKey === undefined || entry.key === filterKey)
-				.map((entry) => entry.checkpoint),
+			attemptedEntries.flatMap((entry) =>
+				filterKey === undefined || entry.key === filterKey ? [entry.checkpoint] : []
+			),
 		attemptedKeys: () => attemptedEntries.map((entry) => entry.key),
 		keys: () => [...keys],
 		lastAt: () => checkpoints.at(-1) ?? -1,

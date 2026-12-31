@@ -246,9 +246,9 @@ describe('contract builders', () => {
 			visited.push([name, entry]);
 		});
 		expect(visited).toStrictEqual(entries);
-		expect(Reflect.get(index, 'set')).toBeUndefined();
-		expect(Reflect.get(index, 'delete')).toBeUndefined();
-		expect(Reflect.get(index, 'clear')).toBeUndefined();
+		expect('set' in index).toBe(false);
+		expect('delete' in index).toBe(false);
+		expect('clear' in index).toBe(false);
 		expect(contract(feeds).version).not.toBe(contract({ notes, settings, projection }).version);
 		const mapped = lens('titles', {
 			from: notes,
@@ -421,14 +421,13 @@ describe('codec adapters', () => {
 	});
 
 	it('rejects invalid schemas and validation results on sync and async paths', async () => {
-		for (const schema of [
-			null,
-			{},
-			{ '~standard': [] },
-			...[{ version: 2 }, { vendor: null }, { validate: null }].map((override) => ({
+		const schemas: unknown[] = [null, {}, { '~standard': [] }];
+		for (const override of [{ version: 2 }, { vendor: null }, { validate: null }]) {
+			schemas.push({
 				'~standard': { version: 1, vendor: 'test', validate: () => ({ value: null }), ...override }
-			}))
-		]) {
+			});
+		}
+		for (const schema of schemas) {
 			expect(isStandardSchema(schema)).toBe(false);
 			expect(() => standardCodecAdapter.compile(schema)).toThrow(expect.objectContaining({ _tag: 'Protocol' }));
 		}

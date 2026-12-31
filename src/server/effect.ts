@@ -145,6 +145,7 @@ export function decodeWithEffect<S>(
 			.decode(wire)
 			.pipe(
 				Effect.mapError(codecError),
+				// SAFETY: effectJsonCodec(schema) decodes to the value type of this schema, so the decoded value is Val<S>.
 				Effect.map((value) => value as Val<S>)
 			);
 	});
@@ -171,6 +172,7 @@ export const effectCodecAdapter: CodecAdapter = {
 		}
 		return {
 			decode: (wire) => Effect.runPromise(decodeWithEffect<S>(schema, wire)),
+			// SAFETY: encodeWithEffect encodes through schema's codec, whose wire type is Wire<S>.
 			encode: (value) =>
 				Effect.runPromise(Effect.map(encodeWithEffect<S>(schema, value), (wire) => wire as Wire<S>))
 		};
@@ -334,7 +336,7 @@ function runTransaction<A, R>(
 	work: (tx: TxLogStorageAdapter) => Effect.Effect<A, SyncError, R>
 ): Effect.Effect<A, SyncError, R> {
 	return Effect.gen(function* () {
-		// SAFETY: Each adapter attempt runs in the caller fiber; only the adapter can confirm the commit.
+		// EDGE_CASE: Each adapter attempt runs in the caller fiber; only the adapter can confirm the commit.
 		const turns = yield* Queue.unbounded<TransactionTurn<A>>();
 		Promise.resolve()
 			.then(() =>
@@ -678,7 +680,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 						: yield* execute(kernel);
 					if ('entry' in result) {
 						const { entry, events } = result;
-						// SAFETY: Schedule publication before restoring interruption, but do not run it in the commit fiber.
+						// EDGE_CASE: Schedule publication before restoring interruption, but do not run it in the commit fiber.
 						const publication = yield* Effect.forkDetach(
 							Effect.sync(() => kernel.broadcastCommit(entry, events))
 						);

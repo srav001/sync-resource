@@ -756,7 +756,14 @@ export class ReplicaStore {
 		window.epoch = undefined;
 		this.#replaceAttached(replica, window, undefined, false, c);
 		this.#prune(replica, c);
-		if (![...replica.windows.values()].some((sibling) => sibling.status !== 'revoked')) {
+		let anyLive = false;
+		for (const sibling of replica.windows.values()) {
+			if (sibling.status !== 'revoked') {
+				anyLive = true;
+				break;
+			}
+		}
+		if (!anyLive) {
 			replica.at = replica.prunedThrough = 0;
 			replica.epoch = undefined;
 			replica.pastEpochs.clear();
@@ -1070,9 +1077,10 @@ export class ReplicaStore {
 			}
 		}
 		const ids = this.#sorted(new Set(merged.keys()), undefined, config, false, (key) => merged.get(key));
-		const attached = new Map<string, Map<string, { readonly row: JsonValue; readonly rev: number }>>(
-			Object.entries(base.attached ?? {}).map(([kind, entries]) => [kind, new Map(Object.entries(entries))])
-		);
+		const attached = new Map<string, Map<string, { readonly row: JsonValue; readonly rev: number }>>();
+		for (const [kind, entries] of Object.entries(base.attached ?? {})) {
+			attached.set(kind, new Map(Object.entries(entries)));
+		}
 		for (const [kind, refs] of window.attachedRefs) {
 			const map = attached.get(kind) ?? new Map<string, { readonly row: JsonValue; readonly rev: number }>();
 			attached.set(kind, map);
@@ -1085,12 +1093,16 @@ export class ReplicaStore {
 				}
 			}
 		}
+		const attachedRows: Record<string, Record<string, { readonly row: JsonValue; readonly rev: number }>> = {};
+		for (const [kind, map] of attached) {
+			attachedRows[kind] = Object.fromEntries(map);
+		}
 		return {
 			status: 'advanced',
 			checkpoint: window.at,
 			ids,
 			rows: merged,
-			attached: Object.fromEntries([...attached].map(([kind, map]) => [kind, Object.fromEntries(map)]))
+			attached: attachedRows
 		};
 	}
 
@@ -1142,12 +1154,11 @@ export class ReplicaStore {
 		if (!sort) {
 			return keys;
 		}
-		const sortKeys = new Map(
-			keys.map((key) => {
-				const row = resolveRow ? resolveRow(key) : replica && this.#row(replica, key, optimistic);
-				return [key, row && this.#sortKey(row, sort)] as const;
-			})
-		);
+		const sortKeys = new Map<string, SortKey | undefined>();
+		for (const key of keys) {
+			const row = resolveRow ? resolveRow(key) : replica && this.#row(replica, key, optimistic);
+			sortKeys.set(key, row && this.#sortKey(row, sort));
+		}
 		return keys.sort((a, b) => compareWindowRows(a, b, sortKeys.get(a), sortKeys.get(b)));
 	}
 

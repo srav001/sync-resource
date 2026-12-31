@@ -256,11 +256,14 @@ export function projectLensFromDecoded<Target>(
 					throw syncError('Protocol', 'Lens pick needs an object row');
 				}
 				const source = target;
-				target = Object.fromEntries(
-					lens.pick
-						.filter((field) => Object.hasOwn(source, field))
-						.map((field) => [field, Object.getOwnPropertyDescriptor(source, field)?.value])
-				);
+				const picked: Record<PropertyKey, JsonValue> = {};
+				for (const field of lens.pick) {
+					const descriptor = Object.getOwnPropertyDescriptor(source, field);
+					if (descriptor) {
+						picked[field] = descriptor.value;
+					}
+				}
+				target = picked;
 			} else if (lens.map) {
 				// SAFETY: This is the decoded value of lens.from.item.
 				target = lens.map(op.row as never);
@@ -303,7 +306,7 @@ export function decodeLensOps(
 	decode: (row: JsonValue) => unknown,
 	cache?: LensDecodeCache
 ): readonly DecodedOp[] {
-	// SAFETY: User mapping, matching and target encoding must not share decoded rows.
+	// EDGE_CASE: User mapping, matching and target encoding must not share decoded rows.
 	const shared = lens.pick && !lens.map && lens.where === undefined && lens.item === undefined ? cache : undefined;
 	const schema = lens.from.item;
 	const cached = shared?.get(schema);
@@ -354,17 +357,15 @@ function replayGap(log: SyncLog, tenantId: string, epoch: string): ReplayResult 
 }
 
 class SnapshotRows {
-	readonly #rows: Map<string, SnapshotRow>;
+	readonly #rows = new Map<string, SnapshotRow>();
 	readonly #revisions = new Map<string, number>();
 	readonly #ropes = new Map<string, Map<string, TextRope>>();
 
 	constructor(rows: readonly SnapshotRow[]) {
-		this.#rows = new Map(
-			rows.map((row) => {
-				checkRevision(row.rev);
-				return [row.key, row];
-			})
-		);
+		for (const row of rows) {
+			checkRevision(row.rev);
+			this.#rows.set(row.key, row);
+		}
 	}
 
 	accepts(key: string, rev: number): boolean {
@@ -447,7 +448,15 @@ class SnapshotRows {
 	}
 
 	items(sort = false): SnapshotRow[] {
-		const items = [...this.#rows.keys()].map((key) => this.row(key)!);
+		const items = [...this.#rows.values()];
+		if (this.#ropes.size) {
+			for (let i = 0; i < items.length; i++) {
+				const { key } = items[i]!;
+				if (this.#ropes.has(key)) {
+					items[i] = this.row(key)!;
+				}
+			}
+		}
 		if (sort && items.every((row) => row.sortKey !== undefined)) {
 			items.sort((left, right) => compareSortKeys(left.sortKey ?? [], right.sortKey ?? []));
 		}
@@ -603,8 +612,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		limits?: KernelLimits,
 		projectLens: LensProjection = projectLensOps
 	) {
-		if (log._tier === 'memory' && [...contract.feedByName.values()].some(({ feed }) => hasOutcome(feed))) {
-			throw syncError('Protocol', 'Contracts with durable outcome actions require txLog()');
+		if (log._tier === 'memory') {
+			for (const { feed } of contract.feedByName.values()) {
+				if (hasOutcome(feed)) {
+					throw syncError('Protocol', 'Contracts with durable outcome actions require txLog()');
+				}
+			}
 		}
 		this.contract = contract;
 		this.log = log;
@@ -726,7 +739,10 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 		const results: SubResultEntry[] = [];
 		const catchUp: CatchUp[] = [];
-		const resolved = new Map(resolvedSubs.map((sub) => [formatSubTarget(sub.subId, sub.gen), sub]));
+		const resolved = new Map<string, ResolvedSub>();
+		for (const sub of resolvedSubs) {
+			resolved.set(formatSubTarget(sub.subId, sub.gen), sub);
+		}
 		for (const spec of frame.add ?? []) {
 			const { subId, gen, feed: feedName } = spec;
 			const targetToken = formatSubTarget(subId, gen);
@@ -800,6 +816,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				pendingThrough: catchingUp ? replay.head : undefined,
 				coveredThrough: replay?.ok && !catchingUp ? replay.head : undefined
 			} satisfies Omit<SubSlot, 'lastSeq'>;
+			// SAFETY: legacyCursor's getter supplies the lastSeq member that Omit<SubSlot, 'lastSeq'> leaves out, so the defined object is a SubSlot.
 			const slot = Object.defineProperty(sub, 'lastSeq', legacyCursor) as SubSlot;
 			if (!this.router.addSub(connId, slot)) {
 				results.push({
@@ -1175,6 +1192,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		const range = snapshot.range ?? (snapshot.bound === undefined ? undefined : { to: snapshot.bound });
 		const rows = new SnapshotRows(snapshot.items);
 		const attached = new Map(
+			// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
 			Object.entries(snapshot.attached ?? {}).map(([kind, values]) => [kind, new SnapshotRows(values)])
 		);
 		for (const entry of replay.entries) {
@@ -1260,7 +1278,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			attached:
 				attached.size === 0 && snapshot.attached === undefined
 					? undefined
-					: Object.fromEntries([...attached].map(([kind, collection]) => [kind, collection.items()])),
+					: // oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
+						Object.fromEntries([...attached].map(([kind, collection]) => [kind, collection.items()])),
 			includedMutations: [...included],
 			cutGrant
 		};

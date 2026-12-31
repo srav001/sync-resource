@@ -110,7 +110,7 @@ export type { LeaderRole, LockAdapter } from '../core/leader.ts';
 export type { WindowDataState, WindowStatus } from '../core/replica.ts';
 export type { Port } from '../shared/index.ts';
 
-// SAFETY: Trust the decoder by function identity, not a transport's advertised kind.
+// EDGE_CASE: Trust the decoder by function identity, not a transport's advertised kind.
 const validatedSnapshots = new WeakSet<SyncTransport['snapshot']>();
 
 function snapshotMethod(transport: { readonly snapshot: SyncTransport['snapshot'] }): SyncTransport['snapshot'] {
@@ -373,6 +373,7 @@ function parseSnapshot(frame: ResOkFrame, validated: boolean): Snapshot {
 		throw syncError('Protocol', 'Invalid positioned snapshot.');
 	}
 	const attachedRows = Object.fromEntries(
+		// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
 		Object.entries(attached ?? {}).map(([kind, rows]) => {
 			if (!snapshotRows(rows, validated)) {
 				throw syncError('Protocol', 'Invalid attached snapshot rows.');
@@ -708,7 +709,7 @@ function recordPosition(record: CachedWindowRecord): CachePosition {
 	};
 }
 
-// > 0 if `existing` strictly supersedes `incoming`; < 0 if `incoming` wins (including epoch change); 0 if equal.
+// EDGE_CASE: > 0 keeps existing, < 0 lets incoming win, 0 if equal; at the same accessGen, a different epoch lets incoming win.
 function compareCachePosition(existing: CachePosition, incoming: CachePosition): number {
 	if (existing.accessGen !== incoming.accessGen) {
 		return existing.accessGen - incoming.accessGen;
@@ -1522,7 +1523,7 @@ class Client {
 	readonly #lensMutations = new Map<string, LensMutation>();
 	readonly #lensListeners = new Set<Listener>();
 	#lensRevision = 0;
-	readonly #pickSources: ReadonlySet<string>;
+	readonly #pickSources = new Set<string>();
 	readonly #wrapDomainErrors: boolean;
 	readonly #jobs = new Map<string, Task<unknown>>();
 	readonly #relayedReads = new Set<string>();
@@ -1567,11 +1568,11 @@ class Client {
 	constructor(contract: Contract<FeedsMap>, options: ConnectOptions, wrapDomainErrors: boolean) {
 		this.#options = options;
 		this.#wrapDomainErrors = wrapDomainErrors;
-		this.#pickSources = new Set(
-			Object.values(contract.feeds).flatMap((feed) =>
-				feed._kind === 'lens' && feed.pick ? [feed.from.name] : []
-			)
-		);
+		for (const feed of Object.values(contract.feeds)) {
+			if (feed._kind === 'lens' && feed.pick) {
+				this.#pickSources.add(feed.from.name);
+			}
+		}
 		this.#transport = options.transport;
 		this.#remote = new ResponseWaiters(options.transport.responseLimits);
 		this.#version = contract.version;
@@ -1771,9 +1772,12 @@ class Client {
 				}
 			});
 			this.#leader.onTabClose((tab) => {
-				const remove = [...this.#subscriptions.values()].flatMap(({ spec: { subId, gen } }) =>
-					tabOf(subId) === tab ? [{ subId, gen }] : []
-				);
+				const remove: { subId: string; gen: number }[] = [];
+				for (const { spec } of this.#subscriptions.values()) {
+					if (tabOf(spec.subId) === tab) {
+						remove.push({ subId: spec.subId, gen: spec.gen });
+					}
+				}
 				if (remove.length) {
 					this.#physicalSend({ t: 'sub', remove });
 				}
@@ -2817,7 +2821,7 @@ class Client {
 					if (this.#disposed || owner.disposed) {
 						break;
 					}
-					// SAFETY: Do not install a record or permit read before a local/cross-tab eviction or suspend/resume.
+					// EDGE_CASE: Do not install a record or permit read before a local/cross-tab eviction or suspend/resume.
 					if (barrier === this.#cacheWork.barrier && evictionGen === owner.evictionGen) {
 						record =
 							writeBusy || this.#evictionFailed.has(scopeKey) || invalid(loaded.record)
@@ -2965,6 +2969,7 @@ class Client {
 	codec<Schema extends object>(schema: Schema): RuntimeCodec<JsonValue, unknown> {
 		let codec = this.#codecs.get(schema);
 		if (!codec) {
+			// SAFETY: compile accepts any contract schema; the cast only fixes its codec to JSON wire values.
 			codec = this.#codecAdapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
 			this.#codecs.set(schema, codec);
 		}
@@ -2990,6 +2995,7 @@ class Client {
 		if (feed._kind !== 'collection') {
 			return undefined;
 		}
+		// SAFETY: Rows are decoded with feed.item, and the type-erased callbacks below take that decoded value.
 		const decode = (row: JsonValue) => syncValue(this.codec(feed.item).decode(row)) as never;
 		let sort = this.#sorts.get(feed.name);
 		if (feed.sort && !sort) {
@@ -2999,6 +3005,7 @@ class Client {
 		}
 		return {
 			sort,
+			// SAFETY: query is this feed's query; its static type is erased here.
 			match: feed.match && ((_query, row) => feed.match!(query as never, decode(row)))
 		};
 	}
@@ -3040,7 +3047,9 @@ class Client {
 					retry: action.retry,
 					isValue: feed._kind === 'value',
 					createdAt: Date.now(),
+					// SAFETY: input is this action's input; its static type is erased here.
 					conflictKeys: action.keys?.(params, input as never),
+					// SAFETY: The row is decoded with feed.item, which is what feed.key takes.
 					keyFn: feed._kind === 'collection' ? (row) => feed.key(decode(row) as never) : undefined,
 					applyFn:
 						action.apply &&
@@ -3054,11 +3063,13 @@ class Client {
 								if (before === undefined && tracksLens && isJsonObject(fields)) {
 									missing.set(id, { ...missing.get(id), ...fields });
 								} else if (isJsonObject(before) && row instanceof Object) {
+									// SAFETY: Object.create returns any; this only types the copy's target, and feed.item's codec encodes the result.
 									const patched = Object.assign(
 										Object.create(Object.getPrototypeOf(row)) as Record<string, JsonValue>,
 										row,
 										fields
 									);
+									// SAFETY: patched is the decoded row plus the patch fields, which feed.key takes.
 									if (feed._kind === 'collection' && feed.key(patched as never) !== id) {
 										throw syncError('Validation', 'Optimistic patch cannot change a row key.');
 									}
@@ -3073,6 +3084,7 @@ class Client {
 										);
 									}
 									const patch = Object.fromEntries(
+										// oxlint-disable-next-line code-rules/no-array-copy-chains -- EDGE_CASE: Object.fromEntries keeps a "__proto__" key as an own property.
 										Object.entries(after).filter(
 											([key, value]) =>
 												!Object.hasOwn(before, key) || !samePatchField(before[key]!, value)
@@ -3091,6 +3103,7 @@ class Client {
 											patch: (fields: Partial<unknown>) => patch(VALUE_KEY, fields)
 										}
 									: { get, put, patch, remove: (id) => tx.remove(id) },
+								// SAFETY: input is this action's input; its static type is erased here.
 								input as never,
 								ctx
 							);
@@ -3963,11 +3976,13 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 						decoded
 							.then((value) => {
 								if (!handle.disposed) {
+									// SAFETY: The value is decoded with feed.event, so it is the listener's payload; its static type is erased here.
 									listener(value as never, event);
 								}
 							})
 							.catch((cause) => client.report(cause));
 					} else {
+						// SAFETY: The value is decoded with feed.event, so it is the listener's payload; its static type is erased here.
 						listener(decoded as never, event);
 					}
 				});
@@ -3984,6 +3999,7 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 	const actions: RuntimeActions = Object.create(null);
 	const jobs: Record<string, (jobId: string, signal?: AbortSignal) => Promise<unknown>> = Object.create(null);
 	for (const [name, erased] of Object.entries(feed.actions)) {
+		// SAFETY: Every feed.actions entry is an ActionSpec from the contract's action builder; RuntimeAction is that spec with its types erased.
 		const action = erased as RuntimeAction;
 		actions[name] = (input) => client.act(feed, action, name, scope, params, input);
 		if (action.outcome) {
@@ -4026,6 +4042,7 @@ function bindFeed<Params>(client: Client, feed: AnyFeed, params: Params) {
 		...methods,
 		window: (...args: [query?: unknown, options?: WindowOptions]) => {
 			const query = feed.query === undefined ? undefined : args[0];
+			// SAFETY: With no feed query the window takes only options, so args[0] is WindowOptions | undefined.
 			const options = feed.query === undefined ? (args[0] as WindowOptions | undefined) : args[1];
 			return windowHandle(client, new ClientWindow(client, spec(query, options)), feed);
 		}
@@ -4042,9 +4059,11 @@ export function connect<Feeds extends FeedsMap>(
 	}
 	const client = new Client(contract, options, wrapDomainErrors);
 	const feeds: FeedsMap = contract.feeds;
-	const tree = Object.fromEntries(
-		Object.entries(feeds).map(([key, feed]) => [key, <Params>(params: Params) => bindFeed(client, feed, params)])
-	);
+	const tree: Record<string, (params: never) => ReturnType<typeof bindFeed>> = {};
+	for (const [key, feed] of Object.entries(feeds)) {
+		tree[key] = <Params>(params: Params) => bindFeed(client, feed, params);
+	}
+	// SAFETY: tree holds one binding per contract feed, which is the shape ClientTree describes.
 	return Object.assign(tree as ClientTree<Feeds, 'promise'>, {
 		$client: {
 			...disposable(client.dispose),

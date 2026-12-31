@@ -2,7 +2,7 @@ import type { Tx } from '../contract/index.ts';
 import { isJsonObject, normalizeSyncError, syncError } from '../shared/index.ts';
 import type { JsonObject, JsonValue, SyncError } from '../shared/index.ts';
 import { authoritativeRow, bumpRow, flattenRow, VALUE_KEY, windowMembers } from './replica.ts';
-import type { RowRecord, ScopeReplica } from './replica.ts';
+import type { RowRecord, ScopeReplica, WindowState } from './replica.ts';
 
 export type RecordedPatchOp =
 	| { readonly kind: 'put'; readonly key: string; readonly row: JsonValue }
@@ -77,12 +77,17 @@ export interface LedgerChanges {
 	readonly cancelled: readonly MutationFailure[];
 }
 
+interface SnapshotPosition {
+	readonly at: number;
+	readonly epoch: string;
+}
+
 interface Entry {
 	readonly mutation: PendingMutation;
 	readonly order: number;
 	writes: Map<string, RowRecord | null>;
 	covered: boolean;
-	snapshotOverlap?: { at: number; epoch: string };
+	snapshotOverlap?: SnapshotPosition;
 }
 
 interface ScopeEntries {
@@ -367,15 +372,25 @@ export class PendingLedger {
 			if (mutation.state !== 'queued') {
 				continue;
 			}
-			const creates = tentative.get(mutation.scopeKey);
 			if (
 				!exclusiveScopes.has(mutation.scopeKey) &&
-				(!creates || ![...mutation.readKeys].some((key) => creates.has(key))) &&
 				(mutation.conflictKeys.length
 					? !mutation.conflictKeys.some((key) => explicit.has(key))
 					: !occupiedScopes.has(mutation.scopeKey))
 			) {
-				ready.push(mutation);
+				const creates = tentative.get(mutation.scopeKey);
+				let blocked = false;
+				if (creates) {
+					for (const key of mutation.readKeys) {
+						if (creates.has(key)) {
+							blocked = true;
+							break;
+						}
+					}
+				}
+				if (!blocked) {
+					ready.push(mutation);
+				}
 			}
 			lock(mutation);
 		}
@@ -469,13 +484,16 @@ export class PendingLedger {
 		replica: ScopeReplica,
 		changedRows: Iterable<string> = [],
 		includedMutations: readonly string[] = [],
-		snapshot?: { readonly at: number; readonly epoch: string }
+		snapshot?: SnapshotPosition
 	): LedgerChanges {
 		const scope = this.#scopes.get(replica.scopeKey);
 		if (!scope) {
 			return { affectedKeys: new Set(), cancelled: [] };
 		}
-		const dirty = new Map([...changedRows].map((key) => [key, 0]));
+		const dirty = new Map<string, number>();
+		for (const key of changedRows) {
+			dirty.set(key, 0);
+		}
 
 		const included = new Set(includedMutations);
 		for (const entry of scope.entries) {
@@ -486,23 +504,30 @@ export class PendingLedger {
 			const acked = mutation.state === 'acked_waiting_coverage';
 			if (included.has(mutation.mutationId) || (acked && this.#hasCoverage(replica, mutation))) {
 				this.#remove(scope, entry, 'settled', dirty, acked);
-			} else if (
-				snapshot &&
-				(!acked ||
-					(mutation.ackAt! <= snapshot.at && (!mutation.ackEpoch || mutation.ackEpoch === snapshot.epoch))) &&
-				[...mutation.writtenKeys].some((key) => dirty.get(key) === 0)
-			) {
-				entry.snapshotOverlap = snapshot;
+			} else if (snapshot) {
+				this.#markSnapshotOverlap(entry, dirty, snapshot);
 			}
 		}
 		return this.#rebase(replica, scope, dirty, []);
 	}
 
-	rebaseRows(replica: ScopeReplica, changedRows: ReadonlySet<string>): LedgerChanges {
+	rebaseRows(replica: ScopeReplica, changedRows: ReadonlySet<string>, snapshot?: SnapshotPosition): LedgerChanges {
 		const scope = this.#scopes.get(replica.scopeKey);
-		return scope
-			? this.#rebase(replica, scope, new Map([...changedRows].map((key) => [key, 0])), [])
-			: { affectedKeys: new Set(), cancelled: [] };
+		if (!scope) {
+			return { affectedKeys: new Set(), cancelled: [] };
+		}
+		const dirty = new Map<string, number>();
+		for (const key of changedRows) {
+			dirty.set(key, 0);
+		}
+		if (snapshot) {
+			for (const entry of scope.entries) {
+				if (!entry.covered && entry.mutation.attempt > 0) {
+					this.#markSnapshotOverlap(entry, dirty, snapshot);
+				}
+			}
+		}
+		return this.#rebase(replica, scope, dirty, []);
 	}
 
 	purgeScope(scopeKey: string, replica: ScopeReplica): LedgerChanges {
@@ -525,22 +550,46 @@ export class PendingLedger {
 		return { affectedKeys, cancelled };
 	}
 
+	#markSnapshotOverlap(entry: Entry, dirty: ReadonlyMap<string, number>, snapshot: SnapshotPosition): void {
+		const { mutation } = entry;
+		if (
+			mutation.state !== 'acked_waiting_coverage' ||
+			(mutation.ackAt! <= snapshot.at && (!mutation.ackEpoch || mutation.ackEpoch === snapshot.epoch))
+		) {
+			for (const key of mutation.writtenKeys) {
+				if (dirty.get(key) === 0) {
+					entry.snapshotOverlap = snapshot;
+					break;
+				}
+			}
+		}
+	}
+
 	#hasCoverage(replica: ScopeReplica, mutation: PendingMutation): boolean {
-		const windows = [...replica.windows.values()].filter((window) => window.status !== 'revoked');
+		const { ackAt, ackEpoch } = mutation;
+		if (ackAt === undefined) {
+			return false;
+		}
+		// EDGE_CASE: An epoch transition wipes replica rows and sibling window data, so a retired epoch has no pre-write state left to overlay.
+		if (ackEpoch !== undefined && replica.pastEpochs.has(ackEpoch)) {
+			return true;
+		}
+		const windows: WindowState[] = [];
+		for (const window of replica.windows.values()) {
+			if (window.status !== 'revoked') {
+				windows.push(window);
+			}
+		}
 		if (!windows.length) {
 			return true;
 		}
 		const affected = windows.filter((window) => window.isValue || intersects(window.ids, mutation.writtenKeys));
-		const { ackAt, ackEpoch } = mutation;
-		const retired = ackEpoch !== undefined && replica.pastEpochs.has(ackEpoch);
-		return (
-			ackAt !== undefined &&
-			(retired ? windows : affected.length ? affected : windows).every(
-				(window) =>
-					window.status === 'live' &&
-					window.epoch === replica.epoch &&
-					(retired || ((!ackEpoch || ackEpoch === window.epoch) && window.at >= ackAt))
-			)
+		return (affected.length ? affected : windows).every(
+			(window) =>
+				window.status === 'live' &&
+				window.epoch === replica.epoch &&
+				(!ackEpoch || ackEpoch === window.epoch) &&
+				window.at >= ackAt
 		);
 	}
 
@@ -625,6 +674,9 @@ export class PendingLedger {
 				return;
 			}
 			frontiers.set(key, after);
+			if (after < (dirty.get(key) ?? Infinity)) {
+				dirty.set(key, after);
+			}
 			for (const dependent of scope.dependencies.get(key) ?? []) {
 				if (dependent.order > after && !scheduled.has(dependent)) {
 					scheduled.add(dependent);
@@ -655,11 +707,11 @@ export class PendingLedger {
 					});
 				}
 			}
+			for (const key of oldKeys) {
+				schedule(key, entry.order);
+			}
 			for (const key of entry.mutation.writtenKeys) {
 				rebased.set(key, entry);
-			}
-			for (const key of new Set([...oldKeys, ...entry.mutation.writtenKeys])) {
-				dirty.set(key, Math.min(dirty.get(key) ?? Infinity, entry.order));
 				schedule(key, entry.order);
 			}
 		}

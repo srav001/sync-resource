@@ -7,7 +7,7 @@ export const DEFAULT_GLOBAL_PENDING_BYTES = 256 * 1024 * 1024;
 
 export interface ConnectionSink {
 	clearPending?(): void;
-	// SAFETY: Frames are shared across recipients; sinks must not mutate their bytes.
+	// EDGE_CASE: Frames are shared across recipients; sinks must not mutate their bytes.
 	writePreEncodedSse?(sseFrameBytes: Uint8Array): boolean;
 	writePreEncodedText?(line: string): boolean;
 	writeFrame(frameJson: string, frameBytes?: Uint8Array): boolean;
@@ -516,7 +516,7 @@ export class ConnectionRouter {
 					clearPending();
 					this.#setPending(conn, 0);
 				}
-				// SAFETY: Queue revocations before enforcing backpressure or removal limits so clients can purge revoked data.
+				// EDGE_CASE: Queue revocations before enforcing backpressure or removal limits so clients can purge revoked data.
 				let failed = false;
 				for (const { subId, gen } of revoked) {
 					const json = encodeWireFrame({ t: 'revoked', subId, gen, scope: scopeKey, reason });
@@ -682,6 +682,7 @@ export class ConnectionRouter {
 			}
 			if (keep !== count) {
 				targets.length = keep;
+				// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: map().join() measured faster than a copy loop or string concatenation at 10+ items.
 				header = targets.map((sub) => sub.targetToken).join(',');
 			}
 		} else if (!this.#eligible(targets, body)) {
@@ -742,7 +743,7 @@ export class ConnectionRouter {
 	broadcastDelta(input: BroadcastDeltaInput) {
 		const progress = input.tenantId === undefined ? undefined : this.#tenantProgress.get(input.tenantId);
 		if (progress) {
-			// SAFETY: A journal append outside this router invalidates sparse cursor coverage across the jump.
+			// EDGE_CASE: A journal append outside this router invalidates sparse cursor coverage across the jump.
 			if (progress.epoch !== input.epoch || progress.through !== input.fromExclusive) {
 				progress.floor = input.fromExclusive;
 			}

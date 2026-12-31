@@ -114,9 +114,20 @@ export function wireJson<T>(value: T): JsonValue {
 }
 
 function definedJson(fields: Readonly<Record<string, JsonValue | undefined>>): JsonObject {
-	return Object.fromEntries(
-		Object.entries(fields).filter((entry): entry is [string, JsonValue] => entry[1] !== undefined)
-	);
+	const out: Record<string, JsonValue> = {};
+	for (const key in fields) {
+		const value = fields[key];
+		if (value === undefined || !Object.hasOwn(fields, key)) {
+			continue;
+		}
+		if (key === '__proto__') {
+			// EDGE_CASE: Assignment would set the prototype; define "__proto__" as an own property like Object.fromEntries.
+			Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+		} else {
+			out[key] = value;
+		}
+	}
+	return out;
 }
 
 export function success(
@@ -317,8 +328,9 @@ function attachment(feed: StateFeed, kind: string): AnyCollectionContract {
 
 function* row<T>(feed: AnyCollectionContract, value: T): EncodePlan<Omit<SnapshotRow, 'rev'>> {
 	const wire = yield { schema: feed.item, value };
-	// SAFETY: Both functions receive the decoded value of this collection.
+	// SAFETY: key receives this collection's decoded item T.
 	const key = feed.key as (item: T) => string;
+	// SAFETY: sort is typed over the same item T as key, so it also receives the decoded value.
 	const sort = feed.sort as ((item: T) => SortKey) | undefined;
 	return { key: key(value), sortKey: sort?.(value), row: wire };
 }
@@ -457,6 +469,7 @@ export function* snapshotReplyPlan<Query>(
 			items: rows(items),
 			range: range && definedJson({ ...range }),
 			attached:
+				// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
 				attached && Object.fromEntries(Object.entries(attached).map(([kind, values]) => [kind, rows(values)]))
 		}),
 		snapshot.at,
@@ -801,6 +814,7 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 	return (
 		value !== null &&
 		(typeof value === 'object' || typeof value === 'function') &&
+		// SAFETY: value is a non-null object or function here, so reading its optional then property is valid.
 		typeof (value as { readonly then?: unknown }).then === 'function'
 	);
 }
@@ -827,7 +841,7 @@ export function* commitPlan<Feeds extends Record<string, AnyFeed>, K extends Sta
 		const returned: unknown = write(changes.emit as RuntimeEmit & FeedEmitter<Feeds[K], Feeds>);
 		if (returned !== undefined) {
 			if (isThenable(returned)) {
-				// SAFETY: The rejected callback may resume after its emitter is closed.
+				// EDGE_CASE: The rejected callback may resume after its emitter is closed.
 				Promise.resolve(returned).catch(() => undefined);
 			}
 			throw protocol('Commit callback must be synchronous and return void');

@@ -112,12 +112,14 @@ function makePickLensServer(options?: {
 	});
 	const c = contract({ items, summary });
 	const log = txLog();
-	const boardRows = new Map<string, Map<string, Row>>(
-		Object.entries(options?.boards ?? { x1: [{ id: 'r1', score: 1, title: 'initial' }] }).map(([board, list]) => [
-			board,
-			new Map(list.map((row) => [row.id, row]))
-		])
-	);
+	const boardRows = new Map<string, Map<string, Row>>();
+	for (const [board, list] of Object.entries(options?.boards ?? { x1: [{ id: 'r1', score: 1, title: 'initial' }] })) {
+		const rows = new Map<string, Row>();
+		for (const row of list) {
+			rows.set(row.id, row);
+		}
+		boardRows.set(board, rows);
+	}
 	let lensSnapshotCount = 0;
 	const server = serve(
 		c,
@@ -158,14 +160,13 @@ function makePickLensServer(options?: {
 					const board = options?.resolveLensBoard ? options.resolveLensBoard(params) : params.board;
 					const sourceScope = makeSourceScope(principal.tenantId, 'items', { board });
 					const at = log.head(principal.tenantId);
+					const items = [];
+					for (const { id, title } of boardRows.get(board)?.values() ?? []) {
+						items.push({ key: id, rev: at, sourceScope, row: { id, title } });
+					}
 					return {
 						at,
-						items: [...(boardRows.get(board)?.values() ?? [])].map(({ id, title }) => ({
-							key: id,
-							rev: at,
-							sourceScope,
-							row: { id, title }
-						})),
+						items,
 						range: {},
 						next: 'end'
 					};
@@ -183,9 +184,10 @@ vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
 describe('Solid batching and observer isolation', () => {
 	it('runs Solid effects once per multi-row delta across useWindow, useValue, and connectEffect handles', async () => {
 		const log = txLog();
-		const rows = new Map<string, Row>(
-			Array.from({ length: 50 }, (_, i) => [`r${i}`, { id: `r${i}`, score: i, title: `v0-${i}` }])
-		);
+		const rows = new Map<string, Row>();
+		for (let i = 0; i < 50; i++) {
+			rows.set(`r${i}`, { id: `r${i}`, score: i, title: `v0-${i}` });
+		}
 		const items = collection('items', {
 			params: paramsCodec,
 			item: rowCodec,
@@ -332,14 +334,14 @@ describe('Solid batching and observer isolation', () => {
 
 		try {
 			await expect.poll(() => winView.status()).toBe('live');
-			// ACK must still be drained despite the Solid effect throwing during batch flush.
-			await expect.poll(() => frames.flatMap((f) => (f.t === 'ack' ? f.items : [])).length).toBe(1);
+			// EDGE_CASE: the ACK must still be drained even though the Solid effect throws during batch flush.
+			await expect.poll(() => frames.flatMap((f) => (f.t === 'ack' ? f.items : []))).toHaveLength(1);
 			expect(app.$client.stats().lastError?.message).toContain('snapshot render failure');
 
 			await publish({ id: 'r2', score: 2, title: 'after-throw' });
 			await expect.poll(() => winView.row('r2')()?.title).toBe('after-throw');
 
-			// Throwing while the Solid effect is still mounted during window disposal must still remove client & server subs.
+			// EDGE_CASE: throwing while the Solid effect is still mounted during window disposal must still remove client and server subs.
 			throwOnDispose = true;
 			rawWin.dispose();
 			await expect.poll(() => server.stats().router.subscriptions).toBe(0);
@@ -847,7 +849,6 @@ describe('Replica ordering and tombstones', () => {
 			return origIter();
 		};
 
-		// 1) Stationary watermark: 4,000 deltas on 'live' must do 0 tombstone visits.
 		for (let i = 0; i < count; i++) {
 			replica.applyDelta('live', 1, {
 				epoch: 'e1',
@@ -859,7 +860,7 @@ describe('Replica ordering and tombstones', () => {
 		expect(scope.tombstones.size).toBe(count);
 		expect(tombstoneVisits).toBe(0);
 
-		// 2) Incremental 1-by-1 catch-up on 'lagging': O(N) total visits (<= count), NOT O(N^2) (8,002,000).
+		// PERF: incremental 1-by-1 catch-up on 'lagging' visits O(N) nodes in total (<= count), not O(N^2) (8,002,000).
 		let lagSeq = 0;
 		for (let i = 0; i < count; i++) {
 			const nextLag = lagSeq + 2;
@@ -898,7 +899,6 @@ describe('Replica ordering and tombstones', () => {
 		replica.applySnapshot('lagging', 1, { epoch: 'e1', at: 1, items: [], range: {}, next: 'end' });
 
 		let seq = 1;
-		// 4,000 distinct removals followed by 4,000 hot-row removals.
 		for (let i = 0; i < 4000; i++) {
 			replica.applyDelta('live', 1, {
 				epoch: 'e1',
@@ -927,7 +927,7 @@ describe('Replica ordering and tombstones', () => {
 		expect(scope.tombstones.size).toBe(4001);
 		expect(scope.tombstones.get('hot')?.at).toBe(seq);
 
-		// Sibling catches up through all 4,000 distinct removals: only 'hot' remains AND heap must be compacted.
+		// PERF: after the sibling catches up through all 4,000 distinct removals, only 'hot' remains and the heap is compacted.
 		replica.applyDelta('lagging', 1, {
 			epoch: 'e1',
 			fromExclusive: 1,
@@ -936,7 +936,7 @@ describe('Replica ordering and tombstones', () => {
 		});
 		expect(scope.tombstones.size).toBe(1);
 
-		// Advancing lagging from distinctEnd to seq - 1 must pop ZERO obsolete heap positions (would pop ~3,999 uncompacted).
+		// PERF: advancing lagging from distinctEnd to seq - 1 must pop ZERO obsolete heap positions (uncompacted, it would pop ~3,999).
 		const popSpy = vi.spyOn(Array.prototype, 'pop');
 		try {
 			replica.applyDelta('lagging', 1, {
@@ -951,7 +951,6 @@ describe('Replica ordering and tombstones', () => {
 		}
 		expect(scope.tombstones.size).toBe(1);
 
-		// Advancing lagging to seq retires the final tombstone and advances prunedThrough.
 		replica.applyDelta('lagging', 1, {
 			epoch: 'e1',
 			fromExclusive: seq - 1,
@@ -1032,14 +1031,13 @@ describe('Pick lens overlays and scope changes', () => {
 					scopes: () => [makeSourceScope(principal.tenantId, 'items', { board: 'x1' })],
 					snapshot() {
 						const sourceScope = makeSourceScope(principal.tenantId, 'items', { board: 'x1' });
+						const items = [];
+						for (const { id, title } of rows.values()) {
+							items.push({ key: id, rev: 0, sourceScope, row: { id, title } });
+						}
 						return {
 							at: log.head(principal.tenantId),
-							items: [...rows.values()].map(({ id, title }) => ({
-								key: id,
-								rev: 0,
-								sourceScope,
-								row: { id, title }
-							})),
+							items,
 							range: {},
 							next: 'end'
 						};
@@ -1049,7 +1047,7 @@ describe('Pick lens overlays and scope changes', () => {
 			{ log, authenticate: () => principal }
 		);
 
-		// Part A: HTTP rollback + delayed lens delta on successful commit (source delta + receipt arrive before lens delta).
+		// EDGE_CASE: the source delta and receipt arrive before the delayed lens delta on a successful commit.
 		let delayLensDelta = false;
 		let lensSubId: string | undefined;
 		const lensDeltaHeld = gate();
@@ -1144,7 +1142,7 @@ describe('Pick lens overlays and scope changes', () => {
 									try {
 										controller.close();
 									} catch {
-										// Already closed.
+										// EDGE_CASE: the stream may already be closed, so close() throws and the error is expected.
 									}
 								}
 							};
@@ -1181,7 +1179,6 @@ describe('Pick lens overlays and scope changes', () => {
 			await expect.poll(() => sourceView.status() === 'live' && lensView.status() === 'live').toBe(true);
 			pairs.length = 0;
 
-			// 1) Rollback case
 			const pending = app.items({ board: 'x1' }).act.rename({ id: 'r1', title: 'new' });
 			await expect.poll(() => sourceView.row('r1')()?.title).toBe('new');
 			actionGate.resolve();
@@ -1189,7 +1186,7 @@ describe('Pick lens overlays and scope changes', () => {
 			await expect.poll(() => sourceView.row('r1')()?.title).toBe('old');
 			expect(pairs).toEqual(['new/new', 'old/old']);
 
-			// 2) Successful commit where source delta + receipt settle BEFORE the lens delta arrives -> ZERO 'new/old' flicker!
+			// EDGE_CASE: the source delta and receipt settle before the lens delta arrives, so the pairs show zero 'new/old' flicker.
 			pairs.length = 0;
 			rejectNext = false;
 			delayLensDelta = true;
@@ -1202,7 +1199,6 @@ describe('Pick lens overlays and scope changes', () => {
 			expect(pairs.length).toBeGreaterThanOrEqual(1);
 			expect(pairs.every((pair) => pair === 'committed/committed')).toBe(true);
 
-			// 3) Successful commit over WebSocket -> also observes only atomic pair.
 			const wsApp = connect(c, {
 				transport: wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) }),
 				multiTab: false
@@ -1271,11 +1267,11 @@ describe('Pick lens overlays and scope changes', () => {
 			const pending = app.items({ board: 'x1' }).act.rename({ id: 'r1', title: 'first' });
 			await receiptHeld.promise;
 
-			// Authoritative canonicalized delta ('FIRST') with mutationId retires optimistic 'first' BEFORE receipt arrives!
+			// EDGE_CASE: the authoritative delta ('FIRST') with mutationId retires optimistic 'first' before the receipt arrives.
 			await expect.poll(() => sourceWin.row('r1')?.title).toBe('FIRST');
 			await expect.poll(() => lensWin.row('r1')?.title).toBe('FIRST');
 
-			// Subsequent authoritative update ('second') ALSO appears immediately on both source and lens BEFORE receipt!
+			// EDGE_CASE: a later authoritative update ('second') also appears on source and lens before the receipt.
 			const second: Row = { id: 'r1', score: 1, title: 'second' };
 			boardRows.get('x1')!.set('r1', second);
 			await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
@@ -1312,14 +1308,13 @@ describe('Pick lens overlays and scope changes', () => {
 		try {
 			await expect.poll(() => sourceA.status() === 'live' && lensB.status() === 'live').toBe(true);
 
-			// Complete 300 optimistic edits on Board A while Board B's pick lens stays open.
 			for (let i = 1; i <= 300; i++) {
 				await app.items({ board: 'A' }).act.rename({ id: 'ra1', title: `a-${i}` });
 			}
 			await expect.poll(() => app.$client.stats().pendingActions).toBe(0);
 			expect(sourceA.row('ra1')?.title).toBe('a-300');
 
-			// If any Board A mutation remained in #lensMutations, any subsequent drain would call #notifyLenses()
+			// EDGE_CASE: if any Board A mutation remained in #lensMutations, a later drain would call #notifyLenses()
 			// and notify Board B's lens row subscriber. With 0/300 retained, Board B receives 0 spurious notifications.
 			let spuriousLensNotifications = 0;
 			const unsub = lensB.subscribeRow('row-b', () => {
@@ -1339,6 +1334,54 @@ describe('Pick lens overlays and scope changes', () => {
 		} finally {
 			sourceA.dispose();
 			lensB.dispose();
+			app.$client.dispose();
+			server.dispose();
+		}
+	});
+
+	it('omits picked fields a source row lacks and unpicked fields from a live pick-lens row', async () => {
+		const item = defineCodec<{
+			readonly id: string;
+			readonly title: string;
+			readonly note?: string;
+			readonly secret: string;
+		}>({
+			decode: (input) => input,
+			encode: (value) => value
+		});
+		const items = collection('items', { params: paramsCodec, item, key: (row) => row.id, sort: (row) => [row.id] });
+		const summary = lens('summary', {
+			from: items,
+			params: paramsCodec,
+			pick: ['title', 'note'],
+			globallyUniqueKeys: true
+		});
+		const c = contract({ items, summary });
+		const log = txLog();
+		const params = { board: 'x1' };
+		const empty = {
+			check: () => {},
+			snapshot: () => ({ at: log.head(principal.tenantId), items: [], range: {}, next: 'end' })
+		};
+		const server = serve(
+			c,
+			{
+				items: empty,
+				summary: { ...empty, scopes: () => [makeSourceScope(principal.tenantId, 'items', params)] }
+			},
+			{ log, authenticate: () => principal }
+		);
+		const app = connect(c, { multiTab: false, transport: recordingHttpTransport(server) });
+		const window = app.summary(params).window();
+		try {
+			await expect.poll(() => window.status()).toBe('live');
+			await server.commit('items', { tenantId: principal.tenantId, params }, (emit) => {
+				emit.upsert({ id: 'r1', title: 'present', secret: 'hidden' });
+			});
+			await expect.poll(() => window.row('r1')).toBeDefined();
+			expect(window.row('r1')).toStrictEqual({ title: 'present' });
+		} finally {
+			window.dispose();
 			app.$client.dispose();
 			server.dispose();
 		}
@@ -1373,8 +1416,7 @@ describe('Pick lens overlays and scope changes', () => {
 			await expect.poll(() => sourceWin.row('r1')?.title).toBe('fresh');
 			expect(lensWin.row('r1')?.title).toBe('fresh');
 
-			// Reset ONLY the lens and hold its replacement snapshot while source settles.
-			server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'x1' } });
+			void server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'x1' } });
 			await lensRepairStarted.promise;
 			expect(lensWin.status()).toBe('repairing');
 			expect(lensWin.row('r1')?.title).toBe('fresh');
@@ -1382,7 +1424,7 @@ describe('Pick lens overlays and scope changes', () => {
 			commitGate.resolve();
 			await actPromise;
 			await expect.poll(() => sourceWin.row('r1')?.title).toBe('FRESH');
-			// Repairing lens must keep its optimistic 'fresh' overlay (NOT drop back to 'start').
+			// EDGE_CASE: the repairing lens must keep its optimistic 'fresh' overlay, not drop back to 'start'.
 			expect(lensWin.row('r1')?.title).toBe('fresh');
 
 			lensRepairGate.resolve();
@@ -1400,6 +1442,7 @@ describe('Pick lens overlays and scope changes', () => {
 
 	it('pick lens changing source scope from board A to board B releases completed board A mutations (0/300 retained)', async () => {
 		v8.setFlagsFromString('--expose_gc');
+		// SAFETY: the --expose_gc flag set above makes the new context's `gc` a function.
 		const runGc = vm.runInNewContext('gc') as () => void;
 		const encodedInputs: WeakRef<object>[] = [];
 		let activeBoard = 'board-a';
@@ -1425,9 +1468,8 @@ describe('Pick lens overlays and scope changes', () => {
 			await expect.poll(() => sourceA.status() === 'live' && lensWin.status() === 'live').toBe(true);
 			expect(lensWin.ids()).toEqual(['a1']);
 
-			// Switch lens from board A to board B via reset.
 			activeBoard = 'board-b';
-			server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'shared' } });
+			void server.resetScope('summary', { tenantId: principal.tenantId, params: { board: 'shared' } });
 			await expect.poll(() => lensWin.status() === 'live' && lensWin.ids().join(',')).toBe('x1');
 
 			for (let i = 0; i < 300; i++) {
@@ -1436,13 +1478,12 @@ describe('Pick lens overlays and scope changes', () => {
 			await expect.poll(() => sourceA.row('a1')?.title).toBe('edit-299');
 			expect(app.$client.stats().pendingActions).toBe(0);
 
-			// Force GC while lensWin is STILL OPEN: 0/300 board-A mutations may be retained.
+			// EDGE_CASE: force GC while lensWin is still open; 0 of the 300 board-A mutations may be retained.
 			for (let pass = 0; pass < 3; pass++) {
 				runGc();
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
-			const retained = encodedInputs.filter((ref) => ref.deref() !== undefined).length;
-			expect(retained).toBe(0);
+			expect(encodedInputs.filter((ref) => ref.deref() !== undefined)).toHaveLength(0);
 		} finally {
 			sourceA.dispose();
 			lensWin.dispose();
@@ -1599,13 +1640,12 @@ describe('Replica coverage across cached windows', () => {
 		});
 		const c = contract({ items });
 		const log = txLog();
-		const backing = new Map<string, { id: string; score: number; title: string }>(
-			Array.from({ length: 258 }, (_, i) => {
-				const n = i + 1;
-				const id = String(n).padStart(3, '0');
-				return [id, { id, score: n, title: `row-${id}` }];
-			})
-		);
+		const backing = new Map<string, { id: string; score: number; title: string }>();
+		for (let i = 0; i < 258; i++) {
+			const n = i + 1;
+			const id = String(n).padStart(3, '0');
+			backing.set(id, { id, score: n, title: `row-${id}` });
+		}
 		const server = serve(
 			c,
 			{
@@ -1694,13 +1734,12 @@ describe('Replica coverage across cached windows', () => {
 					});
 					const c = contract({ items });
 					const log = txLog();
-					const backing = new Map<string, Row>(
-						Array.from({ length: 101 }, (_, i) => {
-							const n = i + 1;
-							const id = String(n).padStart(3, '0');
-							return [id, { id, score: n, title: `row-${id}` }];
-						})
-					);
+					const backing = new Map<string, Row>();
+					for (let i = 0; i < 101; i++) {
+						const n = i + 1;
+						const id = String(n).padStart(3, '0');
+						backing.set(id, { id, score: n, title: `row-${id}` });
+					}
 					const server = serve(
 						c,
 						{

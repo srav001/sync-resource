@@ -204,15 +204,17 @@ describe('client kernel windows', () => {
 		kernel.registerWindow(window.subId);
 		kernel.drainCommands();
 
-		// Four consecutive independent repair cycles that each confirm their offered cut must all succeed.
 		for (let cycle = 1; cycle <= 4; cycle++) {
 			if (cycle > 1) {
-				// Simulate a manual refresh that falls back to gen++ registration (not cutOffered), then server offers cut.
+				// EDGE_CASE: a manual refresh falls back to gen++ registration (not cutOffered); the server then offers the cut.
 				expect(
 					kernel.applySnapshot(window.subId, window.gen, { at: cycle, epoch, items: [task('t1', cycle)] })
 				).toBe(true);
-				const sent = kernel.drainCommands().filter((c) => c.type === 'send');
-				expect(sent.some((c) => c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)).toBe(true);
+				expect(
+					kernel
+						.drainCommands()
+						.some((c) => c.type === 'send' && c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)
+				).toBe(true);
 			}
 			kernel.handleFrame({
 				t: 'subResult',
@@ -234,7 +236,7 @@ describe('client kernel windows', () => {
 			expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
 		}
 
-		// Two back-to-back explicit refreshes before registration confirms do not consume repair retry budget.
+		// EDGE_CASE: refreshes sent before registration confirms do not consume the repair retry budget.
 		for (let refresh = 1; refresh <= 2; refresh++) {
 			expect(
 				kernel.applySnapshot(
@@ -246,8 +248,11 @@ describe('client kernel windows', () => {
 					false
 				)
 			).toBe(true);
-			const sent = kernel.drainCommands().filter((c) => c.type === 'send');
-			expect(sent.some((c) => c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)).toBe(true);
+			expect(
+				kernel
+					.drainCommands()
+					.some((c) => c.type === 'send' && c.frame.t === 'sub' && c.frame.add?.[0]?.gen === window.gen)
+			).toBe(true);
 		}
 		kernel.handleFrame({
 			t: 'subResult',
@@ -269,7 +274,7 @@ describe('client kernel windows', () => {
 		expect(kernel.drainCommands().some((c) => c.type === 'send' && c.frame.t === 'ack')).toBe(true);
 		expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
 
-		// Consecutive unconfirmed repairs within ONE lifecycle still fail boundedly with Unavailable.
+		// EDGE_CASE: with no reconnect in between, these attempts share one lifecycle budget.
 		kernel.handleFrame({
 			t: 'subResult',
 			results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: 5 }]
@@ -644,6 +649,225 @@ describe('pending writes', () => {
 		}
 	);
 
+	it('rejects a write once every window of its scope is revoked', () => {
+		const kernel = client();
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1')]);
+		welcome(kernel);
+		kernel.handleFrame({ t: 'revoked', subId: window.subId, gen: window.gen, scope: scopeKey });
+		expect(() => increment(kernel)).toThrow(expect.objectContaining({ _tag: 'Revoked' }));
+		expect(kernel.ledger.nextDispatchable()).toEqual([]);
+		expect(requests(kernel)).toEqual([]);
+		expect(kernel.replica.replicas.get(scopeKey)?.overlayRows.size).toBe(0);
+	});
+
+	it('reapplies a write made before its cached rows arrive', () => {
+		const kernel = client();
+		increment(kernel);
+		const window = open(kernel);
+		expect(kernel.hydrateFromCache(window.subId, cacheRecord())).toEqual({ accepted: true });
+		expect(window.status).toBe('loading');
+		expect(kernel.replica.readWindowIds(window.subId)).toEqual(['t1']);
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+	});
+
+	it('replays the recorded effect of an acked write over a snapshot while a sibling window lags', () => {
+		const kernel = client(false);
+		const fresh = open(kernel);
+		const lagging = open(kernel, 'lagging');
+		snapshot(kernel, fresh, [task('t1')]);
+		snapshot(kernel, lagging, [task('t1')]);
+		welcome(kernel);
+		const pending = increment(kernel);
+		const [request] = requests(kernel);
+		kernel.handleFrame({ t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch });
+		snapshot(kernel, fresh, [task('t1', 1, 2)], { at: 2 });
+		expect(pending.state).toBe('acked_waiting_coverage');
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+		delta(kernel, lagging, 2, [{ op: 'upsert', ...task('t1', 1, 2) }]);
+		expect(pending.state).toBe('settled');
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+	});
+
+	it('reapplies an acked action over a snapshot from an epoch other than its receipt', () => {
+		const kernel = client(false);
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1')]);
+		welcome(kernel);
+		const pending = increment(kernel);
+		const [request] = requests(kernel);
+		const { reqId } = required(request);
+		kernel.handleFrame({ t: 'res', ok: true, reqId, data: null, at: 2, epoch: 'next-epoch' });
+		snapshot(kernel, window, [task('t1', 5, 2)], { at: 3 });
+		expect(pending.state).toBe('acked_waiting_coverage');
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 6).row);
+	});
+
+	it.each(['receipt-first', 'snapshot-first', 'reset-before-receipt'] as const)(
+		'settles a retired-epoch write without double-applying while a sibling window repairs (%s)',
+		(order) => {
+			const kernel = client(false);
+			const a = open(kernel);
+			const b = open(kernel, 'lagging');
+			snapshot(kernel, a, [task('t1')]);
+			snapshot(kernel, b, [task('t1')]);
+			welcome(kernel);
+			const pending = increment(kernel);
+			const [request] = requests(kernel);
+			const receipt = { t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch } as const;
+			const expectedCount = order === 'receipt-first' ? 10 : 1;
+			if (order === 'receipt-first') {
+				kernel.handleFrame(receipt);
+			}
+			snapshot(kernel, a, [task('t1', expectedCount, 5)], { epoch: 'restarted', at: 0 });
+			if (order === 'reset-before-receipt') {
+				kernel.handleFrame({ t: 'reset', subId: a.subId, gen: a.gen, reason: 'gap' });
+			}
+			if (order !== 'receipt-first') {
+				expect(pending.state).toBe('in_flight');
+				expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+				kernel.handleFrame(receipt);
+			}
+			expect(pending.state).toBe('settled');
+			expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', expectedCount).row);
+			expect(b).toMatchObject({ status: 'repairing', dataState: 'none', ids: [] });
+			snapshot(kernel, b, [task('t1', expectedCount, 5)], { epoch: 'restarted', at: 0 });
+			expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', expectedCount).row);
+		}
+	);
+
+	it.each(['receipt-first', 'snapshot-first'] as const)(
+		'settles a retired-epoch value write across sibling windows without double-applying (%s)',
+		(order) => {
+			const kernel = client(false);
+			const a = kernel.openWindow({ feedName: total.name, params, query: 'a' });
+			const b = kernel.openWindow({ feedName: total.name, params, query: 'b' });
+			const valueRow = (value: number, rev: number) => ({ key: VALUE_KEY, rev, row: value });
+			snapshot(kernel, a, [valueRow(0, 1)]);
+			snapshot(kernel, b, [valueRow(0, 1)]);
+			welcome(kernel);
+			const pending = kernel.enqueueMutation({
+				...mutation('increment-total', [], (tx) => {
+					const current = tx.get(VALUE_KEY);
+					if (typeof current === 'number') {
+						tx.put(current + 1);
+					}
+				}),
+				feedName: total.name,
+				scopeKey: a.scopeKey,
+				isValue: true
+			});
+			const [request] = requests(kernel);
+			const receipt = { t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch } as const;
+			if (order === 'receipt-first') {
+				kernel.handleFrame(receipt);
+				snapshot(kernel, a, [valueRow(1, 2)], { epoch: 'restarted', at: 0 });
+			} else {
+				snapshot(kernel, a, [valueRow(1, 2)], { epoch: 'restarted', at: 0 });
+				expect(kernel.replica.readValue(a.scopeKey)).toBe(1);
+				kernel.handleFrame(receipt);
+			}
+			expect(pending.state).toBe('settled');
+			expect(kernel.replica.readValue(a.scopeKey)).toBe(1);
+			snapshot(kernel, b, [valueRow(1, 2)], { epoch: 'restarted', at: 0 });
+			expect(kernel.replica.readValue(a.scopeKey)).toBe(1);
+		}
+	);
+
+	it('reapplies a post-restart write over an earlier snapshot in the new epoch across sibling windows', () => {
+		const kernel = client(false);
+		const a = open(kernel);
+		const b = open(kernel, 'lagging');
+		snapshot(kernel, a, [task('t1')]);
+		snapshot(kernel, b, [task('t1')]);
+		welcome(kernel);
+		const pending = increment(kernel);
+		const [request] = requests(kernel);
+		kernel.handleFrame({
+			t: 'res',
+			ok: true,
+			reqId: required(request).reqId,
+			data: null,
+			at: 1,
+			epoch: 'restarted'
+		});
+		snapshot(kernel, a, [task('t1', 5, 2)], { epoch: 'restarted', at: 0 });
+		expect(pending.state).toBe('acked_waiting_coverage');
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 6).row);
+	});
+
+	it('settles a replayed receipt from an epoch the scope has retired', () => {
+		const kernel = client(false);
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1')]);
+		welcome(kernel);
+		const pending = increment(kernel);
+		expect(requests(kernel)).toHaveLength(1);
+		kernel.disconnected();
+		snapshot(kernel, window, [task('t1', 1, 2)], { epoch: 'restarted', at: 0 });
+		welcome(kernel);
+		const [retry] = requests(kernel);
+		kernel.handleFrame({ t: 'res', ok: true, reqId: required(retry).reqId, data: null, at: 2, epoch });
+		expect(pending.state).toBe('settled');
+		expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+	});
+
+	it.each(['acked', 'in_flight'] as const)(
+		'avoids double-applying a %s write when a sibling window hydrates from a newer cached cut',
+		(mode) => {
+			const source = client();
+			const cachedWindow = open(source, 'cached');
+			snapshot(source, cachedWindow, [task('t1', 1, 2)], { at: 2, epoch });
+			const record = required(source.exportCacheRecord(cachedWindow.subId, 'reader'));
+			const kernel = client();
+			const a = open(kernel);
+			snapshot(kernel, a, [task('t1')]);
+			welcome(kernel);
+			const pending = increment(kernel);
+			const [request] = requests(kernel);
+			const { reqId } = required(request);
+			if (mode === 'acked') {
+				kernel.handleFrame({ t: 'res', ok: true, reqId, data: null, at: 2, epoch });
+			}
+			const b = open(kernel, 'cached');
+			expect(kernel.hydrateFromCache(b.subId, record)).toEqual({ accepted: true });
+			expect(pending.state).toBe(mode === 'acked' ? 'acked_waiting_coverage' : 'in_flight');
+			expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 1).row);
+			if (mode === 'in_flight') {
+				// EDGE_CASE: A receipt after the cached cut proves the cached row did not include this write.
+				kernel.handleFrame({ t: 'res', ok: true, reqId, data: null, at: 4, epoch });
+				expect(pending.state).toBe('acked_waiting_coverage');
+				expect(kernel.replica.readRow(scopeKey, 't1')).toEqual(task('t1', 2).row);
+			}
+		}
+	);
+
+	it('lets the live window alone cover a write after a sibling window was revoked', () => {
+		const kernel = client();
+		const openTotal = () => kernel.openWindow({ feedName: total.name, params });
+		const row = (rev: number, value: number) => ({ key: VALUE_KEY, rev, row: value });
+		const revoked = openTotal();
+		const { subId, gen, scopeKey } = revoked;
+		snapshot(kernel, revoked, [row(1, 7)]);
+		kernel.handleFrame({ t: 'revoked', subId, gen, scope: scopeKey });
+		const live = openTotal();
+		snapshot(kernel, live, [row(1, 7)]);
+		welcome(kernel);
+		const pending = kernel.enqueueMutation({
+			...mutation('set', [], (tx) => tx.put(8)),
+			feedName: total.name,
+			scopeKey,
+			isValue: true
+		});
+		const [request] = requests(kernel);
+		kernel.handleFrame({ t: 'res', ok: true, reqId: required(request).reqId, data: null, at: 2, epoch });
+		expect(pending.state).toBe('acked_waiting_coverage');
+		delta(kernel, live, 2, [{ op: 'upsert', ...row(2, 9) }]);
+		expect(pending.state).toBe('settled');
+		expect(kernel.replica.readValue(scopeKey)).toBe(9);
+		expect(revoked.status).toBe('revoked');
+	});
+
 	it('does not treat a read-then-put update as a tentative create', () => {
 		const kernel = client();
 		const window = open(kernel);
@@ -665,7 +889,11 @@ describe('pending writes', () => {
 		const kernel = client();
 		const window = open(kernel);
 		const ids = Array.from({ length: 99 }, (_, i) => `row-${i}`);
-		snapshot(kernel, window, [task('missing', 5), ...ids.map((key) => task(key))]);
+		const rows = [task('missing', 5)];
+		for (const key of ids) {
+			rows.push(task(key));
+		}
+		snapshot(kernel, window, rows);
 		welcome(kernel);
 		kernel.enqueueMutation(mutation('first', ['missing'], (tx) => tx.remove('missing')));
 		const [request] = requests(kernel);
@@ -1353,7 +1581,7 @@ describe('replay and repair', () => {
 		kernel.subscribeRow(scopeKey, 't2', row);
 		const unsubscribe = kernel.subscribeAttached(scopeKey, 'turnHeads', 'head', attached);
 		const targets = [a, b].map(({ subId, gen }) => `${subId}@${gen}`);
-		const line = `${[...targets, targets[0]].join(',')}\t${JSON.stringify({
+		const line = `${targets.join(',')},${targets[0]}\t${JSON.stringify({
 			epoch,
 			fromExclusive: 1,
 			throughInclusive: 2,
@@ -1544,7 +1772,9 @@ function indexedDbStub(initial: readonly (readonly [IDBValidKey, unknown])[] = [
 					{
 						get(key, use) {
 							const request = store.get(key);
-							request.onsuccess = () => use(request.result as CacheEntry | undefined);
+							request.onsuccess = () =>
+								// SAFETY: IndexedDB returns untyped values; this cast only types the boundary, and the adapter tolerates foreign stored values (see clearAll and revokeScope).
+								use(request.result as CacheEntry | undefined);
 						},
 						put: (key, value) => store.put(value, key),
 						each(use) {
@@ -1552,6 +1782,7 @@ function indexedDbStub(initial: readonly (readonly [IDBValidKey, unknown])[] = [
 							request.onsuccess = () => {
 								const cursor = request.result;
 								if (cursor) {
+									// SAFETY: IndexedDB returns untyped values; this cast only types the boundary, and the adapter tolerates foreign stored values (see clearAll and revokeScope).
 									use(cursor.key, cursor.value as CacheEntry);
 									cursor.continue();
 								}
@@ -1710,8 +1941,9 @@ describe('transport handshake', () => {
 		const stream = new ReadableStream<Uint8Array>(
 			{
 				pull(controller) {
-					const frames = [firstFrame, encodeWireFrame(welcomeFrame)].map((line) => `data: ${line}\n\n`);
-					controller.enqueue(new TextEncoder().encode(frames.join('')));
+					controller.enqueue(
+						new TextEncoder().encode(`data: ${firstFrame}\n\ndata: ${encodeWireFrame(welcomeFrame)}\n\n`)
+					);
 				},
 				cancel
 			},

@@ -78,9 +78,11 @@ export const effectClientCodecAdapter: CodecAdapter = {
 		if (!Schema.isSchema(schema)) {
 			return standardCodecAdapter.compile(schema);
 		}
+		// SAFETY: schema passed Schema.isSchema above, and S is the contract schema whose decoded and encoded types are Val<S> and Wire<S>.
 		const codec = Schema.toCodecJson(schema as Schema.Codec<Val<S>, Wire<S>>);
 		const decode = Schema.decodeUnknownEffect(codec);
 		const encode = Schema.encodeEffect(codec);
+		// SAFETY: toCodecJson types the encoded side as Schema.Json; for a JSON contract schema S that value is Wire<S>.
 		return {
 			decode: (wire) => runSchema(decode(wire)),
 			encode: (value) => runSchema(encode(value))
@@ -159,43 +161,44 @@ interface RuntimeBinding {
 
 function wrapBinding(binding: RuntimeBinding) {
 	const { open, window, act, job } = binding;
-	return {
-		...binding,
-		...(open && { open: () => wrapRead(open()) }),
-		...(window && { window: (...args: never[]) => wrapRead(window(...args)) }),
-		...(act && {
-			act: Object.fromEntries(
-				Object.entries(act).map(([name, run]) => [
-					name,
-					(input: never) =>
-						Effect.tryPromise({
-							try: async () => {
-								const result = await run(input);
-								const wait = job?.[name];
-								if (!wait) {
-									return result;
-								}
-								const { output, jobId } = result as {
-									readonly output: unknown;
-									readonly jobId: string;
-								};
-								return { output, jobId, outcome: asEffect((signal) => wait(jobId, signal)) };
-							},
-							catch: (cause) =>
-								cause instanceof DecodedActionError ? cause.value : normalizeSyncError(cause)
-						})
-				])
-			)
-		}),
-		...(job && {
-			job: Object.fromEntries(
-				Object.entries(job).map(([name, run]) => [
-					name,
-					(jobId: string) => asEffect((signal) => run(jobId, signal))
-				])
-			)
-		})
-	};
+	const wrapped: { open?: unknown; window?: unknown; act?: unknown; job?: unknown } = { ...binding };
+	if (open) {
+		wrapped.open = () => wrapRead(open());
+	}
+	if (window) {
+		wrapped.window = (...args: never[]) => wrapRead(window(...args));
+	}
+	if (act) {
+		const actions: Record<string, (input: never) => unknown> = {};
+		for (const [name, run] of Object.entries(act)) {
+			actions[name] = (input: never) =>
+				Effect.tryPromise({
+					try: async () => {
+						const result = await run(input);
+						const wait = job?.[name];
+						if (!wait) {
+							return result;
+						}
+						// SAFETY: wait exists only for actions with an outcome, and client.act returns { output, jobId } for those.
+						const { output, jobId } = result as {
+							readonly output: unknown;
+							readonly jobId: string;
+						};
+						return { output, jobId, outcome: asEffect((signal) => wait(jobId, signal)) };
+					},
+					catch: (cause) => (cause instanceof DecodedActionError ? cause.value : normalizeSyncError(cause))
+				});
+		}
+		wrapped.act = actions;
+	}
+	if (job) {
+		const jobs: Record<string, (jobId: string) => unknown> = {};
+		for (const [name, run] of Object.entries(job)) {
+			jobs[name] = (jobId: string) => asEffect((signal) => run(jobId, signal));
+		}
+		wrapped.job = jobs;
+	}
+	return wrapped;
 }
 
 export function connectEffect<Feeds extends FeedsMap>(
@@ -204,9 +207,12 @@ export function connectEffect<Feeds extends FeedsMap>(
 ): EffectClientTree<Feeds> & { readonly $client: SyncClientControl } {
 	const client = connect(contract, { ...options, codecs: options.codecs ?? effectClientCodecAdapter }, true);
 	const feeds: FeedsMap = contract.feeds;
-	const tree = Object.fromEntries(
-		Object.keys(feeds).map((key) => [key, (params: never) => wrapBinding(client[key]!(params) as RuntimeBinding)])
-	);
+	const tree: Record<string, (params: never) => ReturnType<typeof wrapBinding>> = {};
+	for (const key of Object.keys(feeds)) {
+		// SAFETY: connect returns one RuntimeBinding per contract feed, so client[key] is that feed's binding.
+		tree[key] = (params: never) => wrapBinding(client[key]!(params) as RuntimeBinding);
+	}
+	// SAFETY: tree holds one binding per contract feed, which is the shape EffectClientTree describes.
 	return Object.assign(tree as EffectClientTree<Feeds>, { $client: client.$client });
 }
 

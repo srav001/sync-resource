@@ -726,13 +726,13 @@ describe('native Effect server and client', () => {
 	});
 });
 
-// SAFETY: Type-only assertions; this function must not run.
+// EDGE_CASE: type-only assertions; this function must not run.
 export function effectTypeAssertions(app: ReturnType<typeof effectClient>) {
 	const { impl, options } = effectFixture();
 	// @ts-expect-error Durable outcomes require a transactional log.
 	serveEffect(effectContract, impl, { ...options, log: memoryLog() });
 	// @ts-expect-error The startup Effect requires TenantClock.
-	Effect.runPromise(serveEffect(effectContract, impl, options));
+	void Effect.runPromise(serveEffect(effectContract, impl, options));
 	// @ts-expect-error Lenses are read-only.
 	return app.agenda(params).act;
 }

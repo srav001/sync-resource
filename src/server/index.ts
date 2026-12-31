@@ -300,7 +300,7 @@ export interface SyncServer<Feeds extends Record<string, AnyFeed>> {
 		principal: PrincipalContext,
 		hello: HelloFrame
 	) => { readonly connId: string; readonly welcome: WelcomeFrame };
-	// SAFETY: Pass an exclusively owned HTTP/1.1 socket after the host authenticates the request.
+	// EDGE_CASE: Pass an exclusively owned HTTP/1.1 socket after the host authenticates the request.
 	readonly handleRawSse: (
 		socket: NodeRawSocketLike,
 		principal: PrincipalContext,
@@ -567,7 +567,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 							: syncError('Conflict', 'Action rejected');
 				const response = { ...requestError(reqId, error), actionError: encoded };
 				if (transaction) {
-					// SAFETY: A failed action must roll back domain writes as well as the journal reservation.
+					// EDGE_CASE: A failed action must roll back domain writes as well as the journal reservation.
 					rollback = response;
 					throw error;
 				}

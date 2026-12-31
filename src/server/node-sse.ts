@@ -148,7 +148,7 @@ class NodeSseSink extends NativeSseSink<NodeSseResponseLike> {
 		try {
 			super.terminate(false);
 		} finally {
-			// SAFETY: Ending alone waits for queued bytes on a backed-up socket.
+			// EDGE_CASE: Ending alone waits for queued bytes on a backed-up socket.
 			if (failed) {
 				this.transport.destroy?.();
 			}

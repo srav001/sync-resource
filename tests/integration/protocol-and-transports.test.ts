@@ -10,12 +10,22 @@ import {
 import type { SyncTransport } from '../../src/client/core.ts';
 import { collection, contract, defineCodec } from '../../src/contract/index.ts';
 import { TransportLeader } from '../../src/core/leader.ts';
-import { makeScopeKey, makeSourceScope, readUpgradeHello, serve, ServerKernel, txLog } from '../../src/server/index.ts';
+import {
+	makeScopeKey,
+	makeSourceScope,
+	readUpgradeHello,
+	sendChunkedSnapshot,
+	serve,
+	ServerKernel,
+	txLog
+} from '../../src/server/index.ts';
+import type { ConnectionSink, SyncServer } from '../../src/server/index.ts';
 import {
 	byteLengthUtf8,
 	DEFAULT_MAX_FRAME_BYTES,
 	encodeWireFrame,
 	isJsonObject,
+	parseWireLine,
 	PROTOCOL_VERSION,
 	syncError,
 	UPGRADE_HELLO_MARKER,
@@ -23,9 +33,11 @@ import {
 } from '../../src/shared/index.ts';
 import type {
 	ClientWireFrame,
+	HelloFrame,
 	JsonObject,
 	JsonValue,
 	ResFrame,
+	ResOkFrame,
 	ServerWireFrame,
 	SubFrame
 } from '../../src/shared/index.ts';
@@ -35,6 +47,7 @@ import {
 	rowCodec,
 	paramsCodec,
 	gate,
+	decodeRaw,
 	decodeServer,
 	decodeControlBody,
 	TestPageTransitionEvent,
@@ -44,6 +57,27 @@ import {
 	makeSimpleServer
 } from './helpers/integration-fixtures.ts';
 import type { Row } from './helpers/integration-fixtures.ts';
+
+function attachRestorable(server: Pick<SyncServer<never>, 'attachWebSocket'>, contractVersion: string) {
+	const sent: ServerWireFrame[] = [];
+	const deltas: string[] = [];
+	const session = server.attachWebSocket(
+		{
+			send(raw) {
+				const line = parseWireLine(decodeRaw(raw));
+				if (line.kind === 'frame') {
+					sent.push(decodeServer(line.raw));
+				} else {
+					deltas.push(line.bodyJson);
+				}
+			},
+			close() {}
+		},
+		principal
+	);
+	const hello: HelloFrame = { t: 'hello', v: PROTOCOL_VERSION, clientId: 'restore', contractVersion, term: 1 };
+	return { session, hello, sent, deltas };
+}
 
 function readBoardParam(params: JsonValue): string | undefined {
 	return isJsonObject(params) && typeof params.board === 'string' ? params.board : undefined;
@@ -86,7 +120,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 				await expect.poll(() => win.row('r3')?.title).toBe('after-reset');
 				const postResetAdds = frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : []));
 				expect(postResetAdds.length).toBeGreaterThanOrEqual(2);
-				expect(Math.max(...postResetAdds.map((s) => s.gen))).toBe(2);
+				expect(postResetAdds.reduce((max, s) => Math.max(max, s.gen), -Infinity)).toBe(2);
 			} finally {
 				win.dispose();
 				app.$client.dispose();
@@ -153,8 +187,13 @@ describe('Snapshot cuts and refresh recovery', () => {
 
 				expect(snapshotCalls).toBe(1);
 				await expect.poll(() => win.status()).toBe('live');
-				const subAdds = frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : []));
-				expect(Math.max(...subAdds.map((s) => s.gen))).toBe(2);
+				let maxGen = -Infinity;
+				for (const f of frames) {
+					for (const s of f.t === 'sub' ? (f.add ?? []) : []) {
+						maxGen = Math.max(maxGen, s.gen);
+					}
+				}
+				expect(maxGen).toBe(2);
 
 				await publish({ id: 'r2', score: 2, title: 'after-adopted' });
 				await expect.poll(() => win.row('r2')?.title).toBe('after-adopted');
@@ -224,7 +263,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 		try {
 			await expect.poll(() => win.status()).toBe('live');
 			await expect
-				.poll(() => frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : [])).some((s) => s.gen >= 2))
+				.poll(() => frames.some((f) => f.t === 'sub' && (f.add ?? []).some((s) => s.gen >= 2)))
 				.toBe(true);
 
 			await sse.publish({ id: 'r2', score: 2, title: 'recovered-live' });
@@ -238,7 +277,6 @@ describe('Snapshot cuts and refresh recovery', () => {
 	});
 
 	it('falls back to gen++ register against a legacy server omitting cutOffered and bounds split-instance replay: false loops', async () => {
-		// Case 1: a simulated legacy server omits cutOffered on cursor snapshot response -> falls back cleanly without ack.
 		{
 			const { c, server, publish } = makeSimpleServer();
 			const frames: ClientWireFrame[] = [];
@@ -262,7 +300,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 			try {
 				await expect.poll(() => win.status()).toBe('live');
 				await expect
-					.poll(() => frames.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : [])).some((s) => s.gen === 2))
+					.poll(() => frames.some((f) => f.t === 'sub' && (f.add ?? []).some((s) => s.gen === 2)))
 					.toBe(true);
 				expect(frames.flatMap((f) => (f.t === 'ack' ? f.items : []))).toHaveLength(0);
 				await publish({ id: 'r2', score: 2, title: 'legacy-cut-live' });
@@ -274,7 +312,6 @@ describe('Snapshot cuts and refresh recovery', () => {
 			}
 		}
 
-		// Case 2: split HTTP snapshot & SSE servers with replay: false stop after bounded retries with Unavailable.
 		{
 			const sharedLog = txLog();
 			const sse = makeSimpleServer({ log: sharedLog, replay: false });
@@ -347,7 +384,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 				await win.extend();
 				expect(extendsCount).toBe(1);
 
-				// Disconnect, advance the log while offline, then reconnect -> must fetch a fresh snapshot, not resume.
+				// EDGE_CASE: the log advances while offline, so the reconnect must fetch a fresh snapshot instead of resuming.
 				app.$client.reconnect();
 				await publish({ id: 'r2', score: 2, title: 'missed-while-offline' });
 				await expect.poll(() => snapshots).toBe(2);
@@ -380,14 +417,12 @@ describe('Snapshot cuts and refresh recovery', () => {
 			await expect.poll(() => win.status()).toBe('live');
 			expect(snapshotCalls).toBe(1);
 
-			// First, second, and third independent refreshes must each confirm cleanly with ACK and stay live.
+			const ackItemCount = () => frames.reduce((count, f) => (f.t === 'ack' ? count + f.items.length : count), 0);
 			for (let cycle = 1; cycle <= 3; cycle++) {
-				const ackBefore = frames.flatMap((f) => (f.t === 'ack' ? f.items : [])).length;
+				const ackBefore = ackItemCount();
 				await win.refresh();
 				await expect.poll(() => win.status()).toBe('live');
-				await expect
-					.poll(() => frames.flatMap((f) => (f.t === 'ack' ? f.items : [])).length)
-					.toBeGreaterThan(ackBefore);
+				await expect.poll(() => ackItemCount()).toBeGreaterThan(ackBefore);
 				expect(win.error()).toBeUndefined();
 			}
 
@@ -402,7 +437,6 @@ describe('Snapshot cuts and refresh recovery', () => {
 	});
 
 	it('abandoned replay: false grants are not reused on reconnect and the 3.3.0 finalizeSnapshot call stays compatible', async () => {
-		// (a) Interrupted ACK -> disconnect -> offline edit -> reconnect with replay: false fetches 2 full snapshots.
 		const { c, server, publish } = makeSimpleServer({ replay: false });
 		let snapshotCalls = 0;
 		const sharedCache = memoryCacheAdapter();
@@ -431,13 +465,13 @@ describe('Snapshot cuts and refresh recovery', () => {
 		try {
 			await ackBlocked.promise;
 			await expect.poll(() => snapshotCalls).toBe(1);
-			// Disconnect before ACK confirms the snapshot cut.
+			// EDGE_CASE: disconnect before ACK confirms the snapshot cut.
 			win1.dispose();
 			app1.$client.dispose();
 
 			await publish({ id: 'r2', score: 2, title: 'offline-edit' });
 
-			// Reconnect with the same cached checkpoint: abandoned grant must NOT allow resume.
+			// EDGE_CASE: reconnect with the same cached checkpoint: abandoned grant must NOT allow resume.
 			app2 = connect(c, {
 				tabId: 'tab-1',
 				principalKey: 'p1',
@@ -463,7 +497,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 			server.dispose();
 		}
 
-		// (b) 3.3.0 ServerKernel.finalizeSnapshot(...) compatibility without passing principalId.
+		// EDGE_CASE: 3.3.0 ServerKernel.finalizeSnapshot(...) compatibility without passing principalId.
 		const directLog = txLog();
 		const kernel = new ServerKernel(c, directLog);
 		const sink = {
@@ -522,7 +556,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 		try {
 			await expect.poll(() => win.status()).toBe('live');
 
-			// Two consecutive explicit refreshes completed before delayed registration replies arrive.
+			// EDGE_CASE: two consecutive explicit refreshes completed before delayed registration replies arrive.
 			await win.refresh();
 			await win.refresh();
 
@@ -562,7 +596,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 							snapshotCalls++;
 							if (interceptNextRefresh) {
 								interceptNextRefresh = false;
-								// Server finishes finalizing & granting the snapshot BEFORE client cancels.
+								// EDGE_CASE: server finishes finalizing & granting the snapshot BEFORE client cancels.
 								const response = await server.fetch(req);
 								refreshAbort.abort();
 								return response;
@@ -584,7 +618,6 @@ describe('Snapshot cuts and refresh recovery', () => {
 			await expect(fw.refresh(refreshAbort.signal)).rejects.toMatchObject({ _tag: 'Cancelled' });
 			expect(snapshotCalls).toBe(2);
 
-			// Suspend follower, commit offline edit, resume on same leader connection: must fetch full snapshot #3.
 			followerTarget.dispatchEvent(new TestPageTransitionEvent('pagehide', true));
 			await expect.poll(() => follower.$client.isConnected()).toBe(false);
 
@@ -600,6 +633,33 @@ describe('Snapshot cuts and refresh recovery', () => {
 			leader.$client.dispose();
 			server.dispose();
 		}
+	});
+
+	it('stops writing snapshot chunks once the sink rejects a frame', async () => {
+		const attempts: ServerWireFrame[] = [];
+		const sink: ConnectionSink = {
+			writeFrame(raw) {
+				attempts.push(decodeServer(raw));
+				return attempts.length < 2;
+			},
+			writeCoalescedDelta: () => false,
+			writeHeartbeat: () => false,
+			bufferedBytes: () => 0,
+			close() {}
+		};
+		const frame: ResOkFrame = {
+			t: 'res',
+			reqId: 'read',
+			ok: true,
+			data: {
+				items: Array.from({ length: 6 }, (_, i) => ({ id: `r${i}`, score: i, title: 'row' })),
+				next: 'cursor'
+			}
+		};
+		expect(await sendChunkedSnapshot(sink, frame, { maxChunkItems: 2 })).toBe(false);
+		expect(attempts).toHaveLength(2);
+		expect(attempts[0]).toMatchObject({ chunkId: 0, done: false });
+		expect(attempts[1]).toMatchObject({ chunkId: 1, done: false });
 	});
 });
 
@@ -618,9 +678,9 @@ describe('Control batching and frame limits', () => {
 			expect(controlPosts.length).toBeLessThanOrEqual(3);
 			const firstSubBatch = controlPosts.find((batch) => batch.some((f) => f.t === 'sub'));
 			expect(firstSubBatch).toBeDefined();
-			const orderedBoards = firstSubBatch!
-				.flatMap((f) => (f.t === 'sub' ? (f.add ?? []) : []))
-				.map((spec) => readBoardParam(spec.params));
+			const orderedBoards = firstSubBatch!.flatMap((f) =>
+				f.t === 'sub' ? (f.add ?? []).map((spec) => readBoardParam(spec.params)) : []
+			);
 			expect(orderedBoards).toEqual(Array.from({ length: 16 }, (_, i) => `b-${i}`));
 
 			controlPosts.length = 0;
@@ -724,9 +784,7 @@ describe('Control batching and frame limits', () => {
 				try {
 					await expect.poll(() => wins[3]!.status()).toBe('revoked');
 					expect(wins[3]!.error()?._tag).toBe('Forbidden');
-					await expect
-						.poll(() => wins.filter((_, i) => i !== 3).every((w) => w.status() === 'live'))
-						.toBe(true);
+					await expect.poll(() => wins.every((w, i) => i === 3 || w.status() === 'live')).toBe(true);
 
 					if (kind === 'httpSse') {
 						expect(controlStatuses.every((status) => status === 200)).toBe(true);
@@ -737,7 +795,6 @@ describe('Control batching and frame limits', () => {
 						}
 					}
 
-					// Verify replay release worked on the last allowed window too.
 					await publish({ id: 'r2', score: 2, title: 'after-split-subresult' }, 'b-7');
 					await expect.poll(() => wins[7]!.row('r2')?.title).toBe('after-split-subresult');
 				} finally {
@@ -804,7 +861,6 @@ describe('Control batching and frame limits', () => {
 	});
 
 	it('strips oversized attachedRefs on reconnect to recover via snapshot and marks unsplittable bare specs non-live', async () => {
-		// Case 1: live window with 25 UUID attachedRefs exceeds 1024-byte frame on reconnect -> falls back to bare sub + snapshot.
 		{
 			const limit = 1024;
 			const { c, server, publish } = makeSimpleServer({ maxFrameBytes: limit, attachedCount: 25 });
@@ -835,7 +891,7 @@ describe('Control batching and frame limits', () => {
 			}
 		}
 
-		// Case 2: unsplittable bare SubAddSpec against real server transitions window out of live without harming siblings.
+		// EDGE_CASE: an unsplittable bare SubAddSpec takes the window out of live without harming siblings.
 		{
 			const limit = 256;
 			const { c, server, publish } = makeSimpleServer({ maxFrameBytes: limit });
@@ -946,16 +1002,15 @@ describe('Control batching and frame limits', () => {
 			expect(leader.$client.role()).toBe('leader');
 			expect(follower.$client.role()).toBe('follower');
 
-			// First measure exact overhead with a short title so the second action hits exactly maxFrameBytes (1024).
+			// EDGE_CASE: measure exact overhead with a short title so the second action hits exactly maxFrameBytes (1024).
 			await follower.items({ board: 'x1' }).act.rename({ id: 'r1', title: 'probe' });
 			const probeBytes = sentBytes.at(-1)!;
-			// Note: reqId/mutationId lengths match ('foll.m2' vs 'foll.m1', both 1-digit indices).
+			// EDGE_CASE: reqId/mutationId lengths match ('foll.m2' vs 'foll.m1', both 1-digit indices).
 			const exactTitle = 'a'.repeat(5 + (limit - probeBytes));
 			await follower.items({ board: 'x1' }).act.rename({ id: 'r1', title: exactTitle });
 			expect(sentBytes.at(-1)).toBe(limit);
 			expect(fw.row('r1')?.title).toBe(exactTitle);
 
-			// Oversized action (> maxFrameBytes) must reject promptly with Protocol, roll back optimistic state, and clear pendingActions.
 			const oversized = follower.items({ board: 'x1' }).act.rename({ id: 'r1', title: 'z'.repeat(1200) });
 			await expect(oversized).rejects.toMatchObject({ _tag: 'Protocol' });
 			expect(fw.row('r1')?.title).toBe(exactTitle);
@@ -1080,7 +1135,6 @@ describe('Control batching and frame limits', () => {
 			});
 			await expect.poll(() => oversizedWin!.error()?._tag).toBe('Protocol');
 
-			// Existing valid sibling window MUST remain live with its 1 server subscription intact.
 			expect(validWin.status()).toBe('live');
 			expect(validWin.row('r1')?.title).toBe('initial');
 			expect(server.stats().router.subscriptions).toBe(1);
@@ -1175,7 +1229,7 @@ describe('Control batching and frame limits', () => {
 			expect(leader.$client.role()).toBe('leader');
 			expect(follower.$client.role()).toBe('follower');
 
-			// 1 MiB text input + JSON frame envelope exceeds the 1 MiB negotiated maxFrameBytes.
+			// EDGE_CASE: 1 MiB text input + JSON frame envelope exceeds the 1 MiB negotiated maxFrameBytes.
 			await expect(
 				follower.items({ board: 'x1' }).act.rename({ id: 'r1', title: 'x'.repeat(1024 * 1024) })
 			).rejects.toMatchObject({ _tag: 'Protocol', retryable: false });
@@ -1268,7 +1322,7 @@ describe('WebSocket connections and concurrent reads', () => {
 			await Promise.all(reads);
 			expect(sent.filter((f) => f.t === 'res' && f.ok)).toHaveLength(32);
 
-			// Non-HOL: start gated slow sub, send snapshot req -> snapshot completes while slow sub is still blocked.
+			// EDGE_CASE: non-HOL: start gated slow sub, send snapshot req -> snapshot completes while slow sub is still blocked.
 			const order: string[] = [];
 			const subP = session
 				.onMessage(
@@ -1344,7 +1398,6 @@ describe('WebSocket connections and concurrent reads', () => {
 	it('namespaces upgradeHello under _sr_*, preserves app params/URLs/fragments, and ignores plain WS query params', async () => {
 		const { c, server } = makeSimpleServer();
 		try {
-			// Ordinary app query params must NEVER be misinterpreted by readUpgradeHello; reserved _sr_* params are rejected by both client and server.
 			expect(readUpgradeHello('/ws?clientId=mobile&term=summer&maxFrameBytes=4096&v=99')).toBeUndefined();
 			expect(() =>
 				readUpgradeHello(`/ws?${UPGRADE_HELLO_MARKER}=1&${UPGRADE_HELLO_PREFIX}v=${PROTOCOL_VERSION}`)
@@ -1402,7 +1455,6 @@ describe('WebSocket connections and concurrent reads', () => {
 				}
 			}
 
-			// Client and configured server parser agree on rejecting reserved _sr_* params when upgradeHello is enabled.
 			const reservedTransport = wsTransport(`ws://sync.test/ws?${UPGRADE_HELLO_MARKER}=1&token=1`, {
 				upgradeHello: true,
 				createWebSocket: createTestSocket(server, { useUpgradeHello: true })
@@ -1420,7 +1472,6 @@ describe('WebSocket connections and concurrent reads', () => {
 				)
 			).toThrowError(/reserved/i);
 
-			// Echo absorption, duplicate-hello rejection, and echo racing with sync cancel
 			const upgradeHello = readUpgradeHello(
 				`/ws?${UPGRADE_HELLO_MARKER}=1&${UPGRADE_HELLO_PREFIX}v=${PROTOCOL_VERSION}&${UPGRADE_HELLO_PREFIX}clientId=dup&${UPGRADE_HELLO_PREFIX}contractVersion=${encodeURIComponent(c.version)}&${UPGRADE_HELLO_PREFIX}term=1`
 			)!;
@@ -1459,6 +1510,92 @@ describe('WebSocket connections and concurrent reads', () => {
 				raceSession.onClose();
 			}
 		} finally {
+			server.dispose();
+		}
+	});
+
+	it('joins array-valued Node headers like Headers before parsing an upgrade hello', () => {
+		const fromArrays = readUpgradeHello('/ws', {
+			'x-sync-client-id': ['mobile', 'tab-1'],
+			'x-sync-contract-version': ['v1', 'beta'],
+			'x-sync-term': ['7']
+		});
+		expect(fromArrays).toEqual(
+			readUpgradeHello('/ws', {
+				'x-sync-client-id': 'mobile, tab-1',
+				'x-sync-contract-version': 'v1, beta',
+				'x-sync-term': '7'
+			})
+		);
+		expect(fromArrays).toEqual(
+			readUpgradeHello(
+				'/ws',
+				new Headers([
+					['x-sync-client-id', 'mobile'],
+					['x-sync-client-id', 'tab-1'],
+					['x-sync-contract-version', 'v1'],
+					['x-sync-contract-version', 'beta'],
+					['x-sync-term', '7']
+				])
+			)
+		);
+		expect(fromArrays).toMatchObject({ clientId: 'mobile, tab-1', contractVersion: 'v1, beta', term: 7 });
+	});
+
+	it('restore reports a sub that now denies access as revoked, with no subResult', async () => {
+		const { c, server } = makeSimpleServer({ denyBoard: 'locked' });
+		const { session, hello, sent } = attachRestorable(server, c.version);
+		try {
+			await session.restore(hello, [{ subId: 's1', gen: 2, feed: 'items', params: { board: 'locked' } }]);
+			expect(sent).toEqual([
+				{
+					t: 'revoked',
+					subId: 's1',
+					gen: 2,
+					scope: makeScopeKey('items', { board: 'locked' }),
+					reason: 'denied locked'
+				}
+			]);
+		} finally {
+			session.onClose();
+			server.dispose();
+		}
+	});
+
+	it('restore resumes a sub at the current cut without revoking it and delivers later commits', async () => {
+		const { c, log, server, publish } = makeSimpleServer();
+		const { session, hello, sent, deltas } = attachRestorable(server, c.version);
+		try {
+			await session.restore(hello, [
+				{
+					subId: 's1',
+					gen: 1,
+					feed: 'items',
+					params: { board: 'x1' },
+					at: log.head(principal.tenantId),
+					epoch: log.epoch
+				}
+			]);
+			expect(sent).toEqual([]);
+			await publish({ id: 'r2', score: 2, title: 'after-restore' });
+			await expect.poll(() => deltas.some((json) => json.includes('after-restore'))).toBe(true);
+			expect(sent).toEqual([]);
+		} finally {
+			session.onClose();
+			server.dispose();
+		}
+	});
+
+	it('restore resets a sub whose cursor belongs to an earlier log epoch with reason gap', async () => {
+		const { c, server } = makeSimpleServer();
+		const { session, hello, sent } = attachRestorable(server, c.version);
+		try {
+			await session.restore(hello, [
+				{ subId: 's1', gen: 3, feed: 'items', params: { board: 'x1' }, at: 0, epoch: 'previous-log-epoch' }
+			]);
+			expect(sent).toEqual([{ t: 'reset', subId: 's1', gen: 3, reason: 'gap' }]);
+		} finally {
+			session.onClose();
 			server.dispose();
 		}
 	});
@@ -1504,14 +1641,13 @@ describe('Follower sessions', () => {
 			expect(server.stats().router.subscriptions).toBe(1);
 			const initialTerm = leader.$client.term();
 
-			// Silently stall follower outgoing messages without any pagehide event until leader expires it.
+			// EDGE_CASE: silently stall follower outgoing messages without any pagehide event until leader expires it.
 			suppressOutgoing = true;
 			await expect.poll(() => server.stats().router.subscriptions).toBe(0);
 
-			// Commit while follower is silently expired.
 			await publish({ id: 'r2', score: 2, title: 'missed-while-silent' });
 
-			// Restore follower heartbeats: leader term is unchanged, yet follower must reset & re-register.
+			// EDGE_CASE: restoring follower heartbeats: leader term is unchanged, yet follower must reset & re-register.
 			suppressOutgoing = false;
 			await expect.poll(() => server.stats().router.subscriptions).toBe(1);
 			expect(leader.$client.term()).toBe(initialTerm);
@@ -1534,6 +1670,7 @@ describe('Follower sessions', () => {
 		const inspectedLeaderPort = {
 			send(message: string) {
 				if (message.startsWith('C\t')) {
+					// SAFETY: JSON.parse returns any; the test reads only the optional type and target fields of these messages.
 					const parsed = JSON.parse(message.slice(2)) as { type?: string; target?: string };
 					if (parsed.type === 'reset_session' && parsed.target) {
 						resetTargets.push(parsed.target);
@@ -1563,7 +1700,6 @@ describe('Follower sessions', () => {
 			follower.start();
 			await expect.poll(() => leader.role).toBe('leader');
 
-			// Open and normally dispose 120 tabs.
 			for (let i = 0; i < 120; i++) {
 				const tabId = `ephemeral-${i}`;
 				const temp = new TransportLeader({
@@ -1577,7 +1713,7 @@ describe('Follower sessions', () => {
 				temp.dispose();
 			}
 
-			// If ANY normally closed tab entered #expiredTabs, a same-term ping from that tabId would trigger reset_session.
+			// EDGE_CASE: if ANY normally closed tab entered #expiredTabs, a same-term ping from that tabId would trigger reset_session.
 			const probePort = bus.createTabPort('probe');
 			try {
 				for (let i = 0; i < 120; i++) {
@@ -1659,7 +1795,6 @@ describe('Wire compatibility', () => {
 		});
 
 		try {
-			// (a) HTTP/SSE 3.3.0 client
 			snapshotCalls = 0;
 			const sseApp = connect(c, {
 				multiTab: false,
@@ -1673,7 +1808,6 @@ describe('Wire compatibility', () => {
 				expect(snapshotCalls).toBe(1);
 				expect(sseWin.row('r1')?.title).toBe('v0');
 
-				// Live commit still arrives cleanly.
 				const v1: Row = { id: 'r1', score: 1, title: 'v1' };
 				rows.set('r1', v1);
 				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
@@ -1681,7 +1815,6 @@ describe('Wire compatibility', () => {
 				});
 				await expect.poll(() => sseWin.row('r1')?.title).toBe('v1');
 
-				// Explicit refresh on 3.3.0 SSE client also takes exactly 1 snapshot and stays live.
 				await sseWin.refresh();
 				await expect.poll(() => sseWin.status()).toBe('live');
 				expect(snapshotCalls).toBe(2);
@@ -1690,7 +1823,6 @@ describe('Wire compatibility', () => {
 				sseApp.$client.dispose();
 			}
 
-			// (b) WebSocket 3.3.0 client
 			snapshotCalls = 0;
 			const wsApp = connect(c, {
 				multiTab: false,
@@ -1766,12 +1898,14 @@ describe('Wire compatibility', () => {
 		) => ({
 			send(message: string) {
 				if (message.startsWith('C\t')) {
+					// SAFETY: JSON.parse returns any; this stub only receives the envelopes the client encodes, shaped as declared here.
 					const envelope = JSON.parse(message.slice(2)) as {
 						readonly type?: string;
 						readonly raw?: string;
 						readonly [k: string]: unknown;
 					};
 					if ((envelope.type === 'sub' || envelope.type === 'req') && typeof envelope.raw === 'string') {
+						// SAFETY: envelope.raw is a serialized wire frame, which is always a JSON object.
 						const frame = JSON.parse(envelope.raw) as Record<string, unknown>;
 						if (frame.t === 'sub' && Array.isArray(frame.add)) {
 							frame.add = frame.add.map((spec: Record<string, unknown>) => {
@@ -1797,6 +1931,7 @@ describe('Wire compatibility', () => {
 						if (tabEnd > 0) {
 							const payload = msg.slice(tabEnd + 1);
 							if (payload.startsWith('{"t":"res",')) {
+								// SAFETY: payload starts with the res-frame prefix checked above, so it parses to a ResFrame.
 								const frame = JSON.parse(payload) as ResFrame;
 								listener(`${msg.slice(0, tabEnd + 1)}${JSON.stringify(stripCutOffered(frame))}`);
 								return;
@@ -1847,10 +1982,8 @@ describe('Wire compatibility', () => {
 					await expect.poll(() => lw.status() === 'live' && fw.status() === 'live').toBe(true);
 					expect(leader.$client.role()).toBe('leader');
 					expect(legacyFollower.$client.role()).toBe('follower');
-					// The leader and legacy follower each need exactly one snapshot.
 					expect(snapshotCalls).toBe(2);
 
-					// Live commits reach the legacy follower through the leader's connection.
 					const vNext: Row = { id: 'r1', score: 1, title: `live-${mode}` };
 					rows.set('r1', vNext);
 					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x2' } }, (emit) => {
@@ -1858,12 +1991,10 @@ describe('Wire compatibility', () => {
 					});
 					await expect.poll(() => fw.row('r1')?.title).toBe(`live-${mode}`);
 
-					// Refreshing the legacy follower takes exactly 1 snapshot and stays live.
 					await fw.refresh();
 					await expect.poll(() => fw.status()).toBe('live');
 					expect(snapshotCalls).toBe(3);
 
-					// Refreshing the leader also takes exactly 1 tokened snapshot and stays live.
 					await lw.refresh();
 					await expect.poll(() => lw.status()).toBe('live');
 					expect(snapshotCalls).toBe(4);

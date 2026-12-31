@@ -73,6 +73,7 @@ type EmptyMap = Readonly<Record<never, never>>;
 function resolveActions<Params, TxType, Actions extends ActionsMap>(
 	build?: (action: ActionBuilder<Params, TxType>) => Actions
 ): Actions {
+	// SAFETY: A copy of build's result is Actions; with no build, Actions is the EmptyMap default and the copy is {}.
 	const actions = { ...build?.(buildAction) } as Actions;
 	for (const name of Reflect.ownKeys(actions)) {
 		if (!isRouteName(name)) {

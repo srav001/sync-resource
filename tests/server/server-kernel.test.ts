@@ -383,7 +383,7 @@ describe('kernel routing', () => {
 			writerActorId: writer.actorId,
 			mutationId: request.mutationId
 		});
-		expect(first.lines.slice(2).map(unpack)).toEqual(
+		expect(first.lines.flatMap((line, i) => (i < 2 ? [] : [unpack(line)]))).toEqual(
 			['t1.1@1,t2.1@1,t3.1@1', 't4.1@1'].map((header) => ({
 				header,
 				body: {
@@ -447,7 +447,8 @@ describe('kernel routing', () => {
 		const peers = ['first', 'second', 'multi', 'legacy'].map((id) =>
 			connect(kernel, id, { ...writer, principalId: id })
 		);
-		const [first, second, multi, legacy] = peers.map((peer, index) => {
+		const streams = [];
+		for (const [index, peer] of peers.entries()) {
 			const writes: Uint8Array[] = [];
 			if (index < 3) {
 				peer.conn.sink.writePreEncodedSse = (bytes) => {
@@ -456,8 +457,9 @@ describe('kernel routing', () => {
 				};
 			}
 			subscribe(kernel, peer.conn.connId, sub('tab'), ...(index === 2 ? [sub('other')] : []));
-			return { ...peer, writes };
-		});
+			streams.push({ ...peer, writes });
+		}
+		const [first, second, multi, legacy] = streams;
 		expect(
 			kernel.router.broadcastDelta({
 				sourceScope,
@@ -594,7 +596,7 @@ describe('kernel routing', () => {
 		expect([...(kernel.router.scopeIndex.get(sourceScope) ?? [])]).toEqual([...good.conn.subs.values()]);
 
 		kernel.handleCredit('good', { t: 'credit', items: [{ subId: 'exhausted', gen: 1, add: 1 }] }, 0);
-		expect(good.lines.slice(2).map(unpack)).toEqual([
+		expect(good.lines.flatMap((line, i) => (i < 2 ? [] : [unpack(line)]))).toEqual([
 			{
 				header: 'exhausted@1',
 				body: {
@@ -901,21 +903,25 @@ describe('snapshot cut', () => {
 			actorId: writer.actorId,
 			now: 26
 		});
+		const expectedItems = [];
+		for (const i of groups) {
+			expectedItems.push({
+				key: `text-${i}`,
+				row: { body: `ab${i}` },
+				rev: (15 + i * 8) * REVISION_STRIDE + 1,
+				textGenerations: { body: 1 }
+			});
+		}
+		for (const i of groups) {
+			expectedItems.push(
+				{ key: `new-${i}`, row: i, rev: (10 + i * 8) * REVISION_STRIDE + 1 },
+				{ key: `tail-${i}`, row: 'latest', rev: (17 + i * 8) * REVISION_STRIDE + 1 }
+			);
+		}
 		expect(result).toEqual({
 			at: 26,
 			epoch: 'journal',
-			items: [
-				...groups.map((i) => ({
-					key: `text-${i}`,
-					row: { body: `ab${i}` },
-					rev: (15 + i * 8) * REVISION_STRIDE + 1,
-					textGenerations: { body: 1 }
-				})),
-				...groups.flatMap((i) => [
-					{ key: `new-${i}`, row: i, rev: (10 + i * 8) * REVISION_STRIDE + 1 },
-					{ key: `tail-${i}`, row: 'latest', rev: (17 + i * 8) * REVISION_STRIDE + 1 }
-				])
-			],
+			items: expectedItems,
 			attached: {
 				labels: groups.map((i) => ({ key: `new-${i}`, row: i, rev: (13 + i * 8) * REVISION_STRIDE + 1 }))
 			},
@@ -989,7 +995,11 @@ describe('server kernel fences', () => {
 			).toThrow(expect.objectContaining({ _tag: 'Forbidden' }));
 		}
 		expect(kernel.router.stats().subscriptions).toBe(0);
-		for (const scope of [sourceScope, ...resolved.flatMap((entry) => entry.sourceScopes)]) {
+		const scopes = [sourceScope];
+		for (const entry of resolved) {
+			scopes.push(...entry.sourceScopes);
+		}
+		for (const scope of scopes) {
 			kernel.router.broadcastDelta({
 				sourceScope: scope,
 				epoch: kernel.log.epoch,
@@ -1037,16 +1047,14 @@ describe('server kernel fences', () => {
 		const specs = [sub('pick', 'picked'), sub('map', 'mapped')];
 		subscribe(kernel, 'live', ...specs);
 		kernel.publishCommit({ ...commit, ops: [append] });
-		const add = specs.map((spec) => ({ ...spec, at: 0, epoch: kernel.log.epoch }));
-		const result = kernel.handleSub(
-			'replay',
-			{ t: 'sub', add },
-			add.map((spec) => ({
-				...spec,
-				sourceScopes: [sourceScope]
-			})),
-			0
-		);
+		const add = [];
+		const resolvedAdd = [];
+		for (const spec of specs) {
+			const entry = { ...spec, at: 0, epoch: kernel.log.epoch };
+			add.push(entry);
+			resolvedAdd.push({ ...entry, sourceScopes: [sourceScope] });
+		}
+		const result = kernel.handleSub('replay', { t: 'sub', add }, resolvedAdd, 0);
 		expect(result.frame.results.map(({ status }) => status)).toEqual(['resumed', 'resumed']);
 		kernel.flushCatchUp('replay', result.catchUp, 0);
 		for (const peer of [live, replay]) {
