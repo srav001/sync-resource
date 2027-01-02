@@ -17,6 +17,7 @@ import { connectEffect, effectClientCodecAdapter } from '../../src/client/effect
 import { useValue, useWindow } from '../../src/client/solid.ts';
 import type { SolidLensWindow } from '../../src/client/solid.ts';
 import { collection, contract, defineCodec, lens, value } from '../../src/contract/index.ts';
+import { createMemoryTxLogAdapter, memoryLog } from '../../src/core/log.ts';
 import { ReplicaStore } from '../../src/core/replica.ts';
 import { serveEffect } from '../../src/server/effect.ts';
 import type { ServerImplEffect } from '../../src/server/effect.ts';
@@ -959,6 +960,119 @@ describe('Replica ordering and tombstones', () => {
 		});
 		expect(scope.tombstones.size).toBe(0);
 		expect(scope.prunedThrough).toBe(seq);
+	});
+
+	it('preserves sorted order on removal-only deltas without re-sorting or filtering unaffected siblings', () => {
+		let sortCalls = 0;
+		const replica = new ReplicaStore();
+		const config = {
+			match: (_query: JsonValue | undefined, row: JsonValue) => isJsonObject(row) && row.active !== false,
+			sort: (row: JsonValue) => {
+				sortCalls++;
+				if (!isJsonObject(row) || typeof row.score !== 'number' || typeof row.id !== 'string') {
+					return [0, ''];
+				}
+				return [row.score, row.id];
+			}
+		};
+		replica.openWindow({
+			subId: 'w1',
+			feedName: 'items',
+			scopeKey: 'scope-1',
+			gen: 1,
+			isValue: false,
+			queryKey: 'q1'
+		});
+		replica.openWindow({
+			subId: 'w2',
+			feedName: 'items',
+			scopeKey: 'scope-1',
+			gen: 1,
+			isValue: false,
+			queryKey: 'q2'
+		});
+		const initial = Array.from({ length: 100 }, (_, i) => ({
+			key: `r${i}`,
+			rev: 1,
+			row: { id: `r${i}`, score: i * 10, active: true }
+		}));
+		const siblingRows = Array.from({ length: 10 }, (_, i) => ({
+			key: `s${i}`,
+			rev: 1,
+			row: { id: `s${i}`, score: i * 10, active: true }
+		}));
+		replica.applySnapshot('w1', 1, { epoch: 'e1', at: 1, items: initial, range: {}, next: 'end' }, config);
+		replica.applySnapshot('w2', 1, { epoch: 'e1', at: 1, items: siblingRows, range: {}, next: 'end' }, config);
+		const siblingIdsBefore = replica.readWindowIds('w2');
+		sortCalls = 0;
+
+		replica.applyDelta('w1', 1, {
+			epoch: 'e1',
+			fromExclusive: 1,
+			throughInclusive: 2,
+			ops: [
+				{ op: 'remove', key: 'r10', rev: 2 },
+				{ op: 'remove', key: 'r50', rev: 3 },
+				{ op: 'remove', key: 'r90', rev: 4 }
+			]
+		});
+		expect(sortCalls).toBe(0);
+		expect(replica.readWindowIds('w2')).toBe(siblingIdsBefore);
+
+		replica.applyDelta('w1', 1, {
+			epoch: 'e1',
+			fromExclusive: 2,
+			throughInclusive: 3,
+			ops: [{ op: 'upsert', key: 'r20', rev: 5, row: { id: 'r20', score: 200, active: false } }]
+		});
+		expect(sortCalls).toBe(0);
+		const expected: string[] = [];
+		for (const { key } of initial) {
+			if (key !== 'r10' && key !== 'r20' && key !== 'r50' && key !== 'r90') {
+				expected.push(key);
+			}
+		}
+		expect(replica.readWindowIds('w1')).toEqual(expected);
+	});
+});
+
+describe('Memory log receipts and adapter', () => {
+	it('evicts old completed receipts in finishReceipt before failing and never leaves a stuck in_flight receipt', () => {
+		const log = memoryLog();
+		const beginReceipt = log.beginReceipt.bind(undefined);
+		const finishReceipt = log.finishReceipt.bind(undefined);
+		const key = (mutationId: string) => ({
+			tenantId: 't1',
+			actorId: 'a1',
+			clientNamespace: 'ns1',
+			mutationId
+		});
+		const meta = (now: number) => ({
+			contractVersion: 'v1',
+			action: 'save',
+			paramsHash: 'p',
+			inputHash: 'i',
+			now
+		});
+
+		expect(beginReceipt(key('m1'), meta(1))).toEqual({ kind: 'started' });
+		finishReceipt(key('m1'), { status: 'committed', output: 'a'.repeat(10_000_000), now: 2 });
+		expect(log.getReceipt(key('m1'))?.status).toBe('committed');
+
+		expect(beginReceipt(key('m2'), meta(3))).toEqual({ kind: 'started' });
+		finishReceipt(key('m2'), { status: 'committed', output: 'b'.repeat(10_000_000), now: 4 });
+		expect(log.getReceipt(key('m1'))).toBeUndefined();
+		expect(log.getReceipt(key('m2'))?.status).toBe('committed');
+
+		expect(beginReceipt(key('m3'), meta(5))).toEqual({ kind: 'started' });
+		expect(() => finishReceipt(key('m3'), { status: 'committed', output: 'c'.repeat(17_000_000), now: 6 })).toThrow(
+			expect.objectContaining({ _tag: 'OutcomeUnknown' })
+		);
+		expect(log.getReceipt(key('m2'))).toBeUndefined();
+		expect(log.getReceipt(key('m3'))?.status).toBe('failed');
+
+		const adapter = createMemoryTxLogAdapter();
+		expect('_tier' in adapter).toBe(false);
 	});
 });
 

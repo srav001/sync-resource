@@ -161,7 +161,6 @@ export class TransportLeader {
 	readonly #presenter: EventPresenter;
 	readonly #lines = new Set<(line: string) => void>();
 	readonly #relays = new Set<(frame: ClientWireFrame) => void>();
-	readonly #rawRelays = new Set<(line: string) => void>();
 	readonly #roles = new Set<(role: LeaderRole, term: number) => void>();
 	readonly #closedTabs = new Set<(tabId: string) => void>();
 	readonly #joinedTabs = new Set<(tabId: string) => void>();
@@ -233,10 +232,6 @@ export class TransportLeader {
 
 	onSend(listener: (frame: ClientWireFrame) => void): () => void {
 		return listen(this.#relays, listener);
-	}
-
-	onSendLine(listener: (line: string) => void): () => void {
-		return listen(this.#rawRelays, listener);
 	}
 
 	onRoleChange(listener: (role: LeaderRole, term: number) => void): () => void {
@@ -423,24 +418,24 @@ export class TransportLeader {
 		if (isSuspended(this.#state)) {
 			return;
 		}
-		const leading = this.#state === 'leader';
-		this.#state = 'paused';
-		this.#welcome = undefined;
-		clearInterval(this.#heartbeat);
-		this.#notifyRole();
-		this.#cancelElection();
+		const leading = this.#suspend('paused');
 		if (leading) {
 			this.#sendControl({ type: 'abdicate' });
 		}
+		this.#notifyRole();
 	}
 
 	dispose(): void {
 		if (this.#state === 'disposed') {
 			return;
 		}
-		this.abdicate();
-		this.#state = 'disposed';
-		this.#sendControl({ type: 'close' });
+		const leading = this.#suspend('disposed');
+		if (this.#locks) {
+			if (leading) {
+				this.#sendControl({ type: 'abdicate' });
+			}
+			this.#sendControl({ type: 'close' });
+		}
 		globalThis.removeEventListener?.('pagehide', this.#onHide);
 		globalThis.document?.removeEventListener('freeze', this.#onHide);
 		globalThis.removeEventListener?.('pageshow', this.#onResume);
@@ -451,6 +446,16 @@ export class TransportLeader {
 
 	readonly #onHide = () => this.abdicate();
 	readonly #onResume = () => this.start();
+
+	#suspend(nextState: 'paused' | 'disposed'): boolean {
+		const leading = this.#state === 'leader';
+		this.#state = nextState;
+		this.#welcome = undefined;
+		clearInterval(this.#heartbeat);
+		this.#heartbeat = undefined;
+		this.#cancelElection();
+		return leading;
+	}
 
 	#setRole(role: LeaderRole): void {
 		this.#state = role;
@@ -508,7 +513,7 @@ export class TransportLeader {
 	}
 
 	#endAttempt(attempt: AbortController): void {
-		if (!attempt.signal.aborted) {
+		if (this.#attempt === attempt && !attempt.signal.aborted) {
 			this.#cancelElection();
 			this.#setRole('follower');
 			this.#watchLeader();
@@ -576,7 +581,7 @@ export class TransportLeader {
 	}
 
 	#receive(message: string): void {
-		if (!this.#locks || this.#state === 'paused' || this.#state === 'disposed') {
+		if (!this.#locks || isSuspended(this.#state)) {
 			return;
 		}
 		if (message.startsWith('C	')) {
@@ -742,18 +747,14 @@ export class TransportLeader {
 					listener(value.subId, value.gen, value.error);
 				}
 			} else if (
-				(type === 'sub' || type === 'unsub' || type === 'req' || type === 'ack' || type === 'credit') &&
+				(type === 'sub' || type === 'req' || type === 'ack' || type === 'credit') &&
 				isString(value.raw) &&
-				this.#state === 'leader'
+				this.#state === 'leader' &&
+				this.#relays.size
 			) {
-				for (const listener of this.#rawRelays) {
-					listener(value.raw);
-				}
-				if (this.#relays.size) {
-					const decoded = decodeClientFrame(value.raw);
-					if (decoded.ok && (decoded.value.t === type || (type === 'unsub' && decoded.value.t === 'sub'))) {
-						this.#emitFrame(decoded.value);
-					}
+				const decoded = decodeClientFrame(value.raw);
+				if (decoded.ok && decoded.value.t === type) {
+					this.#relay(decoded.value);
 				}
 			}
 		}
@@ -798,16 +799,6 @@ export class TransportLeader {
 	}
 
 	#relay(frame: ClientWireFrame): void {
-		if (this.#rawRelays.size) {
-			const line = encodeWireFrame(frame);
-			for (const listener of this.#rawRelays) {
-				listener(line);
-			}
-		}
-		this.#emitFrame(frame);
-	}
-
-	#emitFrame(frame: ClientWireFrame): void {
 		for (const listener of this.#relays) {
 			listener(frame);
 		}

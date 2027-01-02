@@ -82,9 +82,12 @@ interface SnapshotPosition {
 	readonly epoch: string;
 }
 
+type EntryPhase = 'unsent' | 'in_flight' | 'retry_queued' | 'acked';
+
 interface Entry {
 	readonly mutation: PendingMutation;
 	readonly order: number;
+	phase: EntryPhase;
 	writes: Map<string, RowRecord | null>;
 	covered: boolean;
 	snapshotOverlap?: SnapshotPosition;
@@ -318,7 +321,7 @@ export class PendingLedger {
 			writtenKeys: new Set(),
 			patchOps: []
 		};
-		const entry: Entry = { mutation, order: ++this.#order, writes: new Map(), covered: false };
+		const entry: Entry = { mutation, order: ++this.#order, phase: 'unsent', writes: new Map(), covered: false };
 		executeApply(entry, (key) =>
 			replica.overlayRows.has(key) ? replica.overlayRows.get(key) : authoritativeRow(replica, key)
 		);
@@ -359,15 +362,16 @@ export class PendingLedger {
 				explicit.add(key);
 			}
 		};
-		for (const { mutation } of this.#entries.values()) {
-			if (mutation.state === 'in_flight' || mutation.state === 'settled') {
-				lock(mutation);
+		for (const entry of this.#entries.values()) {
+			if (entry.phase === 'in_flight') {
+				lock(entry.mutation);
 			}
 		}
-		for (const { mutation } of this.#entries.values()) {
-			if (mutation.state !== 'queued') {
+		for (const entry of this.#entries.values()) {
+			if (entry.phase !== 'unsent' && entry.phase !== 'retry_queued') {
 				continue;
 			}
+			const { mutation } = entry;
 			if (
 				!exclusiveScopes.has(mutation.scopeKey) &&
 				(mutation.conflictKeys.length
@@ -394,14 +398,23 @@ export class PendingLedger {
 	}
 
 	markInFlight(mutation: PendingMutation): number {
-		mutation.state = 'in_flight';
+		const entry = this.#entries.get(mutation.mutationId);
+		if (entry) {
+			entry.phase = 'in_flight';
+		}
+		if (!entry?.covered) {
+			mutation.state = 'in_flight';
+		}
 		return ++mutation.attempt;
 	}
 
 	markRetryAfterReconnect(): void {
-		for (const { mutation } of this.#entries.values()) {
-			if (mutation.state === 'in_flight' || mutation.state === 'settled') {
-				mutation.state = 'queued';
+		for (const entry of this.#entries.values()) {
+			if (entry.phase === 'in_flight') {
+				entry.phase = 'retry_queued';
+				if (!entry.covered) {
+					entry.mutation.state = 'queued';
+				}
 			}
 		}
 	}
@@ -415,8 +428,8 @@ export class PendingLedger {
 			!scope ||
 			!entry ||
 			entry.mutation.scopeKey !== replica.scopeKey ||
-			entry.mutation.attempt === 0 ||
-			entry.mutation.state === 'acked_waiting_coverage'
+			entry.phase === 'unsent' ||
+			entry.phase === 'acked'
 		) {
 			return { affectedKeys: new Set(), cancelled };
 		}
@@ -430,6 +443,7 @@ export class PendingLedger {
 				receipt.at !== undefined &&
 				!this.#hasCoverage(replica, mutation)
 			) {
+				entry.phase = 'acked';
 				mutation.state = 'acked_waiting_coverage';
 				const overlap = entry.snapshotOverlap;
 				if (
@@ -451,16 +465,11 @@ export class PendingLedger {
 				for (const key of creator.mutation.createdKeys) {
 					for (const candidates of [scope.dependencies.get(key), scope.conflicts.get(key)]) {
 						for (const dependent of candidates ?? []) {
-							const pending = dependent.mutation;
-							if (
-								dependent.order > creator.order &&
-								pending.state === 'queued' &&
-								pending.attempt === 0
-							) {
+							if (dependent.order > creator.order && dependent.phase === 'unsent') {
 								this.#remove(scope, dependent, 'failed', dirty);
 								failed.push(dependent);
 								cancelled.push({
-									mutationId: pending.mutationId,
+									mutationId: dependent.mutation.mutationId,
 									error: syncError('Conflict', 'Dependent create failed')
 								});
 							}
@@ -476,7 +485,8 @@ export class PendingLedger {
 		replica: ScopeReplica,
 		changedRows: Iterable<string> = [],
 		includedMutations: readonly string[] = [],
-		snapshot?: SnapshotPosition
+		snapshot?: SnapshotPosition,
+		reconcile = true
 	): LedgerChanges {
 		const scope = this.#scopes.get(replica.scopeKey);
 		if (!scope) {
@@ -486,35 +496,19 @@ export class PendingLedger {
 		for (const key of changedRows) {
 			dirty.set(key, 0);
 		}
-
-		const included = new Set(includedMutations);
-		for (const entry of scope.entries) {
-			const { mutation } = entry;
-			if (entry.covered || mutation.attempt === 0) {
-				continue;
-			}
-			const acked = mutation.state === 'acked_waiting_coverage';
-			if (included.has(mutation.mutationId) || (acked && this.#hasCoverage(replica, mutation))) {
-				this.#remove(scope, entry, 'settled', dirty, acked);
-			} else if (snapshot) {
-				this.#markSnapshotOverlap(entry, dirty, snapshot);
-			}
-		}
-		return this.#rebase(replica, scope, dirty, []);
-	}
-
-	rebaseRows(replica: ScopeReplica, changedRows: ReadonlySet<string>, snapshot?: SnapshotPosition): LedgerChanges {
-		const scope = this.#scopes.get(replica.scopeKey);
-		if (!scope) {
-			return { affectedKeys: new Set(), cancelled: [] };
-		}
-		const dirty = new Map<string, number>();
-		for (const key of changedRows) {
-			dirty.set(key, 0);
-		}
-		if (snapshot) {
+		if (reconcile || snapshot) {
+			const included = reconcile && includedMutations.length ? new Set(includedMutations) : undefined;
 			for (const entry of scope.entries) {
-				if (!entry.covered && entry.mutation.attempt > 0) {
+				if (entry.covered || entry.phase === 'unsent') {
+					continue;
+				}
+				const acked = entry.phase === 'acked';
+				if (
+					reconcile &&
+					(included?.has(entry.mutation.mutationId) || (acked && this.#hasCoverage(replica, entry.mutation)))
+				) {
+					this.#remove(scope, entry, 'settled', dirty, acked);
+				} else if (snapshot) {
 					this.#markSnapshotOverlap(entry, dirty, snapshot);
 				}
 			}
@@ -545,7 +539,7 @@ export class PendingLedger {
 	#markSnapshotOverlap(entry: Entry, dirty: ReadonlyMap<string, number>, snapshot: SnapshotPosition): void {
 		const { mutation } = entry;
 		if (
-			mutation.state !== 'acked_waiting_coverage' ||
+			entry.phase !== 'acked' ||
 			(mutation.ackAt! <= snapshot.at && (!mutation.ackEpoch || mutation.ackEpoch === snapshot.epoch))
 		) {
 			for (const key of mutation.writtenKeys) {
@@ -691,7 +685,7 @@ export class PendingLedger {
 				entry.mutation.writtenKeys = new Set();
 				entry.mutation.patchOps = [];
 				this.#index(scope, entry, true);
-				if (entry.mutation.state === 'queued' && entry.mutation.attempt === 0) {
+				if (entry.phase === 'unsent') {
 					this.#remove(scope, entry, 'failed', dirty);
 					cancelled.push({
 						mutationId: entry.mutation.mutationId,
