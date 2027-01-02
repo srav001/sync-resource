@@ -304,6 +304,8 @@ describe('contract builders', () => {
 		const otherAttachment = collection('labels', base);
 		const version = (notes: AnyFeed) => contract({ notes }).version;
 		const withoutOptions = version(collection('notes', base));
+		// EDGE_CASE: Keep default collection contract hashes identical to 3.5.0 after removing newKey.
+		expect(withoutOptions).toBe('90f17bf8');
 		expect(version(collection('notes', { ...base, query }))).not.toBe(withoutOptions);
 		expect(version(collection('notes', { ...base, meta }))).not.toBe(withoutOptions);
 		expect(version(collection('notes', { ...base, attached: { tags: attachment } }))).not.toBe(withoutOptions);

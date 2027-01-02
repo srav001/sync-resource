@@ -1749,9 +1749,23 @@ describe('Replay-disabled cutGrant flows', () => {
 					await expect.poll(() => fw.status()).toBe('live');
 					expect(snapshotCalls).toBe(3);
 
+					const fwAfterRefresh: Row = { id: 'r1', score: 1, title: `after-fw-refresh-${mode}` };
+					rows.set('r1', fwAfterRefresh);
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x2' } }, (emit) => {
+						emit.upsert(fwAfterRefresh);
+					});
+					await expect.poll(() => fw.row('r1')?.title).toBe(`after-fw-refresh-${mode}`);
+
 					await lw.refresh();
 					await expect.poll(() => lw.status()).toBe('live');
 					expect(snapshotCalls).toBe(4);
+
+					const lwAfterRefresh: Row = { id: 'r1', score: 1, title: `after-lw-refresh-${mode}` };
+					rows.set('r1', lwAfterRefresh);
+					await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
+						emit.upsert(lwAfterRefresh);
+					});
+					await expect.poll(() => lw.row('r1')?.title).toBe(`after-lw-refresh-${mode}`);
 				} finally {
 					lw.dispose();
 					fw.dispose();

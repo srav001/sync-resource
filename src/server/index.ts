@@ -1,3 +1,4 @@
+import { createCodecCache } from '../contract/codec.ts';
 import { standardCodecAdapter } from '../contract/index.ts';
 import type {
 	AnyActionSpec,
@@ -57,19 +58,19 @@ import {
 	actionRejectedResponse,
 	checkNamespace,
 	checkSubScope,
-	codecCache,
 	collectEmission,
-	commitPlan,
 	contractLookup,
-	encodeMutationPlan,
+	encodeMutation,
 	finishFailedMutation,
 	jobStatusRequestPlan,
 	pendingWriteLimiter,
 	persistCommit,
+	prepareCommit,
 	prepareReply,
 	requestError,
 	resetScopePlan,
 	resolvedSub,
+	rollbackSentinel,
 	type MutationExecution,
 	type SnapshotCut,
 	snapshotRequestPlan,
@@ -78,10 +79,9 @@ import {
 	validateMutation,
 	wireJson
 } from './shared.ts';
-import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+import type { ActionHandlers, EmissionPlan, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
 type ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string, AnyFeed>> = Kernel.ServerKernel<Feeds>;
-const rollbackSentinel = syncError('Conflict', 'Transaction rolled back');
 
 export { createMemoryTxLogAdapter, memoryLog, txLog } from '../core/log.ts';
 export type {
@@ -361,7 +361,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 	impl: ServerImpl<NoInfer<Feeds>>,
 	options: ServeOptions<NoInfer<Feeds>>
 ): SyncServer<Feeds> {
-	const codec = codecCache(options.codecs ?? standardCodecAdapter);
+	const codec = createCodecCache(options.codecs ?? standardCodecAdapter);
 	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, Kernel.createLensProjector(codec));
 	const { router, log } = kernel;
 	const withTransaction = transactionRunner(log);
@@ -419,6 +419,42 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			step = plan.next(wire);
 		}
 		return step.value;
+	}
+
+	function encodeBatch<T>({ steps, finish }: EmissionPlan<T>): Awaitable<T> {
+		const encoded = new Array<JsonValue>(steps.length);
+		for (let i = 0; i < steps.length; i++) {
+			const step = steps[i]!;
+			const wire = encode(step.schema, step.value);
+			if (wire instanceof Promise) {
+				const pending: Promise<void>[] = [
+					wire.then((value) => {
+						encoded[i] = value;
+					})
+				];
+				for (let j = i + 1; j < steps.length; j++) {
+					try {
+						const next = encode(steps[j]!.schema, steps[j]!.value);
+						if (next instanceof Promise) {
+							pending.push(
+								next.then((value) => {
+									encoded[j] = value;
+								})
+							);
+						} else {
+							encoded[j] = next;
+						}
+					} catch (cause) {
+						return Promise.allSettled(pending).then(() => {
+							throw cause;
+						});
+					}
+				}
+				return Promise.all(pending).then(() => finish(encoded));
+			}
+			encoded[i] = wire;
+		}
+		return finish(encoded);
 	}
 
 	async function resolveSub(
@@ -516,7 +552,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 	async function mutate(frame: ActionReqFrame, principal: PrincipalContext, signal?: AbortSignal): Promise<ResFrame> {
 		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
 		const { reqId, mutationId, attempt, clientNamespace } = frame;
-		const { sourceScope } = validateMutation(principal, frame, feed.name);
+		const sourceScope = validateMutation(principal, frame, feed.name);
 		const ctx = {
 			principal,
 			params: await decode(feed.params, frame.params),
@@ -564,7 +600,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				});
 				committed = true;
 				changes.close();
-				const planned = encodePlan(encodeMutationPlan(changes, spec, value));
+				const planned = encodeBatch(encodeMutation(changes, spec, value));
 				const { output, jobId, drafts, events } = planned instanceof Promise ? await planned : planned;
 				return persistCommit(mutations, prep.key, frame, principal, sourceScope, drafts, events, output, jobId);
 			} catch (cause) {
@@ -584,8 +620,8 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				return { response };
 			}
 		}
-		const release = withTransaction ? writeLimiter.acquire(principal) : undefined;
-		if (withTransaction && !release) {
+		const writeKey = withTransaction ? writeLimiter.acquire(principal) : undefined;
+		if (withTransaction && writeKey === undefined) {
 			return requestError(reqId, syncError('RateLimited', 'Too many pending mutations'));
 		}
 		try {
@@ -599,7 +635,9 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			}
 			return result.response;
 		} finally {
-			release?.();
+			if (writeKey !== undefined) {
+				writeLimiter.release(writeKey);
+			}
 		}
 	}
 
@@ -674,7 +712,11 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		stopHeartbeat,
 		dispose,
 		attachWebSocket: websocketDriver(kernel, lifecycle, subscriptions, request, applySub, options.limits),
-		commit: async (key, target, write) => encodePlan(commitPlan(kernel, lifecycle.ensureOpen, key, target, write)),
+		async commit(key, target, write) {
+			const plan = prepareCommit(kernel, lifecycle.ensureOpen, key, target, write);
+			const params = encode(plan.params.schema, plan.params.value);
+			return encodeBatch(plan.collect(params instanceof Promise ? await params : params));
+		},
 		resetScope: async (key, target) =>
 			encodePlan(resetScopePlan(kernel, lifecycle.ensureOpen, String(key), target)),
 		async publish(key, scope, payload) {

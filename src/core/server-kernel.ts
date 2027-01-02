@@ -1,5 +1,6 @@
+import { createCodecCache } from '../contract/codec.ts';
 import { ACTOR_FEED_NAME, standardCodecAdapter } from '../contract/index.ts';
-import type { AnyFeed, AnyLensContract, Contract, EffectSchemaLike, RuntimeCodec } from '../contract/index.ts';
+import type { AnyFeed, AnyLensContract, Contract, RuntimeCodec } from '../contract/index.ts';
 import {
 	applyAppendToRope,
 	compareSortKeys,
@@ -10,6 +11,7 @@ import {
 	fnv1aHash,
 	formatSubTarget,
 	inRange,
+	isBoolean,
 	isJsonObject,
 	isJsonValue,
 	isString,
@@ -35,6 +37,8 @@ import type {
 	TextRope,
 	WelcomeFrame
 } from '../shared/index.ts';
+import * as StableJson from '../shared/stableJson.ts';
+export { makeScopeKey } from '../shared/stableJson.ts';
 import {
 	allocateSnapshotSeq,
 	checkRevision,
@@ -180,13 +184,9 @@ export interface MutationSession {
 	finishMutation(key: MutationReceiptKey, result: Parameters<SyncLog['finishReceipt']>[1]): void;
 }
 
-export function makeScopeKey(feedName: string, paramsWire: JsonValue): string {
-	return `${feedName}\0${stableJson(paramsWire)}`;
-}
-
 export function makeSourceScope(tenantId: string, feedName: string, paramsWire: JsonValue): string {
 	checkTenant(tenantId);
-	return `${tenantId}\0${makeScopeKey(feedName, paramsWire)}`;
+	return `${tenantId}\0${StableJson.makeScopeKey(feedName, paramsWire)}`;
 }
 
 export function namespaceMismatch(): SyncError {
@@ -226,17 +226,7 @@ function syncCodec<T>(value: T | Promise<T>): T {
 
 type CodecResolver = (schema: AnyLensContract['from']['item']) => RuntimeCodec<JsonValue, unknown>;
 
-const defaultCodecs = new WeakMap<AnyLensContract['from']['item'], RuntimeCodec<JsonValue, unknown>>();
-
-function resolveDefaultCodec(schema: AnyLensContract['from']['item']): RuntimeCodec<JsonValue, unknown> {
-	let codec = defaultCodecs.get(schema);
-	if (!codec) {
-		// SAFETY: Contract schemas passed here are erased wire schemas compiled by standardCodecAdapter.
-		codec = standardCodecAdapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
-		defaultCodecs.set(schema, codec);
-	}
-	return codec;
-}
+const resolveDefaultCodec = createCodecCache(standardCodecAdapter);
 
 function defaultDecode(schema: AnyLensContract['from']['item'], value: JsonValue): unknown {
 	return syncCodec(resolveDefaultCodec(schema).decode(value));
@@ -268,34 +258,14 @@ export function projectLensFromDecoded<Target>(
 	sourceScope: string,
 	decodedOps: readonly DecodedOp[],
 	encodeTarget: (value: Target) => JsonValue
-): readonly DeltaOp[];
-export function projectLensFromDecoded<Target>(
-	lens: AnyLensContract,
-	sourceScope: string,
-	decodedOps: readonly DecodedOp[],
-	encodeTarget: (value: Target) => JsonValue | Promise<JsonValue>
-): readonly DeltaOp[] | Promise<readonly DeltaOp[]>;
-export function projectLensFromDecoded<Target>(
-	lens: AnyLensContract,
-	sourceScope: string,
-	decodedOps: readonly DecodedOp[],
-	encodeTarget: (value: Target) => JsonValue | Promise<JsonValue>
-): readonly DeltaOp[] | Promise<readonly DeltaOp[]> {
-	const sync: DeltaOp[] = [];
-	let asyncOps: Promise<DeltaOp>[] | undefined;
-	const pushSync = (op: DeltaOp) => {
-		if (asyncOps) {
-			asyncOps.push(Promise.resolve(op));
-		} else {
-			sync.push(op);
-		}
-	};
+): readonly DeltaOp[] {
+	const projected: DeltaOp[] = [];
 	const keyFor = (key: string) => (lens.globallyUniqueKeys ? key : JSON.stringify([sourceScope, key]));
 	for (const op of decodedOps) {
 		if (op.op === 'upsert') {
 			const key = keyFor(op.key);
 			if (lens.where !== undefined && !matchesQuery(lens.from.match, lens.where, op.row)) {
-				pushSync({ op: 'remove', key, rev: op.rev, sourceScope });
+				projected.push({ op: 'remove', key, rev: op.rev, sourceScope });
 				continue;
 			}
 			let target = op.row;
@@ -303,10 +273,9 @@ export function projectLensFromDecoded<Target>(
 				if (!(target instanceof Object) && !isJsonObject(target)) {
 					throw syncError('Protocol', 'Lens pick needs an object row');
 				}
-				const source = target;
 				const picked: Record<PropertyKey, JsonValue> = {};
 				for (const field of lens.pick) {
-					const descriptor = Object.getOwnPropertyDescriptor(source, field);
+					const descriptor = Object.getOwnPropertyDescriptor(target, field);
 					if (descriptor) {
 						picked[field] = descriptor.value;
 					}
@@ -316,39 +285,28 @@ export function projectLensFromDecoded<Target>(
 				// SAFETY: This is the decoded value of lens.from.item.
 				target = lens.map(op.row as never);
 			}
-			const encode = (row: JsonValue): Upsert => ({
+			// SAFETY: The caller chooses the encoder for this lens target.
+			const row = encodeTarget(target as Target);
+			const projectedOp: Upsert = {
 				...op,
 				key,
 				row,
 				sourceScope,
 				textGenerations: lens.map ? undefined : op.textGenerations
-			});
-			// SAFETY: The caller chooses the encoder for this lens target.
-			const wire = encodeTarget(target as Target);
-			if (wire instanceof Promise) {
-				const pending = wire.then(encode);
-				pending.catch(() => undefined);
-				if (asyncOps) {
-					asyncOps.push(pending);
-				} else {
-					asyncOps = sync.map((existing) => Promise.resolve(existing));
-					asyncOps.push(pending);
-				}
-			} else {
-				pushSync(encode(wire));
-			}
+			};
+			projected.push(projectedOp);
 		} else if (op.op === 'remove') {
-			pushSync({ ...op, key: keyFor(op.key), sourceScope });
+			projected.push({ ...op, key: keyFor(op.key), sourceScope });
 		} else if (op.op === 'append') {
 			if (lens.map || lens.where !== undefined) {
 				throw syncError('Conflict', 'Projected append requires a fresh lens snapshot');
 			}
 			if (lens.pick?.includes(op.field)) {
-				pushSync({ ...op, key: keyFor(op.key) });
+				projected.push({ ...op, key: keyFor(op.key) });
 			}
 		}
 	}
-	return asyncOps ? Promise.all(asyncOps) : sync;
+	return projected;
 }
 
 export function decodeLensOps(
@@ -553,10 +511,13 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		at: number,
 		grant: boolean | SnapshotGrantScope | undefined
 	): string | undefined {
-		if (grant === false || grant === true || grant === undefined) {
-			return undefined;
-		}
-		if (grant.subId === undefined || grant.gen === undefined || !grant.cutGrant) {
+		if (
+			grant === undefined ||
+			isBoolean(grant) ||
+			grant.subId === undefined ||
+			grant.gen === undefined ||
+			!grant.cutGrant
+		) {
 			return undefined;
 		}
 		const token = crypto.randomUUID();
@@ -735,7 +696,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				results.push({ subId, gen, status: 'denied', error });
 				continue;
 			}
-			const scopeKey = makeScopeKey(feedName, spec.params);
+			const scopeKey = StableJson.makeScopeKey(feedName, spec.params);
 			const epoch = this.log.epoch;
 			const classKey = stableJson([
 				scopeKey,

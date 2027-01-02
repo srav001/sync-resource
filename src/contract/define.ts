@@ -293,6 +293,8 @@ function feedDescriptor(feed: AnyFeed) {
 		case 'collection':
 			return [
 				...base,
+				// EDGE_CASE: Preserve the 3.5.0 collection descriptor slot after removing newKey.
+				null,
 				feed.query !== undefined,
 				feed.meta !== undefined,
 				attachmentDescriptors(feed.attached),

@@ -331,7 +331,7 @@ function hasWindow({ limit, after }: JsonObject): boolean {
 	return optional(limit, isFiniteNumber) && optional(after, isString);
 }
 
-function isSubAdd(value: unknown, jsonValue: typeof isJsonValue = isJsonValue): value is SubAddSpec {
+function isSubAdd(value: unknown, jsonValue: typeof isJsonValue): value is SubAddSpec {
 	return (
 		isJsonObject(value) &&
 		hasSubTarget(value) &&
@@ -489,7 +489,7 @@ type FrameChecks<F extends { readonly t: string }> = Readonly<
 function hasTag<F extends { readonly t: string }>(
 	value: unknown,
 	checks: FrameChecks<F>,
-	jsonValue = isJsonValue
+	jsonValue: typeof isJsonValue
 ): value is F {
 	if (!isJsonObject(value) || !isString(value.t) || !Object.hasOwn(checks, value.t)) {
 		return false;
@@ -516,12 +516,16 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 };
 type ControlFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'ack' | 'credit' }>;
 
-export function isControlFrame(value: unknown, jsonValue: typeof isJsonValue = isJsonValue): value is ControlFrame {
+function isDefinedJson(value: unknown): value is JsonValue {
+	return value !== undefined;
+}
+
+export function isParsedControlFrame(value: JsonValue | ControlFrame): value is ControlFrame {
 	if (!isJsonObject(value)) {
 		return false;
 	}
 	const { t } = value;
-	return (t === 'sub' || t === 'ack' || t === 'credit') && clientChecks[t](value, jsonValue);
+	return (t === 'sub' || t === 'ack' || t === 'credit') && clientChecks[t](value, isDefinedJson);
 }
 
 const serverChecks: FrameChecks<ServerWireFrame> = {
