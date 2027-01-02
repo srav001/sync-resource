@@ -51,6 +51,7 @@ import type {
 	SyncErrorTag,
 	SyncResult
 } from '../../src/shared/index.ts';
+import { parseBoundedJson } from '../../src/shared/protocol.ts';
 import { appendedUtf8Bytes } from '../../src/shared/stableJson.ts';
 
 describe('JSON, ordering and UTF-8', () => {
@@ -719,6 +720,40 @@ describe('wire protocol', () => {
 		const bytes = encodeUtf8(raw).length;
 		expect(decodeClientFrame(raw, bytes)).toStrictEqual(ok(frame));
 		expectProtocolFailure(decodeClientFrame(raw, bytes - 1), 'Wire payload exceeds its byte limit.');
+	});
+
+	it('enforces bounded JSON depth and finite numbers across decodeClientFrame, event frames, and parseBoundedJson', () => {
+		const deep = `${'['.repeat(129)}1${']'.repeat(129)}`;
+		const validDeep = `${'['.repeat(128)}1${']'.repeat(128)}`;
+		const overflowExp = '1e309';
+		const overflowDigits = `1${'0'.repeat(309)}`;
+		const validExp = '1e2';
+
+		expect(parseBoundedJson(validDeep)).toBeDefined();
+		expect(parseBoundedJson(deep)).toBeUndefined();
+		expect(parseBoundedJson(overflowExp)).toBeUndefined();
+		expect(parseBoundedJson(overflowDigits)).toBeUndefined();
+		expect(parseBoundedJson(validExp)).toBe(100);
+		expect(parseBoundedJson('{invalid')).toBeUndefined();
+
+		const clientAction = (inputRaw: string) =>
+			`{"t":"req","reqId":"r1","op":"action","feed":"notes","params":{},"action":"add","input":${inputRaw},"mutationId":"m1","attempt":1,"clientNamespace":"c1"}`;
+		expect(decodeClientFrame(clientAction(validExp)).ok).toBe(true);
+		expectProtocolFailure(decodeClientFrame(clientAction(deep)));
+		expectProtocolFailure(decodeClientFrame(clientAction(overflowExp)));
+		expectProtocolFailure(decodeClientFrame(clientAction(overflowDigits)));
+
+		const clientSub = (paramsRaw: string) =>
+			`{"t":"sub","add":[{"subId":"s1","gen":1,"feed":"notes","params":${paramsRaw}}]}`;
+		expect(decodeClientFrame(clientSub('{"board":"a"}')).ok).toBe(true);
+		expectProtocolFailure(decodeClientFrame(clientSub(deep)));
+		expectProtocolFailure(decodeClientFrame(clientSub(overflowExp)));
+
+		const serverEvent = (payloadRaw: string) =>
+			`{"t":"event","subId":"s1","gen":1,"eventId":"e1","payload":${payloadRaw}}`;
+		expect(decodeServerFrame(serverEvent('{"ok":true}')).ok).toBe(true);
+		expectProtocolFailure(decodeServerFrame(serverEvent(deep)));
+		expectProtocolFailure(decodeServerFrame(serverEvent(overflowExp)));
 	});
 });
 

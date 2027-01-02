@@ -78,7 +78,6 @@ describe('contract builders', () => {
 			query,
 			meta,
 			attached,
-			newKey: 'id',
 			sort: (row) => [row.rank, row.id],
 			match: (filter, row) => row.rank >= filter.min,
 			replay,
@@ -97,7 +96,7 @@ describe('contract builders', () => {
 				remove: action({ input: Schema.String, retry: 'safe', apply: (tx, id) => tx.remove(id) })
 			})
 		});
-		expect(notes).toMatchObject({ query, meta, attached, newKey: 'id', replay });
+		expect(notes).toMatchObject({ query, meta, attached, replay });
 		expect(notes.sort?.(draft)).toStrictEqual([4, 'n']);
 		expect(notes.match?.({ min: 4 }, draft)).toBe(true);
 		expect(notes.match?.({ min: 5 }, draft)).toBe(false);
@@ -311,11 +310,6 @@ describe('contract builders', () => {
 		expect(version(collection('notes', { ...base, attached: { related: attachment } }))).not.toBe(
 			version(collection('notes', { ...base, attached: { related: otherAttachment } }))
 		);
-
-		const makeVersion = (source: typeof base | (typeof base & { newKey: 'id' | 'alternate' })) =>
-			contract({ notes: collection('notes', source) }).version;
-		expect(makeVersion(base)).not.toBe(makeVersion({ ...base, newKey: 'id' }));
-		expect(makeVersion({ ...base, newKey: 'id' })).not.toBe(makeVersion({ ...base, newKey: 'alternate' }));
 
 		const actionVersion = (name: string, retry: 'safe' | 'unsafe', withOutcome: boolean) =>
 			contract({
@@ -539,8 +533,6 @@ describe('Effect Schema compatibility', () => {
 			defineCodec({ decode: (wire: bigint) => wire, encode: (value: bigint) => value });
 			// @ts-expect-error Decoding requires an Effect service.
 			value('service', { params, item: needsService });
-			// @ts-expect-error A generated key must belong to a string field.
-			collection('numeric-key', { ...base, newKey: 'rank' });
 			const notes = collection('notes', base);
 			// @ts-expect-error The source row has no missing field.
 			lens('invalid-pick', { params, from: notes, pick: ['missing'] });

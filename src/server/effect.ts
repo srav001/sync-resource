@@ -28,7 +28,7 @@ import type {
 import type { SyncLogConfig, TxLogStorageAdapter } from '../core/log.ts';
 import * as Kernel from '../core/server-kernel.ts';
 import type { KernelLimits, PrincipalContext, ResolvedSub } from '../core/server-kernel.ts';
-import { fromWireError, isSyncError, syncError } from '../shared/index.ts';
+import { isSyncError, syncError } from '../shared/index.ts';
 import type {
 	ActionReqFrame,
 	HelloFrame,
@@ -53,7 +53,6 @@ import {
 	queryFields,
 	readBody,
 	readLimit,
-	requestError,
 	requestId,
 	responseJson,
 	routeMatcher,
@@ -75,28 +74,33 @@ import type {
 export { readHello, readUpgradeHello } from './http.ts';
 import type { NodeSseResponseLike } from './node-sse.ts';
 import {
-	commitPlan,
+	actionRejectedResponse,
 	checkNamespace,
 	checkSubScope,
 	codecCache,
-	commitValue,
-	contractLookup,
-	jobStatusRequestPlan,
-	lensProjector,
 	collectEmission,
+	commitPlan,
+	contractLookup,
+	encodeMutationPlan,
+	finishFailedMutation,
+	jobStatusRequestPlan,
+	pendingWriteLimiter,
 	persistCommit,
 	prepareReply,
+	requestError,
 	resetScopePlan,
 	resolvedSub,
 	type MutationExecution,
 	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
-	transactionKernel,
 	transactionRunner,
+	validateMutation,
 	wireJson
 } from './shared.ts';
-import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+import type { ActionHandlers, EncodePlan, EncodeStep, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+
+const rollbackSentinel = syncError('Conflict', 'Transaction rolled back');
 
 function codecError(cause: unknown): SyncError {
 	return isSyncError(cause)
@@ -110,8 +114,26 @@ type JsonCodec = Schema.toCodecJson<ServiceFreeSchema>;
 interface CompiledEffectCodec {
 	readonly decode: ReturnType<typeof Schema.decodeUnknownEffect<JsonCodec>>;
 	readonly encode: ReturnType<typeof Schema.encodeEffect<JsonCodec>>;
+	readonly runtime: RuntimeCodec<JsonValue, unknown>;
 }
 const jsonCodecs = new WeakMap<Schema.Top, CompiledEffectCodec>();
+const adapterCodecs = new WeakMap<CodecAdapter, ReturnType<typeof codecCache>>();
+
+function unwrapSchemaExit<A>(exit: Exit.Exit<A, Schema.SchemaError>): A {
+	if (Exit.isSuccess(exit)) {
+		return exit.value;
+	}
+	throw codecError(Cause.squash(exit.cause));
+}
+
+function runSchema<A>(effect: Effect.Effect<A, Schema.SchemaError>): A | Promise<A> {
+	const fiber = Effect.runFork(effect);
+	const polled = fiber.pollUnsafe();
+	if (polled) {
+		return unwrapSchemaExit(polled);
+	}
+	return Effect.runPromiseExit(Fiber.join(fiber)).then(unwrapSchemaExit);
+}
 
 function effectJsonCodec(schema: Schema.Top): CompiledEffectCodec {
 	const cached = jsonCodecs.get(schema);
@@ -120,9 +142,31 @@ function effectJsonCodec(schema: Schema.Top): CompiledEffectCodec {
 	}
 	// SAFETY: Contract schemas are constrained to codecs that require no services.
 	const json = Schema.toCodecJson(schema as ServiceFreeSchema);
-	const codec = { decode: Schema.decodeUnknownEffect(json), encode: Schema.encodeEffect(json) };
+	const decode = Schema.decodeUnknownEffect(json);
+	const encode = Schema.encodeEffect(json);
+	const codec: CompiledEffectCodec = {
+		decode,
+		encode,
+		runtime: {
+			decode: (wire) => runSchema(decode(wire)),
+			encode: (value) => runSchema(encode(value))
+		}
+	};
 	jsonCodecs.set(schema, codec);
 	return codec;
+}
+
+function cachedCodec(adapter: CodecAdapter): ReturnType<typeof codecCache> {
+	let resolve = adapterCodecs.get(adapter);
+	if (!resolve) {
+		resolve = codecCache(adapter);
+		adapterCodecs.set(adapter, resolve);
+	}
+	return resolve;
+}
+
+function isSchemaKey(value: unknown): value is AnyActionSpec['input'] {
+	return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
 function runCodec<A>(operation: () => A | Promise<A>): Effect.Effect<A, SyncError> {
@@ -131,22 +175,42 @@ function runCodec<A>(operation: () => A | Promise<A>): Effect.Effect<A, SyncErro
 	);
 }
 
+function decodeWithCache(
+	adapter: CodecAdapter,
+	resolve: ReturnType<typeof codecCache>,
+	schema: AnyActionSpec['input'],
+	wire: JsonValue
+): Effect.Effect<unknown, SyncError> {
+	return adapter === effectCodecAdapter && Schema.isSchema(schema)
+		? Effect.mapError(effectJsonCodec(schema).decode(wire), codecError)
+		: runCodec(() => resolve(schema).decode(wire));
+}
+
+function encodeWithCache<T>(
+	adapter: CodecAdapter,
+	resolve: ReturnType<typeof codecCache>,
+	schema: AnyActionSpec['input'],
+	value: T
+): Effect.Effect<JsonValue, SyncError> {
+	return adapter === effectCodecAdapter && Schema.isSchema(schema)
+		? Effect.mapError(effectJsonCodec(schema).encode(value), codecError)
+		: Effect.flatMap(
+				runCodec(() => resolve(schema).encode(value)),
+				(wire) => Effect.try({ try: () => wireJson(wire), catch: codecError })
+			);
+}
+
 export function decodeWithEffect<S>(
 	schema: S,
 	wire: JsonValue,
 	adapter: CodecAdapter = effectCodecAdapter
 ): Effect.Effect<Val<S>, SyncError> {
 	return Effect.suspend(() => {
-		if (adapter !== effectCodecAdapter || !Schema.isSchema(schema)) {
-			return runCodec(() => adapter.compile(schema).decode(wire));
-		}
-		return effectJsonCodec(schema)
-			.decode(wire)
-			.pipe(
-				Effect.mapError(codecError),
-				// SAFETY: effectJsonCodec(schema) decodes to the value type of this schema, so the decoded value is Val<S>.
-				Effect.map((value) => value as Val<S>)
-			);
+		const decoded = isSchemaKey(schema)
+			? decodeWithCache(adapter, cachedCodec(adapter), schema, wire)
+			: runCodec(() => adapter.compile(schema).decode(wire));
+		// SAFETY: Decoded using schema S's codec, so the result has type Val<S>.
+		return Effect.map(decoded, (value) => value as Val<S>);
 	});
 }
 
@@ -156,8 +220,8 @@ export function encodeWithEffect<S>(
 	adapter: CodecAdapter = effectCodecAdapter
 ): Effect.Effect<JsonValue, SyncError> {
 	return Effect.suspend(() =>
-		adapter === effectCodecAdapter && Schema.isSchema(schema)
-			? effectJsonCodec(schema).encode(value).pipe(Effect.mapError(codecError))
+		isSchemaKey(schema)
+			? encodeWithCache(adapter, cachedCodec(adapter), schema, value)
 			: runCodec(() => adapter.compile(schema).encode(value)).pipe(
 					Effect.flatMap((wire) => Effect.try({ try: () => wireJson(wire), catch: codecError }))
 				)
@@ -169,12 +233,8 @@ export const effectCodecAdapter: CodecAdapter = {
 		if (!Schema.isSchema(schema)) {
 			return standardCodecAdapter.compile(schema);
 		}
-		return {
-			decode: (wire) => Effect.runPromise(decodeWithEffect<S>(schema, wire)),
-			// SAFETY: encodeWithEffect encodes through schema's codec, whose wire type is Wire<S>.
-			encode: (value) =>
-				Effect.runPromise(Effect.map(encodeWithEffect<S>(schema, value), (wire) => wire as Wire<S>))
-		};
+		// SAFETY: effectJsonCodec(schema).runtime decodes to Val<S> and encodes to JSON Wire<S>.
+		return effectJsonCodec(schema).runtime as RuntimeCodec<Wire<S>, Val<S>>;
 	}
 };
 
@@ -376,18 +436,11 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 	context: Context.Context<Exclude<R, Scope.Scope | Tracer.ParentSpan>>
 ): EffectSyncServer<Feeds> {
 	const adapter = options.codecs ?? effectCodecAdapter;
-	const codec = codecCache(adapter);
-	const replayCodec: typeof codec = (schema) =>
-		adapter === effectCodecAdapter && Schema.isSchema(schema)
-			? {
-					decode: (value) => Effect.runSync(effectJsonCodec(schema).decode(value)),
-					encode: (value) => Effect.runSync(effectJsonCodec(schema).encode(value))
-				}
-			: codec(schema);
-	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, lensProjector(replayCodec));
+	const codec = cachedCodec(adapter);
+	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, Kernel.createLensProjector(codec));
 	const { router, log, limits } = kernel;
 	const withTransaction = transactionRunner(log);
-	const transactions = new Map<string, number>();
+	const writeLimiter = pendingWriteLimiter(limits.maxPendingWritesPerPrincipal);
 	const lifecycle = createServerLifecycle(kernel);
 	const subscriptions = orderedSubscriptions(kernel);
 	const match = routeMatcher(options.prefix, limits.maxFrameBytes);
@@ -406,26 +459,23 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		);
 	}
 
-	function decode(schema: AnyActionSpec['input'], value: JsonValue): Effect.Effect<unknown, SyncError> {
-		return adapter === effectCodecAdapter && Schema.isSchema(schema)
-			? Effect.mapError(effectJsonCodec(schema).decode(value), codecError)
-			: runCodec(() => codec(schema).decode(value));
-	}
-
-	function encode<T>(schema: AnyActionSpec['input'], value: T): Effect.Effect<JsonValue, SyncError> {
-		return adapter === effectCodecAdapter && Schema.isSchema(schema)
-			? Effect.mapError(effectJsonCodec(schema).encode(value), codecError)
-			: Effect.flatMap(
-					runCodec(() => codec(schema).encode(value)),
-					(wire) => syncStep(() => wireJson(wire))
-				);
-	}
+	const decode = (schema: AnyActionSpec['input'], value: JsonValue) => decodeWithCache(adapter, codec, schema, value);
+	const encode = <T>(schema: AnyActionSpec['input'], value: T) => encodeWithCache(adapter, codec, schema, value);
 
 	const encodePlan = Effect.fnUntraced(function* <T>(plan: EncodePlan<T>) {
-		let step = yield* syncStep(() => plan.next());
+		let step: IteratorResult<EncodeStep, T>;
+		try {
+			step = plan.next();
+		} catch (cause) {
+			return yield* Effect.fail(unavailable(cause));
+		}
 		while (!step.done) {
 			const wire = yield* encode(step.value.schema, step.value.value);
-			step = yield* syncStep(() => plan.next(wire));
+			try {
+				step = plan.next(wire);
+			} catch (cause) {
+				return yield* Effect.fail(unavailable(cause));
+			}
 		}
 		return step.value;
 	});
@@ -524,22 +574,13 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		cause: unknown,
 		committing = false
 	): Effect.Effect<ResErrFrame> {
-		if (isSyncError(cause)) {
-			return Effect.succeed(requestError(reqId, cause));
+		if (isSyncError(cause) || spec.error === undefined) {
+			return Effect.succeed(actionRejectedResponse(reqId, committing, cause));
 		}
-		const fallback = requestError(
-			reqId,
-			committing ? syncError('OutcomeUnknown', 'Mutation outcome is unknown', { cause }) : cause
-		);
-		return spec.error === undefined
-			? Effect.succeed(fallback)
-			: Effect.match(encode(spec.error, cause), {
-					onFailure: () => fallback,
-					onSuccess: (actionError) => ({
-						...requestError(reqId, syncError(committing ? 'Conflict' : 'Forbidden', 'Action rejected')),
-						actionError
-					})
-				});
+		return Effect.match(encode(spec.error, cause), {
+			onFailure: () => actionRejectedResponse(reqId, committing, cause),
+			onSuccess: (actionError) => actionRejectedResponse(reqId, committing, cause, actionError)
+		});
 	}
 
 	const status = Effect.fnUntraced(function* (frame: JobStatusReqFrame, principal: PrincipalContext) {
@@ -555,13 +596,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 	const mutate = Effect.fnUntraced(function* (frame: ActionReqFrame, principal: PrincipalContext) {
 		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
 		const { reqId, mutationId, attempt, clientNamespace } = frame;
-		if (!mutationId || !clientNamespace) {
-			return yield* Effect.fail(
-				syncError('Validation', 'A mutation requires a mutation ID and client namespace')
-			);
-		}
-		checkNamespace(principal, clientNamespace);
-		const sourceScope = Kernel.makeSourceScope(principal.tenantId, feed.name, frame.params);
+		const { sourceScope } = yield* syncStep(() => validateMutation(principal, frame, feed.name));
 		const ctx = {
 			principal,
 			params: yield* decode(feed.params, frame.params),
@@ -579,13 +614,13 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		}
 		let rollback: ResErrFrame | undefined;
 		const execute = Effect.fnUntraced(function* (
-			mutations: Kernel.ServerKernel,
+			mutations: Kernel.MutationSession,
 			transaction?: TxLogStorageAdapter
 		): Effect.fn.Return<MutationExecution, SyncError, R> {
 			rollback = undefined;
 			const prep = mutations.prepareMutation(principal, frame, spec);
 			if (prep.kind !== 'execute') {
-				return { response: prepareReply(reqId, prep, requestError) };
+				return { response: prepareReply(reqId, prep) };
 			}
 			const { key } = prep;
 			const changes = collectEmission(feed, principal.tenantId, sourceScope, eventFeed);
@@ -611,23 +646,10 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					if ('error' in committed) {
 						return { response: committed };
 					}
-					const job = commitValue(spec.outcome !== undefined, committed.value);
-					const output = spec.output === undefined ? undefined : yield* encode(spec.output, job.output);
-					const drafts = yield* Effect.forEach(changes.ops, (op) =>
-						'op' in op ? Effect.succeed(op) : encodePlan(op)
+					const { output, jobId, drafts, events } = yield* encodePlan(
+						encodeMutationPlan(changes, spec, committed.value)
 					);
-					const emitted = yield* Effect.forEach(changes.events, encodePlan);
-					return persistCommit(
-						mutations,
-						key,
-						frame,
-						principal,
-						sourceScope,
-						drafts,
-						emitted,
-						output,
-						job.jobId
-					);
+					return persistCommit(mutations, key, frame, principal, sourceScope, drafts, events, output, jobId);
 				}),
 				(cause) =>
 					Effect.sync(() => {
@@ -643,35 +665,24 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 			if (!result.response.ok) {
 				if (transaction) {
 					rollback = result.response;
-					return yield* Effect.fail(fromWireError(result.response.error));
+					return yield* Effect.fail(rollbackSentinel);
 				}
-				mutations.finishMutation(key, {
-					status: 'failed',
-					error: result.response.error,
-					actionError: result.response.actionError,
-					now: Date.now()
-				});
+				finishFailedMutation(mutations, key, result.response);
 			}
 			return result;
 		});
 
 		const committed = yield* Effect.uninterruptible(
 			Effect.gen(function* () {
-				const actor = JSON.stringify([principal.tenantId, principal.actorId]);
-				const pending = transactions.get(actor) ?? 0;
-				if (withTransaction) {
-					if (pending >= limits.maxPendingWritesPerPrincipal) {
-						return {
-							response: requestError(reqId, syncError('RateLimited', 'Too many pending mutations'))
-						};
-					}
-					transactions.set(actor, pending + 1);
+				const release = withTransaction ? writeLimiter.acquire(principal) : undefined;
+				if (withTransaction && !release) {
+					return {
+						response: requestError(reqId, syncError('RateLimited', 'Too many pending mutations'))
+					};
 				}
 				try {
 					const result = withTransaction
-						? yield* runTransaction(withTransaction, (tx) =>
-								execute(transactionKernel(kernel, tx, withTransaction), tx)
-							).pipe(
+						? yield* runTransaction(withTransaction, (tx) => execute(kernel.mutationSession(tx), tx)).pipe(
 								Effect.catch((cause) =>
 									Effect.succeed({ response: rollback ?? requestError(reqId, cause) })
 								)
@@ -687,14 +698,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					}
 					return { response: result.response };
 				} finally {
-					if (withTransaction) {
-						const remaining = (transactions.get(actor) ?? 1) - 1;
-						if (remaining === 0) {
-							transactions.delete(actor);
-						} else {
-							transactions.set(actor, remaining);
-						}
-					}
+					release?.();
 				}
 			})
 		);
@@ -751,7 +755,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 								);
 								break;
 							case 'ack':
-								subscriptions.confirm(control.session, subscriptions.ack(control.session, frame));
+								subscriptions.confirm(control.session, frame);
 								break;
 							case 'credit':
 								subscriptions.credit(control.session, frame);
@@ -771,20 +775,18 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 	});
 
 	function handleRequestEffect(incoming: Request): Effect.Effect<Response> {
-		return Effect.withFiber((fiber) =>
-			Effect.suspend(() => {
-				const { signal } = incoming;
-				if (signal.aborted) {
-					return Effect.succeed(responseJson(requestError('', cancelledRequest())));
-				}
-				const abort = () => fiber.interruptUnsafe();
-				signal.addEventListener('abort', abort, { once: true });
-				return Effect.ensuring(
-					withServices(routeRequest(incoming)),
-					Effect.sync(() => signal.removeEventListener('abort', abort))
-				);
-			})
-		);
+		return Effect.withFiber((fiber) => {
+			const { signal } = incoming;
+			if (signal.aborted) {
+				return Effect.succeed(responseJson(requestError('', cancelledRequest())));
+			}
+			const abort = () => fiber.interruptUnsafe();
+			signal.addEventListener('abort', abort, { once: true });
+			return Effect.ensuring(
+				withServices(routeRequest(incoming)),
+				Effect.sync(() => signal.removeEventListener('abort', abort))
+			);
+		});
 	}
 
 	const run = <A>(effect: Effect.Effect<A, never, R>, signal?: AbortSignal) =>

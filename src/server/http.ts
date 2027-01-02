@@ -10,8 +10,6 @@ import {
 	isFiniteNumber,
 	isJsonObject,
 	isString,
-	isJsonValue,
-	isSyncError,
 	PROTOCOL_VERSION,
 	syncError,
 	UPGRADE_HELLO_MARKER,
@@ -25,7 +23,6 @@ import type {
 	HelloFrame,
 	JsonValue,
 	ReqFrame,
-	ResErrFrame,
 	ResFrame,
 	ResOkFrame,
 	ServerWireFrame,
@@ -34,11 +31,11 @@ import type {
 	SubResultEntry,
 	SubResultFrame
 } from '../shared/index.ts';
-import { isControlFrame, isSubId } from '../shared/protocol.ts';
+import { isControlFrame, isSubId, parseBoundedJson } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
 import { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
-import { checkNamespace, protocol } from './shared.ts';
+import { protocol, requestError } from './shared.ts';
 
 export interface WebSocketLike {
 	send(data: string | Uint8Array): void;
@@ -126,15 +123,18 @@ export async function sendChunkedSnapshot(
 		return raw;
 	});
 	const first = prefix(true);
-	const unchunkedBytes = byteLengthUtf8(first) + totalBytes + raws.length + 2;
+	const firstBytes = byteLengthUtf8(first);
+	const unchunkedBytes = firstBytes + totalBytes + raws.length + 2;
 	if (raws.length <= maxItems && unchunkedBytes <= maxFrameBytes) {
 		return active() && sink.writeFrame(`${first}${raws.join(',')}]}}`);
 	}
+	const nextPrefix = prefix(false);
+	const nextPrefixBytes = byteLengthUtf8(nextPrefix);
 	const chunks: { readonly start: number; readonly end: number }[] = [];
 	let offset = 0;
 	while (offset < raws.length) {
 		const id = chunks.length;
-		let bytes = byteLengthUtf8(`${prefix(id === 0)}]},"chunkId":${id},"done":false}`);
+		let bytes = (id === 0 ? firstBytes : nextPrefixBytes) + byteLengthUtf8(`]},"chunkId":${id},"done":false}`);
 		if (bytes > maxFrameBytes) {
 			throw protocol('Snapshot metadata exceeds its frame limit');
 		}
@@ -162,7 +162,9 @@ export async function sendChunkedSnapshot(
 		}
 		// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: slice().join() is faster than copying the range in a loop.
 		const part = raws.slice(start, end).join(',');
-		if (!sink.writeFrame(`${prefix(id === 0)}${part}]},"chunkId":${id},"done":${end === raws.length}}`)) {
+		if (
+			!sink.writeFrame(`${id === 0 ? first : nextPrefix}${part}]},"chunkId":${id},"done":${end === raws.length}}`)
+		) {
 			return false;
 		}
 	}
@@ -193,17 +195,6 @@ export interface SyncHttpDriver {
 export interface SyncHttpOptions {
 	readonly authenticate: (request: Request) => PrincipalContext | Promise<PrincipalContext>;
 	readonly prefix?: string;
-}
-
-export function requestError(reqId: string, cause: unknown): ResErrFrame {
-	const error = isSyncError(cause) ? cause : syncError('Unavailable', 'Synchronization failed', { cause });
-	return {
-		t: 'res',
-		reqId,
-		ok: false,
-		error: error.toWire(),
-		outcomeUnknown: error._tag === 'OutcomeUnknown' || undefined
-	};
 }
 
 function parseHelloFields(
@@ -304,16 +295,11 @@ export function handleNodeSseRequest<T>(
 }
 
 function parseJson(raw: string): JsonValue {
-	let failure: unknown;
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (isJsonValue(parsed)) {
-			return parsed;
-		}
-	} catch (cause) {
-		failure = cause;
+	const parsed = parseBoundedJson(raw);
+	if (parsed !== undefined) {
+		return parsed;
 	}
-	throw syncError('Protocol', 'Invalid JSON', { cause: failure });
+	throw syncError('Protocol', 'Invalid JSON');
 }
 
 export async function readBody(request: Request, maxBytes: number, signal = request.signal): Promise<JsonValue> {
@@ -422,6 +408,10 @@ function integer(value: unknown, minimum: number): value is number {
 	return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= minimum;
 }
 
+function trustedJsonValue(value: unknown): value is JsonValue {
+	return value !== undefined;
+}
+
 export function httpControls(
 	kernel: SyncHttpDriver['kernel'],
 	incoming: Request,
@@ -448,7 +438,7 @@ export function httpControls(
 	}
 	const entries: readonly JsonValue[] = Array.isArray(body) ? body : [body];
 	const frames = entries.map((entry) => {
-		if (!isControlFrame(entry)) {
+		if (!isControlFrame(entry, trustedJsonValue)) {
 			throw protocol('Unsupported or invalid control frame');
 		}
 		// EDGE_CASE: Also enforce the negotiated per-frame budget after parsing the bounded batch.
@@ -784,7 +774,7 @@ type ApplySub = (
 	principal: PrincipalContext,
 	frame: SubFrame,
 	revoked: readonly string[],
-	signal: AbortSignal
+	signal?: AbortSignal
 ) => Promise<SubApplication>;
 
 export function orderedSubscriptions(kernel: ServerKernel) {
@@ -837,14 +827,16 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 			deferred.push({ t: 'credit', items: delayed });
 			deferredCredits.set(conn, deferred);
 		}
-		kernel.handleCredit(connId, { t: 'credit', items: accepted });
+		if (accepted.length) {
+			kernel.handleCredit(connId, { t: 'credit', items: accepted });
+		}
 	}
 	function ackEligible(slot: SubSlot | undefined, gen: number, seq: number): slot is SubSlot {
 		return (
 			slot !== undefined &&
 			slot.gen === gen &&
 			integer(seq, 0) &&
-			(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.lastSeq, slot.coveredThrough ?? 0))
+			(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.sentSeq, slot.coveredThrough ?? 0))
 		);
 	}
 	function snapshotSlot(conn: ConnectionSlot, request: RequestFrame): SubSlot | undefined {
@@ -1136,10 +1128,14 @@ export function websocketDriver(
 					await apply(frame);
 					break;
 				case 'ack': {
-					const ack = subscriptions.ack(connId, frame);
-					if (ack.items.length) {
-						await session?.beforeControlReply?.(ack);
-						subscriptions.confirm(connId, ack);
+					if (session?.beforeControlReply) {
+						const ack = subscriptions.ack(connId, frame);
+						if (ack.items.length) {
+							await session.beforeControlReply(ack);
+							subscriptions.confirm(connId, ack);
+						}
+					} else {
+						subscriptions.confirm(connId, frame);
 					}
 					break;
 				}
@@ -1234,7 +1230,7 @@ export function offerHttpCut(
 	result: ResFrame,
 	namespace?: string
 ): ResFrame {
-	const ns = checkNamespace(principal, namespace);
+	const ns = principal.clientNamespace ?? namespace;
 	if (!ns || frame.op !== 'snapshot' || !result.ok || frame.subId === undefined) {
 		return result;
 	}
