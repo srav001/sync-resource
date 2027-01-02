@@ -241,11 +241,11 @@ class BoundedRecords<T extends MutationReceiptRecord | DurableJobRecord> {
 		return reserve + 64 + key.length * 2 + byteLengthUtf8(JSON.stringify(value)) * 2;
 	}
 
-	put(key: string, value: T, maxCount: number, reserve = 0): boolean {
+	put(key: string, value: T, maxCount: number): boolean {
 		if (!this.entries.has(key) && this.entries.size >= maxCount) {
 			return false;
 		}
-		return this.putMeasured(key, value, this.measure(key, value, reserve), maxCount);
+		return this.putMeasured(key, value, this.measure(key, value), maxCount);
 	}
 
 	putMeasured(key: string, value: T, bytes: number, maxCount: number): boolean {
@@ -292,7 +292,7 @@ function receiptId(key: MutationReceiptKey): string {
 export const REVISION_STRIDE = 4096;
 export const MAX_SAFE_LOG_SEQ = Math.floor(Number.MAX_SAFE_INTEGER / REVISION_STRIDE) - 1;
 
-export function nextLogSequence(head: number): number {
+function nextLogSequence(head: number): number {
 	if (!Number.isSafeInteger(head) || head < 0 || head >= MAX_SAFE_LOG_SEQ) {
 		throw syncError('Unavailable', 'Log sequence limit reached');
 	}
@@ -321,7 +321,7 @@ function commitRevision(
 	return rev === op.rev ? op : { ...op, rev };
 }
 
-export function commitRevisions(input: AppendLogInput, seq: number): AppendLogInput {
+function commitRevisions(input: AppendLogInput, seq: number): AppendLogInput {
 	const base = (seq - 1) * REVISION_STRIDE;
 	const end = seq * REVISION_STRIDE;
 	if (input.ops.length <= 1) {
@@ -391,11 +391,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 	}
 
 	function markCompleted(id: string, namespace: string): void {
-		const bytes = receipts.entries.get(id)!.bytes;
-		const previous = completed.get(id);
-		if (previous) {
-			completedBytes -= previous.bytes;
-		}
+		const { bytes } = receipts.entries.get(id)!;
 		completed.set(id, { namespace, at: clock, bytes });
 		completedBytes += bytes;
 	}
@@ -415,12 +411,11 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 
 	function admitReceipt(id: string, value: MutationReceiptRecord, reserve = 0): boolean {
 		const previous = receipts.entries.get(id);
-		if (!previous && (maxReceipts === 0 || receipts.entries.size - completed.size >= maxReceipts)) {
+		if (!previous && receipts.entries.size - completed.size >= maxReceipts) {
 			return false;
 		}
 		const bytes = receipts.measure(id, value, reserve);
-		const previousInFlightBytes = previous && !completed.has(id) ? previous.bytes : 0;
-		if (receipts.bytes - completedBytes - previousInFlightBytes + bytes > MAX_RECORD_BYTES) {
+		if (receipts.bytes - completedBytes - (previous?.bytes ?? 0) + bytes > MAX_RECORD_BYTES) {
 			return false;
 		}
 		while (!receipts.putMeasured(id, value, bytes, maxReceipts)) {
@@ -771,10 +766,10 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 	};
 }
 
-const ownedTxAdapters = new WeakSet<TxLogStorageAdapter>();
+const ownedTxAdapters = new WeakSet<object>();
 
-export function isOwnedTxAdapter(adapter: TxLogStorageAdapter): boolean {
-	return ownedTxAdapters.has(adapter);
+export function prepareTxAppend(adapter: Pick<TxLogStorageAdapter, 'head'>, input: AppendLogInput): AppendLogInput {
+	return ownedTxAdapters.has(adapter) ? input : commitRevisions(input, nextLogSequence(adapter.head(input.tenantId)));
 }
 
 export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStorageAdapter {
@@ -830,10 +825,8 @@ export function allocateSnapshotSeq(source: object & { readonly nextSnapshotSeq?
 }
 
 export function txLog(adapter: TxLogStorageAdapter = createMemoryTxLogAdapter()): TxLog {
-	const owned = ownedTxAdapters.has(adapter);
-	const prepare = (input: AppendLogInput) => commitRevisions(input, nextLogSequence(adapter.head(input.tenantId)));
 	const applyWake = adapter.applyWake?.bind(adapter);
-	return {
+	const log: TxLog = {
 		_tier: 'transactional',
 		get epoch() {
 			return adapter.epoch;
@@ -842,7 +835,7 @@ export function txLog(adapter: TxLogStorageAdapter = createMemoryTxLogAdapter())
 		nextSnapshotSeq: () => allocateSnapshotSeq(adapter),
 		expire: adapter.expire?.bind(adapter),
 		append(input) {
-			return owned ? adapter.append(input) : adapter.append(prepare(input));
+			return adapter.append(prepareTxAppend(adapter, input));
 		},
 		replay: adapter.replay.bind(adapter),
 		replaySources: adapter.replaySources?.bind(adapter),
@@ -855,6 +848,8 @@ export function txLog(adapter: TxLogStorageAdapter = createMemoryTxLogAdapter())
 		getJob: adapter.getJob.bind(adapter),
 		stats: adapter.stats.bind(adapter),
 		withTransaction: adapter.withTransaction?.bind(adapter),
-		applyWake: applyWake && (owned ? applyWake : (wakeId, input) => applyWake(wakeId, prepare(input)))
+		applyWake: applyWake && ((wakeId, input) => applyWake(wakeId, prepareTxAppend(adapter, input)))
 	};
+	ownedTxAdapters.add(log);
+	return log;
 }

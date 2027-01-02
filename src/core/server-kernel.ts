@@ -11,7 +11,6 @@ import {
 	fnv1aHash,
 	formatSubTarget,
 	inRange,
-	isBoolean,
 	isJsonObject,
 	isJsonValue,
 	isString,
@@ -39,14 +38,7 @@ import type {
 } from '../shared/index.ts';
 import * as StableJson from '../shared/stableJson.ts';
 export { makeScopeKey } from '../shared/stableJson.ts';
-import {
-	allocateSnapshotSeq,
-	checkRevision,
-	commitRevisions,
-	isOwnedTxAdapter,
-	MAX_SAFE_LOG_SEQ,
-	nextLogSequence
-} from './log.ts';
+import { allocateSnapshotSeq, checkRevision, MAX_SAFE_LOG_SEQ, prepareTxAppend } from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
@@ -511,13 +503,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		at: number,
 		grant: boolean | SnapshotGrantScope | undefined
 	): string | undefined {
-		if (
-			grant === undefined ||
-			isBoolean(grant) ||
-			grant.subId === undefined ||
-			grant.gen === undefined ||
-			!grant.cutGrant
-		) {
+		if (!grant || grant === true || grant.subId === undefined || grant.gen === undefined || !grant.cutGrant) {
 			return undefined;
 		}
 		const token = crypto.randomUUID();
@@ -928,12 +914,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	}
 
 	mutationSession(tx: TxLogStorageAdapter): MutationSession {
-		const owned = isOwnedTxAdapter(tx);
 		return {
 			log: tx,
 			prepareMutation: (principal, req, actionSpec, now) =>
 				this.#prepareMutation(tx, principal, req, actionSpec, now, true),
-			appendCommit: (input, beforeAppend) => this.#appendCommit(tx, input, beforeAppend, !owned),
+			appendCommit: (input, beforeAppend) =>
+				this.#appendCommit((delta) => tx.append(prepareTxAppend(tx, delta)), input, beforeAppend),
 			finishMutation: (key, result) => {
 				tx.finishReceipt(key, result);
 			}
@@ -1232,12 +1218,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		};
 	}
 
-	#appendCommit(
-		log: Pick<SyncLog, 'head' | 'append'>,
-		input: PublishCommitInput,
-		beforeAppend?: () => void,
-		prepareRevisions = false
-	) {
+	#appendCommit(append: (delta: AppendLogInput) => LogEntry, input: PublishCommitInput, beforeAppend?: () => void) {
 		const { events = [], ...delta } = input;
 		checkTenant(delta.tenantId);
 		const tenantPrefix = `${delta.tenantId}\0`;
@@ -1248,16 +1229,11 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			throw syncError('Protocol', 'Commit source scope is outside its tenant or feed');
 		}
 		beforeAppend?.();
-		return {
-			entry: log.append(
-				prepareRevisions ? commitRevisions(delta, nextLogSequence(log.head(delta.tenantId))) : delta
-			),
-			events
-		};
+		return { entry: append(delta), events };
 	}
 
 	appendCommit(input: PublishCommitInput, beforeAppend?: () => void) {
-		return this.#appendCommit(this.log, input, beforeAppend, false);
+		return this.#appendCommit((delta) => this.log.append(delta), input, beforeAppend);
 	}
 
 	publishCommit(input: PublishCommitInput): { readonly seq: number; readonly epoch: string } {

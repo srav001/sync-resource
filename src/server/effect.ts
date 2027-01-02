@@ -83,6 +83,7 @@ import {
 	encodeMutation,
 	finishFailedMutation,
 	jobStatusRequestPlan,
+	MAX_ASYNC_ENCODE_CONCURRENCY,
 	pendingWriteLimiter,
 	persistCommit,
 	prepareCommit,
@@ -135,19 +136,30 @@ export const effectCodecAdapter: CodecAdapter = {
 	}
 };
 
+function decodeSchema(
+	adapter: CodecAdapter,
+	resolve: ReturnType<typeof createCodecCache>,
+	schema: AnyActionSpec['input'],
+	wire: JsonValue
+): Effect.Effect<unknown, SyncError> {
+	return adapter === effectCodecAdapter && Schema.isSchema(schema)
+		? Effect.mapError(effectJsonCodec(schema).decode(wire), codecError)
+		: runCodec(() => resolve(schema).decode(wire));
+}
+
 export function decodeWithEffect<S>(
 	schema: S,
 	wire: JsonValue,
 	adapter: CodecAdapter = effectCodecAdapter
 ): Effect.Effect<Val<S>, SyncError> {
 	return Effect.suspend(() => {
-		const decoded =
-			adapter === effectCodecAdapter && Schema.isSchema(schema)
-				? Effect.mapError(effectJsonCodec(schema).decode(wire), codecError)
-				: runCodec(() =>
-						// SAFETY: Contract schemas and custom adapters pass object-backed schemas to cachedCodec.
-						cachedCodec(adapter)(schema as AnyActionSpec['input']).decode(wire)
-					);
+		const decoded = decodeSchema(
+			adapter,
+			cachedCodec(adapter),
+			// SAFETY: Contract schemas and custom adapters pass object-backed schemas to cachedCodec.
+			schema as AnyActionSpec['input'],
+			wire
+		);
 		// SAFETY: Decoded using schema S's codec, so the result has type Val<S>.
 		return Effect.map(decoded, (value) => value as Val<S>);
 	});
@@ -404,7 +416,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 		);
 	}
 
-	const decode = (schema: AnyActionSpec['input'], value: JsonValue) => decodeWithEffect(schema, value, adapter);
+	const decode = (schema: AnyActionSpec['input'], value: JsonValue) => decodeSchema(adapter, codec, schema, value);
 	const encode = <T>(schema: AnyActionSpec['input'], value: T) => encodeSchema(adapter, codec, schema, value);
 
 	const encodePlan = Effect.fnUntraced(function* <T>(plan: EncodePlan<T>) {
@@ -436,7 +448,9 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					} else {
 						const wire = codec(schema).encode(value);
 						if (wire instanceof Promise) {
-							firstAsync = Effect.tryPromise({ try: () => wire.then(wireJson), catch: codecError });
+							const settled = wire.then(wireJson);
+							settled.catch(() => undefined);
+							firstAsync = Effect.tryPromise({ try: () => settled, catch: codecError });
 						} else {
 							encoded[i] = wireJson(wire);
 						}
@@ -449,12 +463,15 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					for (let j = i + 1; j < steps.length; j++) {
 						remaining.push(encode(steps[j]!.schema, steps[j]!.value));
 					}
-					return Effect.flatMap(Effect.all(remaining, { concurrency: 'unbounded' }), (tail) => {
-						for (let k = 0; k < tail.length; k++) {
-							encoded[i + k] = tail[k]!;
+					return Effect.flatMap(
+						Effect.all(remaining, { concurrency: MAX_ASYNC_ENCODE_CONCURRENCY }),
+						(tail) => {
+							for (let k = 0; k < tail.length; k++) {
+								encoded[i + k] = tail[k]!;
+							}
+							return syncStep(() => finish(encoded));
 						}
-						return syncStep(() => finish(encoded));
-					});
+					);
 				}
 			}
 			return syncStep(() => finish(encoded));
@@ -627,10 +644,10 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					if ('error' in committed) {
 						return { response: committed };
 					}
-					const { output, jobId, drafts, events } = yield* encodeBatch(
+					const { output, jobId, ops, events } = yield* encodeBatch(
 						encodeMutation(changes, spec, committed.value)
 					);
-					return persistCommit(mutations, key, frame, principal, sourceScope, drafts, events, output, jobId);
+					return persistCommit(mutations, key, frame, principal, sourceScope, ops, events, output, jobId);
 				}),
 				(cause) =>
 					Effect.sync(() => {

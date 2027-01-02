@@ -29,7 +29,7 @@ import type { PositionedSnapshot, PrincipalContext } from '../../src/core/server
 import { createNodeSseSink, createWebSseSink, serve } from '../../src/server/index.ts';
 import { snapshotPlan } from '../../src/server/shared.ts';
 import { decodeDeltaBody, decodeServerFrame, PROTOCOL_VERSION, syncError } from '../../src/shared/index.ts';
-import type { ActionReqFrame, DeltaOp, ServerWireFrame, SubAddSpec } from '../../src/shared/index.ts';
+import type { ActionReqFrame, DeltaOp, ServerWireFrame, SubAddSpec, SyncWireError } from '../../src/shared/index.ts';
 
 const tenantId = 'tenant';
 const params = { board: 'main' };
@@ -1588,6 +1588,70 @@ describe('server transports and persistence', () => {
 		expect(fourthRes.status).toBe(200);
 		expect(await fourthRes.json()).toMatchObject({ ok: true, at: 2 });
 		expect(committed.head(tenantId)).toBe(2);
+	});
+
+	it('projects only wire error fields on failed durable job status responses', async () => {
+		const jobs = collection('jobs', {
+			...base,
+			actions: (action) => ({
+				run: action({ input: item, outcome: standard(Schema.String) })
+			})
+		});
+		const wireWithExtra: SyncWireError & { internalSecret: string; stack: string } = {
+			_tag: 'Conflict',
+			message: 'Job failed',
+			status: 409,
+			retryable: false,
+			internalSecret: 'never-expose',
+			stack: 'internal-stack'
+		};
+		const syncErrWithExtra = Object.assign(
+			syncError('Unavailable', 'Retry later', { details: { reason: 'busy' } }),
+			{ internalSecret: 'also-hidden' }
+		);
+		using server = serve(
+			contract({ jobs }),
+			{
+				jobs: {
+					check() {},
+					snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
+					actions: {
+						run: {
+							commit: () => ({ output: undefined, jobId: 'job-1' }),
+							status: ({ jobId }) => ({
+								status: 'failed',
+								error: jobId === 'wire' ? wireWithExtra : syncErrWithExtra
+							})
+						}
+					}
+				}
+			},
+			{ log: txLog(), authenticate: () => writer, autoHeartbeat: false, prefix: '/sync' }
+		);
+		const query = '?params=' + encodeURIComponent(JSON.stringify(params));
+		const getStatus = async (jobId: string) => {
+			const res = await server.fetch(new Request(`https://example.test/sync/jobs/jobs/run/${jobId}${query}`));
+			expect(res.status).toBe(200);
+			const frame = decodeServerFrame(await res.text());
+			if (!frame.ok || frame.value.t !== 'res' || !frame.value.ok) {
+				throw new Error('Expected ok jobStatus response');
+			}
+			return frame.value.data;
+		};
+		expect(await getStatus('wire')).toStrictEqual({
+			status: 'failed',
+			error: { _tag: 'Conflict', message: 'Job failed', status: 409, retryable: false }
+		});
+		expect(await getStatus('sync')).toStrictEqual({
+			status: 'failed',
+			error: {
+				_tag: 'Unavailable',
+				message: 'Retry later',
+				status: 503,
+				retryable: true,
+				details: { reason: 'busy' }
+			}
+		});
 	});
 });
 
