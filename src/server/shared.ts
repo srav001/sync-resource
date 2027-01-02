@@ -18,13 +18,7 @@ import type {
 } from '../core/log.ts';
 import type { ConnectionRouter, SubSlot } from '../core/router.ts';
 import * as Kernel from '../core/server-kernel.ts';
-import type {
-	CommitEvent,
-	PrincipalContext,
-	PublishCommitInput,
-	ResolvedSub,
-	SnapshotRow
-} from '../core/server-kernel.ts';
+import type { CommitEvent, PrincipalContext, ResolvedSub, SnapshotRow } from '../core/server-kernel.ts';
 import {
 	fromWireError,
 	fnv1aHash,
@@ -94,15 +88,20 @@ export function protocol(message: string) {
 	return syncError('Protocol', message);
 }
 
-export function requestError(reqId: string, cause: unknown): ResErrFrame {
+export function requestError(reqId: string, cause: unknown, actionError?: JsonValue): ResErrFrame {
 	const error = isSyncError(cause) ? cause : syncError('Unavailable', 'Synchronization failed', { cause });
-	return {
-		t: 'res',
+	const frame = {
+		t: 'res' as const,
 		reqId,
-		ok: false,
+		ok: false as const,
 		error: error.toWire(),
 		outcomeUnknown: error._tag === 'OutcomeUnknown' || undefined
 	};
+	return actionError === undefined ? frame : { ...frame, actionError };
+}
+
+export function unknownOutcome(reqId: string, cause: unknown): ResErrFrame {
+	return requestError(reqId, syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause }));
 }
 
 function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
@@ -116,33 +115,33 @@ export function wireJson<T>(value: T): JsonValue {
 	return value;
 }
 
-function snapshotRowJson(item: SnapshotRow): JsonObject {
-	const out: Record<string, JsonValue> = { key: item.key, row: item.row, rev: item.rev };
-	if (item.sortKey !== undefined) {
-		out.sortKey = item.sortKey;
+function snapshotRowJson({ key, row, rev, sortKey, sourceScope, textGenerations }: SnapshotRow): JsonObject {
+	const out: Record<string, JsonValue> = { key, row, rev };
+	if (sortKey !== undefined) {
+		out.sortKey = sortKey;
 	}
-	if (item.sourceScope !== undefined) {
-		out.sourceScope = item.sourceScope;
+	if (sourceScope !== undefined) {
+		out.sourceScope = sourceScope;
 	}
-	if (item.textGenerations !== undefined) {
-		out.textGenerations = item.textGenerations;
+	if (textGenerations !== undefined) {
+		out.textGenerations = textGenerations;
 	}
 	return out;
 }
 
-function sortRangeJson(range: SortRange): JsonObject {
+function sortRangeJson({ from, to, fromInclusive, toInclusive }: SortRange): JsonObject {
 	const out: Record<string, JsonValue> = {};
-	if (range.from !== undefined) {
-		out.from = range.from;
+	if (from !== undefined) {
+		out.from = from;
 	}
-	if (range.to !== undefined) {
-		out.to = range.to;
+	if (to !== undefined) {
+		out.to = to;
 	}
-	if (range.fromInclusive !== undefined) {
-		out.fromInclusive = range.fromInclusive;
+	if (fromInclusive !== undefined) {
+		out.fromInclusive = fromInclusive;
 	}
-	if (range.toInclusive !== undefined) {
-		out.toInclusive = range.toInclusive;
+	if (toInclusive !== undefined) {
+		out.toInclusive = toInclusive;
 	}
 	return out;
 }
@@ -185,13 +184,13 @@ export function prepareReply(
 	if (prep.kind === 'replay_committed') {
 		return mutationResult(reqId, prep.record);
 	}
-	const failure = requestError(
+	return requestError(
 		reqId,
 		prep.record.error
 			? fromWireError(prep.record.error)
-			: syncError('OutcomeUnknown', 'Mutation outcome is unknown')
+			: syncError('OutcomeUnknown', 'Mutation outcome is unknown'),
+		prep.record.actionError
 	);
-	return prep.record.actionError === undefined ? failure : { ...failure, actionError: prep.record.actionError };
 }
 
 export function validateMutation(principal: PrincipalContext, frame: ActionReqFrame, feedName: string): string {
@@ -212,15 +211,9 @@ export function actionRejectedResponse(
 		return requestError(reqId, cause);
 	}
 	if (encoded !== undefined) {
-		return {
-			...requestError(reqId, syncError(committing ? 'Conflict' : 'Forbidden', 'Action rejected')),
-			actionError: encoded
-		};
+		return requestError(reqId, syncError(committing ? 'Conflict' : 'Forbidden', 'Action rejected'), encoded);
 	}
-	return requestError(
-		reqId,
-		committing ? syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause }) : cause
-	);
+	return committing ? unknownOutcome(reqId, cause) : requestError(reqId, cause);
 }
 
 export function finishFailedMutation(
@@ -422,18 +415,19 @@ export function* snapshotPlan(
 ): EncodePlan<Kernel.PositionedSnapshot> {
 	const { epoch, bound, includedMutations } = data;
 	const at = data.at === undefined ? defaultAt : data.at;
+	const isCollection = feed._kind === 'collection';
 	const range =
 		data.range !== undefined
 			? data.range
-			: feed._kind !== 'collection'
+			: !isCollection
 				? undefined
 				: bound !== undefined
 					? { to: bound }
 					: data.next === undefined || data.next === 'end'
 						? {}
 						: undefined;
-	const next = data.next ?? (feed._kind === 'collection' ? 'end' : undefined);
-	if (feed._kind === 'collection' && next !== 'end' && range === undefined) {
+	const next = data.next ?? (isCollection ? 'end' : undefined);
+	if (isCollection && next !== 'end' && range === undefined) {
 		throw protocol('Partial snapshot requires explicit range or bound');
 	}
 	if (!Number.isSafeInteger(at) || at < 0 || at > MAX_SAFE_LOG_SEQ) {
@@ -462,8 +456,8 @@ export function* snapshotPlan(
 		items.push({ ...(yield* row(feed, value)), rev: snapshotRev });
 	}
 	const attached: Record<string, SnapshotRow[]> | undefined = data.attached && Object.create(null);
-	if (data.attached && attached) {
-		for (const [kind, values] of Object.entries(data.attached)) {
+	if (attached) {
+		for (const [kind, values] of Object.entries(data.attached!)) {
 			const schema = attachment(feed, kind);
 			const rows: SnapshotRow[] = [];
 			for (const value of values) {
@@ -539,33 +533,33 @@ function* snapshotReplyPlan<Query>(
 	if (!step.done) {
 		throw protocol('Snapshot replay requires a collection matcher');
 	}
-	const snapshot = step.value;
+	const { at, epoch, items, includedMutations, range, bound, next, meta, attached, cutGrant } = step.value;
 	const data: Record<string, JsonValue> = {
-		at: snapshot.at,
-		epoch: snapshot.epoch,
-		items: snapshot.items.map(snapshotRowJson),
-		includedMutations: snapshot.includedMutations
+		at,
+		epoch,
+		items: items.map(snapshotRowJson),
+		includedMutations
 	};
-	if (snapshot.range !== undefined) {
-		data.range = sortRangeJson(snapshot.range);
+	if (range !== undefined) {
+		data.range = sortRangeJson(range);
 	}
-	if (snapshot.bound !== undefined) {
-		data.bound = snapshot.bound;
+	if (bound !== undefined) {
+		data.bound = bound;
 	}
-	if (snapshot.next !== undefined) {
-		data.next = snapshot.next;
+	if (next !== undefined) {
+		data.next = next;
 	}
-	if (snapshot.meta !== undefined) {
-		data.meta = snapshot.meta;
+	if (meta !== undefined) {
+		data.meta = meta;
 	}
-	if (snapshot.attached !== undefined) {
-		const attached: Record<string, JsonValue> = {};
-		for (const [kind, values] of Object.entries(snapshot.attached)) {
-			setJsonProp(attached, kind, values.map(snapshotRowJson));
+	if (attached !== undefined) {
+		const wireAttached: Record<string, JsonValue> = {};
+		for (const [kind, values] of Object.entries(attached)) {
+			setJsonProp(wireAttached, kind, values.map(snapshotRowJson));
 		}
-		data.attached = attached;
+		data.attached = wireAttached;
 	}
-	return success(frame.reqId, data, snapshot.at, snapshot.epoch, snapshot.cutGrant, snapshotSeq);
+	return success(frame.reqId, data, at, epoch, cutGrant, snapshotSeq);
 }
 
 interface PendingEncode<T> extends EncodeStep {
@@ -648,24 +642,11 @@ export function collectEmission(
 
 export type RuntimeEmit = ReturnType<typeof collectEmission>['emit'];
 
-function commitValue<T>(durable: boolean, value: T) {
-	if (!durable) {
-		return { output: value };
-	}
-	if (!isJsonObject(value) || !isString(value.jobId) || value.jobId.length === 0) {
-		throw protocol('Durable commit must return a job ID');
-	}
-	return { jobId: value.jobId, output: value.output };
-}
-
-function emissionPlan(
+function emissionPlan<T>(
 	changes: Pick<ReturnType<typeof collectEmission>, 'ops' | 'events'>,
+	finish: (ops: readonly RowOp[], events: readonly CommitEvent[], output: JsonValue | undefined) => T,
 	outputStep?: EncodeStep
-): EmissionPlan<{
-	readonly output: JsonValue | undefined;
-	readonly ops: readonly RowOp[];
-	readonly events: readonly CommitEvent[];
-}> {
+): EmissionPlan<T> {
 	const steps: EncodeStep[] = outputStep ? [outputStep] : [];
 	for (const op of changes.ops) {
 		if ('finish' in op) {
@@ -682,32 +663,79 @@ function emissionPlan(
 		finish(encoded) {
 			let index = 0;
 			const output = outputStep ? encoded[index++] : undefined;
-			const ops = changes.ops.map((op) => ('finish' in op ? op.finish(encoded[index++]!) : op));
-			const events = changes.events.map((event) => ('finish' in event ? event.finish(encoded[index++]!) : event));
-			return { output, ops, events };
+			return finish(
+				changes.ops.map((op) => ('finish' in op ? op.finish(encoded[index++]!) : op)),
+				changes.events.map((event) => ('finish' in event ? event.finish(encoded[index++]!) : event)),
+				output
+			);
 		}
 	};
 }
 
 export function encodeMutation<T>(
+	mutations: Kernel.MutationSession,
+	key: MutationReceiptKey,
+	frame: ActionReqFrame,
+	principal: PrincipalContext,
+	sourceScope: string,
 	changes: Pick<ReturnType<typeof collectEmission>, 'ops' | 'events'>,
 	spec: AnyActionSpec,
 	rawResult: T
-): EmissionPlan<{
-	readonly output: JsonValue | undefined;
-	readonly jobId: string | undefined;
-	readonly ops: readonly RowOp[];
-	readonly events: readonly CommitEvent[];
-}> {
-	const job = commitValue(spec.outcome !== undefined, rawResult);
-	const plan = emissionPlan(
+) {
+	let jobId: string | undefined;
+	let rawOutput: unknown = rawResult;
+	if (spec.outcome !== undefined) {
+		if (!isJsonObject(rawResult) || !isString(rawResult.jobId) || rawResult.jobId.length === 0) {
+			throw protocol('Durable commit must return a job ID');
+		}
+		jobId = rawResult.jobId;
+		rawOutput = rawResult.output;
+	}
+	return emissionPlan(
 		changes,
-		spec.output === undefined ? undefined : { schema: spec.output, value: job.output }
+		(ops, emitted, output) => {
+			const now = Date.now();
+			const { entry, events } = mutations.appendCommit(
+				{
+					tenantId: principal.tenantId,
+					feedName: frame.feed,
+					scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
+					sourceScope,
+					ops,
+					events: emitted,
+					writerActorId: principal.actorId,
+					writerNamespace: frame.clientNamespace,
+					mutationId: frame.mutationId,
+					now
+				},
+				() => {
+					if (jobId === undefined) {
+						return;
+					}
+					const job = mutations.log.getJob?.(principal.tenantId, jobId);
+					if (job) {
+						if (!jobMatches(job, frame)) {
+							throw protocol('Job ID already belongs to another action or scope');
+						}
+						return;
+					}
+					mutations.log.putJob?.({
+						jobId,
+						tenantId: principal.tenantId,
+						feedName: frame.feed,
+						action: frame.action,
+						paramsHash: fnv1aHash(stableJson(frame.params)),
+						status: 'pending',
+						updatedAt: now
+					});
+				}
+			);
+			const receipt = { status: 'committed' as const, output, jobId, at: entry.seq, epoch: entry.epoch, now };
+			mutations.finishMutation(key, receipt);
+			return { response: mutationResult(frame.reqId, receipt), entry, events };
+		},
+		spec.output === undefined ? undefined : { schema: spec.output, value: rawOutput }
 	);
-	return {
-		steps: plan.steps,
-		finish: (encoded) => ({ ...plan.finish(encoded), jobId: job.jobId })
-	};
 }
 
 type JobLog = Pick<SyncLog, 'getJob' | 'putJob'>;
@@ -740,115 +768,49 @@ export function jobStatusRequestPlan(
 			}
 		},
 		*reply(result: JobStatus<unknown>): EncodePlan<ResOkFrame> {
-			return success(frame.reqId, yield* jobStatusPlan(outcome, result));
+			let body: JsonValue;
+			switch (result.status) {
+				case 'done':
+					body = { status: 'done', outcome: yield { schema: outcome, value: result.outcome } };
+					break;
+				case 'failed': {
+					const {
+						_tag,
+						message,
+						status: code,
+						retryable,
+						details
+					} = isSyncError(result.error) ? result.error.toWire() : result.error;
+					const error: Record<string, JsonValue> = { _tag, message, status: code, retryable };
+					if (details !== undefined) {
+						error.details = details;
+					}
+					body = { status: 'failed', error };
+					break;
+				}
+				case 'pending':
+					body = { status: 'pending' };
+					break;
+			}
+			return success(frame.reqId, body);
 		}
 	};
-}
-
-function recordJob(log: JobLog, tenantId: string, jobId: string | undefined, frame: JobScope, now: number) {
-	if (jobId === undefined) {
-		return;
-	}
-	const job = log.getJob?.(tenantId, jobId);
-	if (job) {
-		if (!jobMatches(job, frame)) {
-			throw protocol('Job ID already belongs to another action or scope');
-		}
-		return;
-	}
-	log.putJob?.({
-		jobId,
-		tenantId,
-		feedName: frame.feed,
-		action: frame.action,
-		paramsHash: fnv1aHash(stableJson(frame.params)),
-		status: 'pending',
-		updatedAt: now
-	});
-}
-
-function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknown>): EncodePlan<JsonValue> {
-	switch (status.status) {
-		case 'done':
-			return { status: 'done', outcome: yield { schema, value: status.outcome } };
-		case 'failed': {
-			const {
-				_tag,
-				message,
-				status: code,
-				retryable,
-				details
-			} = isSyncError(status.error) ? status.error.toWire() : status.error;
-			return {
-				status: 'failed',
-				error:
-					details === undefined
-						? { _tag, message, status: code, retryable }
-						: { _tag, message, status: code, retryable, details }
-			};
-		}
-		case 'pending':
-			return { status: 'pending' };
-	}
 }
 
 export function transactionRunner(log: SyncLog): TxLogStorageAdapter['withTransaction'] {
-	return isTxLog(log) ? log.withTransaction?.bind(log) : undefined;
+	// SAFETY: Transactional SyncLog implementations satisfy TxLog and expose optional withTransaction.
+	return log._tier === 'transactional' ? (log as TxLog).withTransaction?.bind(log) : undefined;
 }
 
-function isTxLog(log: SyncLog): log is TxLog {
-	return log._tier === 'transactional';
-}
-
-export function persistCommit(
-	mutations: Kernel.MutationSession,
-	key: MutationReceiptKey,
-	frame: ActionReqFrame,
-	principal: PrincipalContext,
-	sourceScope: string,
-	ops: readonly RowOp[],
-	emitted: readonly CommitEvent[],
-	output: JsonValue | undefined,
-	jobId: string | undefined
-) {
-	const input: PublishCommitInput = {
-		tenantId: principal.tenantId,
-		feedName: frame.feed,
-		scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
-		sourceScope,
-		ops,
-		events: emitted,
-		writerActorId: principal.actorId,
-		writerNamespace: frame.clientNamespace,
-		mutationId: frame.mutationId,
-		now: Date.now()
-	};
-	const { entry, events } = mutations.appendCommit(input, () =>
-		recordJob(mutations.log, principal.tenantId, jobId, frame, input.now)
-	);
-	const receipt = { status: 'committed' as const, output, jobId, at: entry.seq, epoch: entry.epoch, now: input.now };
-	mutations.finishMutation(key, receipt);
-	return { response: mutationResult(frame.reqId, receipt), entry, events };
-}
-
-export type MutationExecution = { readonly response: ResFrame } | ReturnType<typeof persistCommit>;
-
-function stateFeed(contract: Contract<Record<string, AnyFeed>>, key: string): StateFeed {
-	const feed = own(contract.feeds, key);
-	if (feed?._kind !== 'collection' && feed?._kind !== 'value') {
-		throw syncError('NotFound', 'Unknown state feed');
-	}
-	return feed;
-}
+export type MutationExecution =
+	| { readonly response: ResFrame }
+	| ReturnType<ReturnType<typeof encodeMutation>['finish']>;
 
 function commitTargets(router: ConnectionRouter, feedName: string, params: JsonValue, target: CommitTarget<unknown>) {
 	const scopeKey = Kernel.makeScopeKey(feedName, params);
-	const tenants = new Set<string>();
+	const tenants = new Set(target.tenants);
 	if (target.tenantId !== undefined) {
 		tenants.add(target.tenantId);
-	}
-	for (const tenant of target.tenants ?? []) {
-		tenants.add(tenant);
 	}
 	if (target.broadcastConnected) {
 		for (const tenantId of router.activeTenants()) {
@@ -877,22 +839,31 @@ function commitTargets(router: ConnectionRouter, feedName: string, params: JsonV
 	};
 }
 
-function applyScopeReset(
-	router: ConnectionRouter,
-	feed: AnyFeed,
-	params: JsonValue,
+export function* resetScopePlan(
+	kernel: Kernel.ServerKernel,
+	ensureOpen: () => void,
+	key: string,
 	target: ResetScopeTarget<unknown>
-) {
+): EncodePlan<void> {
+	ensureOpen();
+	const feed = own(kernel.contract.feeds, key);
+	if (!feed) {
+		throw syncError('NotFound', 'Unknown feed');
+	}
+	const params = yield { schema: feed.params, value: target.params };
+	ensureOpen();
+	const { router } = kernel;
+	const { name } = feed;
 	const tenants = new Set(target.tenants);
 	if (target.tenantId !== undefined) {
 		tenants.add(target.tenantId);
 	}
-	const scopeKey = Kernel.makeScopeKey(feed.name, params);
+	const scopeKey = Kernel.makeScopeKey(name, params);
 	const reason = target.reason ?? 'manual';
 	function reset(sub: SubSlot) {
 		if (
 			sub.state !== 'revoked' &&
-			sub.feedName === feed.name &&
+			sub.feedName === name &&
 			sub.scopeKey === scopeKey &&
 			(target.actorId === undefined || sub.conn.actorId === target.actorId)
 		) {
@@ -910,27 +881,11 @@ function applyScopeReset(
 		}
 	} else {
 		for (const tenantId of tenants) {
-			for (const sub of router.scopeIndex.get(Kernel.makeSourceScope(tenantId, feed.name, params)) ?? []) {
+			for (const sub of router.scopeIndex.get(Kernel.makeSourceScope(tenantId, name, params)) ?? []) {
 				reset(sub);
 			}
 		}
 	}
-}
-
-export function* resetScopePlan(
-	kernel: Kernel.ServerKernel,
-	ensureOpen: () => void,
-	key: string,
-	target: ResetScopeTarget<unknown>
-): EncodePlan<void> {
-	ensureOpen();
-	const feed = own(kernel.contract.feeds, key);
-	if (!feed) {
-		throw syncError('NotFound', 'Unknown feed');
-	}
-	const params = yield { schema: feed.params, value: target.params };
-	ensureOpen();
-	applyScopeReset(kernel.router, feed, params, target);
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -951,7 +906,10 @@ export function prepareCommit<Feeds extends Record<string, AnyFeed>, K extends S
 ) {
 	ensureOpen();
 	const { router, log } = kernel;
-	const feed = stateFeed(kernel.contract, String(key));
+	const feed = own(kernel.contract.feeds, String(key));
+	if (feed?._kind !== 'collection' && feed?._kind !== 'value') {
+		throw syncError('NotFound', 'Unknown state feed');
+	}
 	const primary = target.tenantId;
 	const params: EncodeStep = { schema: feed.params, value: target.params };
 	return {
@@ -978,40 +936,32 @@ export function prepareCommit<Feeds extends Record<string, AnyFeed>, K extends S
 			if (changes.events.length > 0 && primary === undefined) {
 				throw protocol('Event emission in commit requires a primary tenantId');
 			}
-			const emission = emissionPlan(changes);
-			return {
-				steps: emission.steps,
-				finish(encoded) {
-					const { ops, events } = emission.finish(encoded);
-					ensureOpen();
-					let seq: number | undefined;
-					if (ops.length > 0) {
-						const { scopeKey, targets } = commitTargets(router, feed.name, params, {
-							...target,
-							tenantId: primary
+			return emissionPlan(changes, (ops, events) => {
+				ensureOpen();
+				let seq: number | undefined;
+				if (ops.length > 0) {
+					const { scopeKey, targets } = commitTargets(router, feed.name, params, target);
+					if (targets.length > 1 && ops.some((op) => op.rev !== 0)) {
+						throw protocol('Explicit revisions cannot be fanned out across multiple tenants');
+					}
+					const now = Date.now();
+					for (const { tenantId, sourceScope } of targets) {
+						const entry = kernel.publishCommit({
+							tenantId,
+							feedName: feed.name,
+							scopeKey,
+							sourceScope,
+							ops,
+							now
 						});
-						if (targets.length > 1 && ops.some((op) => op.rev !== 0)) {
-							throw protocol('Explicit revisions cannot be fanned out across multiple tenants');
-						}
-						const now = Date.now();
-						for (const { tenantId, sourceScope } of targets) {
-							const entry = kernel.publishCommit({
-								tenantId,
-								feedName: feed.name,
-								scopeKey,
-								sourceScope,
-								ops,
-								now
-							});
-							if (tenantId === primary) {
-								seq = entry.seq;
-							}
+						if (tenantId === primary) {
+							seq = entry.seq;
 						}
 					}
-					kernel.broadcastCommitEvents(primarySource, events);
-					return seq ?? (primary === undefined ? undefined : log.head(primary));
 				}
-			};
+				kernel.broadcastCommitEvents(primarySource, events);
+				return seq ?? (primary === undefined ? undefined : log.head(primary));
+			});
 		}
 	};
 }
