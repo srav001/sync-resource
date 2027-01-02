@@ -3,12 +3,9 @@ import type {
 	AnyActionSpec,
 	AnyCollectionContract,
 	AnyFeed,
-	CodecAdapter,
-	EffectSchemaLike,
 	Contract,
 	FeedParams,
-	StateFeedKeys,
-	RuntimeCodec
+	StateFeedKeys
 } from '../contract/index.ts';
 import { MAX_SAFE_LOG_SEQ, REVISION_STRIDE } from '../core/log.ts';
 import type {
@@ -53,6 +50,7 @@ import type {
 	SubAddSpec,
 	SubFrame
 } from '../shared/index.ts';
+import { setJsonProp } from '../shared/stableJson.ts';
 import type { AppendChange, CommitTarget, FeedEmitter, JobStatus, LensSnapshot, ResetScopeTarget } from './index.ts';
 
 type StateFeed = Extract<AnyFeed, { readonly _kind: 'collection' | 'value' }>;
@@ -84,7 +82,14 @@ export interface EncodeStep {
 	readonly value: unknown;
 }
 
+export interface EmissionPlan<T> {
+	readonly steps: readonly EncodeStep[];
+	readonly finish: (encoded: readonly JsonValue[]) => T;
+}
+
 export type EncodePlan<T> = Generator<EncodeStep, T, JsonValue>;
+
+export const rollbackSentinel = syncError('Conflict', 'Transaction rolled back');
 
 export function protocol(message: string) {
 	return syncError('Protocol', message);
@@ -103,19 +108,6 @@ export function requestError(reqId: string, cause: unknown): ResErrFrame {
 
 function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
 	return record && Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-export function codecCache(adapter: CodecAdapter) {
-	const cache = new WeakMap<object, RuntimeCodec<JsonValue, unknown>>();
-	return (schema: AnyActionSpec['input']) => {
-		let codec = cache.get(schema);
-		if (!codec) {
-			// SAFETY: Contract lookups pair every erased value with its own codec.
-			codec = adapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
-			cache.set(schema, codec);
-		}
-		return codec;
-	};
 }
 
 export function wireJson<T>(value: T): JsonValue {
@@ -203,16 +195,12 @@ export function prepareReply(
 	return prep.record.actionError === undefined ? failure : { ...failure, actionError: prep.record.actionError };
 }
 
-export function validateMutation(
-	principal: PrincipalContext,
-	frame: ActionReqFrame,
-	feedName: string
-): { readonly sourceScope: string } {
+export function validateMutation(principal: PrincipalContext, frame: ActionReqFrame, feedName: string): string {
 	if (!frame.mutationId || !frame.clientNamespace) {
 		throw syncError('Validation', 'A mutation requires a mutation ID and client namespace');
 	}
 	checkNamespace(principal, frame.clientNamespace);
-	return { sourceScope: Kernel.makeSourceScope(principal.tenantId, feedName, frame.params) };
+	return Kernel.makeSourceScope(principal.tenantId, feedName, frame.params);
 }
 
 export function actionRejectedResponse(
@@ -252,26 +240,22 @@ export function finishFailedMutation(
 export function pendingWriteLimiter(limit: number) {
 	const active = new Map<string, number>();
 	return {
-		acquire(principal: PrincipalContext): (() => void) | undefined {
+		acquire(principal: PrincipalContext): string | undefined {
 			const key = JSON.stringify([principal.tenantId, principal.actorId]);
 			const count = active.get(key) ?? 0;
 			if (count >= limit) {
 				return undefined;
 			}
 			active.set(key, count + 1);
-			let released = false;
-			return () => {
-				if (released) {
-					return;
-				}
-				released = true;
-				const remaining = (active.get(key) ?? 1) - 1;
-				if (remaining === 0) {
-					active.delete(key);
-				} else {
-					active.set(key, remaining);
-				}
-			};
+			return key;
+		},
+		release(key: string): void {
+			const remaining = (active.get(key) ?? 1) - 1;
+			if (remaining === 0) {
+				active.delete(key);
+			} else {
+				active.set(key, remaining);
+			}
 		}
 	};
 }
@@ -420,13 +404,16 @@ function attachment(feed: StateFeed, kind: string): AnyCollectionContract {
 	return schema;
 }
 
-function* row<T>(feed: AnyCollectionContract, value: T): EncodePlan<Omit<SnapshotRow, 'rev'>> {
-	const wire = yield { schema: feed.item, value };
+function collectionRow<T>(feed: AnyCollectionContract, value: T, wire: JsonValue): Omit<SnapshotRow, 'rev'> {
 	// SAFETY: key receives this collection's decoded item T.
 	const key = feed.key as (item: T) => string;
 	// SAFETY: sort is typed over the same item T as key, so it also receives the decoded value.
 	const sort = feed.sort as ((item: T) => SortKey) | undefined;
 	return { key: key(value), sortKey: sort?.(value), row: wire };
+}
+
+function* row<T>(feed: AnyCollectionContract, value: T): EncodePlan<Omit<SnapshotRow, 'rev'>> {
+	return collectionRow(feed, value, yield { schema: feed.item, value });
 }
 
 export function* snapshotPlan(
@@ -575,21 +562,15 @@ function* snapshotReplyPlan<Query>(
 	if (snapshot.attached !== undefined) {
 		const attached: Record<string, JsonValue> = {};
 		for (const [kind, values] of Object.entries(snapshot.attached)) {
-			const encoded = values.map(snapshotRowJson);
-			if (kind === '__proto__') {
-				Object.defineProperty(attached, kind, {
-					value: encoded,
-					enumerable: true,
-					configurable: true,
-					writable: true
-				});
-			} else {
-				attached[kind] = encoded;
-			}
+			setJsonProp(attached, kind, values.map(snapshotRowJson));
 		}
 		data.attached = attached;
 	}
 	return success(frame.reqId, data, snapshot.at, snapshot.epoch, snapshot.cutGrant, snapshotSeq);
+}
+
+interface PendingEncode<T> extends EncodeStep {
+	readonly finish: (wire: JsonValue) => T;
 }
 
 export function collectEmission(
@@ -598,26 +579,27 @@ export function collectEmission(
 	sourceScope: string,
 	eventFeed: (name: string) => Extract<AnyFeed, { readonly _kind: 'events' }>
 ) {
-	const ops: (EncodePlan<DraftOp> | DraftOp)[] = [];
-	const events: EncodePlan<CommitEvent>[] = [];
+	const ops: (PendingEncode<DraftOp> | DraftOp)[] = [];
+	const events: (PendingEncode<CommitEvent> | CommitEvent)[] = [];
 	let open = true;
 	function requireOpen() {
 		if (!open) {
 			throw protocol('Mutation emitter is closed');
 		}
 	}
-	function add(op: EncodePlan<DraftOp> | DraftOp) {
+	function add(op: PendingEncode<DraftOp> | DraftOp) {
 		requireOpen();
 		ops.push(op);
 	}
 	const upsert = <T>(value: T, rev?: number) =>
-		add(
-			(function* (): EncodePlan<DraftOp> {
-				return feed._kind === 'collection'
-					? { op: 'upsert', ...(yield* row(feed, value)), rev }
-					: { op: 'upsert', key: '$value', row: yield { schema: feed.item, value }, rev };
-			})()
-		);
+		add({
+			schema: feed.item,
+			value,
+			finish: (wire) =>
+				feed._kind === 'collection'
+					? { op: 'upsert', ...collectionRow(feed, value, wire), rev }
+					: { op: 'upsert', key: '$value', row: wire, rev }
+		});
 	return {
 		ops,
 		events,
@@ -629,33 +611,36 @@ export function collectEmission(
 			upsert,
 			remove: (key: string, rev?: number) => add({ op: 'remove', key, rev }),
 			append: (change: AppendChange<Record<string, JsonValue>>) => add({ ...change, op: 'append' }),
-			attachUpsert: <T>(kind: string, value: T, rev?: number) =>
-				add(
-					(function* (): EncodePlan<DraftOp> {
-						return { op: 'attachUpsert', kind, ...(yield* row(attachment(feed, kind), value)), rev };
-					})()
-				),
+			attachUpsert: <T>(kind: string, value: T, rev?: number) => {
+				const target = attachment(feed, kind);
+				add({
+					schema: target.item,
+					value,
+					finish: (wire) => ({ op: 'attachUpsert', kind, ...collectionRow(target, value, wire), rev })
+				});
+			},
 			attachRemove(kind: string, key: string, rev?: number) {
 				attachment(feed, kind);
 				add({ op: 'attachRemove', kind, key, rev });
 			},
 			event<T>(nameOrPayload: JsonValue, scope?: string, value?: T) {
 				requireOpen();
-				events.push(
-					(function* (): EncodePlan<CommitEvent> {
-						if (scope === undefined) {
-							return { sourceScope, payload: nameOrPayload };
-						}
-						if (!isString(nameOrPayload)) {
-							throw protocol('Expected an events feed name');
-						}
-						const event = eventFeed(nameOrPayload);
-						return {
-							sourceScope: Kernel.makeSourceScope(tenantId, event.name, scope),
-							payload: yield { schema: event.event, value }
-						};
-					})()
-				);
+				if (scope === undefined) {
+					events.push({ sourceScope, payload: nameOrPayload });
+					return;
+				}
+				if (!isString(nameOrPayload)) {
+					throw protocol('Expected an events feed name');
+				}
+				const event = eventFeed(nameOrPayload);
+				events.push({
+					schema: event.event,
+					value,
+					finish: (payload) => ({
+						sourceScope: Kernel.makeSourceScope(tenantId, event.name, scope),
+						payload
+					})
+				});
 			}
 		}
 	};
@@ -673,27 +658,56 @@ function commitValue<T>(durable: boolean, value: T) {
 	return { jobId: value.jobId, output: value.output };
 }
 
-export function* encodeMutationPlan<T>(
+function emissionPlan(
+	changes: Pick<ReturnType<typeof collectEmission>, 'ops' | 'events'>,
+	outputStep?: EncodeStep
+): EmissionPlan<{
+	readonly output: JsonValue | undefined;
+	readonly drafts: readonly DraftOp[];
+	readonly events: readonly CommitEvent[];
+}> {
+	const steps: EncodeStep[] = outputStep ? [outputStep] : [];
+	for (const op of changes.ops) {
+		if ('finish' in op) {
+			steps.push(op);
+		}
+	}
+	for (const event of changes.events) {
+		if ('finish' in event) {
+			steps.push(event);
+		}
+	}
+	return {
+		steps,
+		finish(encoded) {
+			let index = 0;
+			const output = outputStep ? encoded[index++] : undefined;
+			const drafts = changes.ops.map((op) => ('finish' in op ? op.finish(encoded[index++]!) : op));
+			const events = changes.events.map((event) => ('finish' in event ? event.finish(encoded[index++]!) : event));
+			return { output, drafts, events };
+		}
+	};
+}
+
+export function encodeMutation<T>(
 	changes: Pick<ReturnType<typeof collectEmission>, 'ops' | 'events'>,
 	spec: AnyActionSpec,
 	rawResult: T
-): EncodePlan<{
+): EmissionPlan<{
 	readonly output: JsonValue | undefined;
 	readonly jobId: string | undefined;
 	readonly drafts: readonly DraftOp[];
 	readonly events: readonly CommitEvent[];
 }> {
 	const job = commitValue(spec.outcome !== undefined, rawResult);
-	const output = spec.output === undefined ? undefined : yield { schema: spec.output, value: job.output };
-	const drafts: DraftOp[] = [];
-	for (const op of changes.ops) {
-		drafts.push('op' in op ? op : yield* op);
-	}
-	const events: CommitEvent[] = [];
-	for (const event of changes.events) {
-		events.push(yield* event);
-	}
-	return { output, jobId: job.jobId, drafts, events };
+	const plan = emissionPlan(
+		changes,
+		spec.output === undefined ? undefined : { schema: spec.output, value: job.output }
+	);
+	return {
+		steps: plan.steps,
+		finish: (encoded) => ({ ...plan.finish(encoded), jobId: job.jobId })
+	};
 }
 
 type JobLog = Pick<SyncLog, 'getJob' | 'putJob'>;
@@ -758,17 +772,8 @@ function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknow
 		case 'done':
 			return { status: 'done', outcome: yield { schema, value: status.outcome } };
 		case 'failed': {
-			const wire = isSyncError(status.error) ? status.error.toWire() : status.error;
-			const error: Record<string, JsonValue> = {
-				_tag: wire._tag,
-				message: wire.message,
-				status: wire.status,
-				retryable: wire.retryable
-			};
-			if (wire.details !== undefined) {
-				error.details = wire.details;
-			}
-			return { status: 'failed', error };
+			const { details, ...base } = isSyncError(status.error) ? status.error.toWire() : status.error;
+			return { status: 'failed', error: details === undefined ? base : { ...base, details } };
 		}
 		case 'pending':
 			return { status: 'pending' };
@@ -929,63 +934,77 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 	);
 }
 
-export function* commitPlan<Feeds extends Record<string, AnyFeed>, K extends StateFeedKeys<Feeds>>(
+export function prepareCommit<Feeds extends Record<string, AnyFeed>, K extends StateFeedKeys<Feeds>>(
 	kernel: Kernel.ServerKernel<Feeds>,
 	ensureOpen: () => void,
 	key: K,
 	target: CommitTarget<FeedParams<Feeds[K]>>,
 	write: (emit: FeedEmitter<Feeds[K], Feeds>) => void
-): EncodePlan<number | undefined> {
+) {
 	ensureOpen();
 	const { router, log } = kernel;
 	const feed = stateFeed(kernel.contract, String(key));
 	const primary = target.tenantId;
-	const params = yield { schema: feed.params, value: target.params };
-	const primarySource = primary === undefined ? '' : Kernel.makeSourceScope(primary, feed.name, params);
-	ensureOpen();
-	const changes = collectEmission(feed, primary ?? '', primarySource, (eventKey) =>
-		requireEventFeed(own(kernel.contract.feeds, eventKey))
-	);
-	try {
-		// SAFETY: The runtime emitter encodes against the feed selected by the same typed key.
-		const returned: unknown = write(changes.emit as RuntimeEmit & FeedEmitter<Feeds[K], Feeds>);
-		if (returned !== undefined) {
-			if (isThenable(returned)) {
-				// EDGE_CASE: The rejected callback may resume after its emitter is closed.
-				Promise.resolve(returned).catch(() => undefined);
+	const params: EncodeStep = { schema: feed.params, value: target.params };
+	return {
+		params,
+		collect(params: JsonValue): EmissionPlan<number | undefined> {
+			const primarySource = primary === undefined ? '' : Kernel.makeSourceScope(primary, feed.name, params);
+			ensureOpen();
+			const changes = collectEmission(feed, primary ?? '', primarySource, (eventKey) =>
+				requireEventFeed(own(kernel.contract.feeds, eventKey))
+			);
+			try {
+				// SAFETY: The runtime emitter encodes against the feed selected by the same typed key.
+				const returned: unknown = write(changes.emit as RuntimeEmit & FeedEmitter<Feeds[K], Feeds>);
+				if (returned !== undefined) {
+					if (isThenable(returned)) {
+						// EDGE_CASE: The rejected callback may resume after its emitter is closed.
+						Promise.resolve(returned).catch(() => undefined);
+					}
+					throw protocol('Commit callback must be synchronous and return void');
+				}
+			} finally {
+				changes.close();
 			}
-			throw protocol('Commit callback must be synchronous and return void');
-		}
-	} finally {
-		changes.close();
-	}
-	if (changes.events.length > 0 && primary === undefined) {
-		throw protocol('Event emission in commit requires a primary tenantId');
-	}
-	const ops: RowOp[] = [];
-	for (const op of changes.ops) {
-		const draft = 'op' in op ? op : yield* op;
-		ops.push(revisionedOp(draft));
-	}
-	const emitted: CommitEvent[] = [];
-	for (const event of changes.events) {
-		emitted.push(yield* event);
-	}
-	ensureOpen();
-	let seq: number | undefined;
-	if (ops.length > 0) {
-		const { scopeKey, targets } = commitTargets(router, feed.name, params, { ...target, tenantId: primary });
-		if (targets.length > 1 && ops.some((op) => op.rev !== 0)) {
-			throw protocol('Explicit revisions cannot be fanned out across multiple tenants');
-		}
-		const now = Date.now();
-		for (const { tenantId, sourceScope } of targets) {
-			const entry = kernel.publishCommit({ tenantId, feedName: feed.name, scopeKey, sourceScope, ops, now });
-			if (tenantId === primary) {
-				seq = entry.seq;
+			if (changes.events.length > 0 && primary === undefined) {
+				throw protocol('Event emission in commit requires a primary tenantId');
 			}
+			const emission = emissionPlan(changes);
+			return {
+				steps: emission.steps,
+				finish(encoded) {
+					const { drafts, events } = emission.finish(encoded);
+					ensureOpen();
+					const ops = drafts.map(revisionedOp);
+					let seq: number | undefined;
+					if (ops.length > 0) {
+						const { scopeKey, targets } = commitTargets(router, feed.name, params, {
+							...target,
+							tenantId: primary
+						});
+						if (targets.length > 1 && ops.some((op) => op.rev !== 0)) {
+							throw protocol('Explicit revisions cannot be fanned out across multiple tenants');
+						}
+						const now = Date.now();
+						for (const { tenantId, sourceScope } of targets) {
+							const entry = kernel.publishCommit({
+								tenantId,
+								feedName: feed.name,
+								scopeKey,
+								sourceScope,
+								ops,
+								now
+							});
+							if (tenantId === primary) {
+								seq = entry.seq;
+							}
+						}
+					}
+					kernel.broadcastCommitEvents(primarySource, events);
+					return seq ?? (primary === undefined ? undefined : log.head(primary));
+				}
+			};
 		}
-	}
-	kernel.broadcastCommitEvents(primarySource, emitted);
-	return seq ?? (primary === undefined ? undefined : log.head(primary));
+	};
 }

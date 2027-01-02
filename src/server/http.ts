@@ -31,7 +31,7 @@ import type {
 	SubResultEntry,
 	SubResultFrame
 } from '../shared/index.ts';
-import { isControlFrame, isSubId, parseBoundedJson } from '../shared/protocol.ts';
+import { isParsedControlFrame, isSubId, parseBoundedJson } from '../shared/protocol.ts';
 import type { WebSocketSession, WebSocketSessionOptions } from './index.ts';
 import { createNodeSseSink, createRawSseSink, createWebSseSink } from './node-sse.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
@@ -408,10 +408,6 @@ function integer(value: unknown, minimum: number): value is number {
 	return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= minimum;
 }
 
-function trustedJsonValue(value: unknown): value is JsonValue {
-	return value !== undefined;
-}
-
 export function httpControls(
 	kernel: SyncHttpDriver['kernel'],
 	incoming: Request,
@@ -438,7 +434,7 @@ export function httpControls(
 	}
 	const entries: readonly JsonValue[] = Array.isArray(body) ? body : [body];
 	const frames = entries.map((entry) => {
-		if (!isControlFrame(entry, trustedJsonValue)) {
+		if (!isParsedControlFrame(entry)) {
 			throw protocol('Unsupported or invalid control frame');
 		}
 		// EDGE_CASE: Also enforce the negotiated per-frame budget after parsing the bounded batch.
@@ -777,6 +773,15 @@ type ApplySub = (
 	signal?: AbortSignal
 ) => Promise<SubApplication>;
 
+function ackEligible(slot: SubSlot | undefined, gen: number, seq: number): slot is SubSlot {
+	return (
+		slot !== undefined &&
+		slot.gen === gen &&
+		integer(seq, 0) &&
+		(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.sentSeq, slot.coveredThrough ?? 0))
+	);
+}
+
 export function orderedSubscriptions(kernel: ServerKernel) {
 	const cuts = new WeakMap<SubSlot, { readonly at: number; readonly epoch: string }>();
 	const pending = new WeakMap<SubApplication, readonly SubSlot[]>();
@@ -831,14 +836,6 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 			kernel.handleCredit(connId, { t: 'credit', items: accepted });
 		}
 	}
-	function ackEligible(slot: SubSlot | undefined, gen: number, seq: number): slot is SubSlot {
-		return (
-			slot !== undefined &&
-			slot.gen === gen &&
-			integer(seq, 0) &&
-			(slot.state === 'awaiting_snapshot' || seq <= Math.max(slot.sentSeq, slot.coveredThrough ?? 0))
-		);
-	}
 	function snapshotSlot(conn: ConnectionSlot, request: RequestFrame): SubSlot | undefined {
 		if (request.op !== 'snapshot' || request.subId === undefined || request.gen === undefined) {
 			return undefined;
@@ -866,13 +863,6 @@ export function orderedSubscriptions(kernel: ServerKernel) {
 			if (slot) {
 				cuts.delete(slot);
 			}
-		},
-		ack(connId: string, frame: AckFrame): AckFrame {
-			const { subs } = kernel.validateTerm(connId);
-			return {
-				t: 'ack',
-				items: frame.items.filter(({ subId, gen, seq }) => ackEligible(subs.get(subId), gen, seq))
-			};
 		},
 		confirm(connId: string, frame: AckFrame) {
 			const { subs } = kernel.validateTerm(connId);
@@ -1129,8 +1119,12 @@ export function websocketDriver(
 					break;
 				case 'ack': {
 					if (session?.beforeControlReply) {
-						const ack = subscriptions.ack(connId, frame);
-						if (ack.items.length) {
+						const { subs } = kernel.validateTerm(connId);
+						const items = frame.items.filter(({ subId, gen, seq }) =>
+							ackEligible(subs.get(subId), gen, seq)
+						);
+						if (items.length) {
+							const ack: AckFrame = { t: 'ack', items };
 							await session.beforeControlReply(ack);
 							subscriptions.confirm(connId, ack);
 						}

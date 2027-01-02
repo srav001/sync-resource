@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Fiber, Queue, Schema, Stream } from 'effect';
+import { Effect, Queue, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 
 import { standardCodecAdapter } from '../contract/index.ts';
@@ -17,6 +17,7 @@ import type {
 	Val,
 	Wire
 } from '../contract/index.ts';
+import { createEffectJsonCodecCache } from '../shared/effect-codec.ts';
 import { normalizeSyncError } from '../shared/index.ts';
 import type { SyncError } from '../shared/index.ts';
 import { connectClient, DecodedActionError } from './client-connect.ts';
@@ -57,36 +58,15 @@ export type {
 	WsOptions
 } from './core.ts';
 
-function unwrapExit<A>(exit: Exit.Exit<A, Schema.SchemaError>): A {
-	if (Exit.isSuccess(exit)) {
-		return exit.value;
-	}
-	throw normalizeSyncError(Cause.squash(exit.cause), 'Validation');
-}
-
-function runSchema<A>(effect: Effect.Effect<A, Schema.SchemaError>): A | Promise<A> {
-	const fiber = Effect.runFork(effect);
-	const polled = fiber.pollUnsafe();
-	if (polled) {
-		return unwrapExit(polled);
-	}
-	return Effect.runPromiseExit(Fiber.join(fiber)).then(unwrapExit);
-}
+const effectClientJsonCodec = createEffectJsonCodecCache((cause) => normalizeSyncError(cause, 'Validation'));
 
 export const effectClientCodecAdapter: CodecAdapter = {
 	compile<S>(schema: S): RuntimeCodec<Wire<S>, Val<S>> {
 		if (!Schema.isSchema(schema)) {
 			return standardCodecAdapter.compile(schema);
 		}
-		// SAFETY: schema passed Schema.isSchema above, and S is the contract schema whose decoded and encoded types are Val<S> and Wire<S>.
-		const codec = Schema.toCodecJson(schema as Schema.Codec<Val<S>, Wire<S>>);
-		const decode = Schema.decodeUnknownEffect(codec);
-		const encode = Schema.encodeEffect(codec);
-		// SAFETY: toCodecJson types the encoded side as Schema.Json; for a JSON contract schema S that value is Wire<S>.
-		return {
-			decode: (wire) => runSchema(decode(wire)),
-			encode: (value) => runSchema(encode(value))
-		} as RuntimeCodec<Wire<S>, Val<S>>;
+		// SAFETY: effectClientJsonCodec(schema).runtime decodes to Val<S> and encodes to JSON Wire<S>.
+		return effectClientJsonCodec(schema).runtime as RuntimeCodec<Wire<S>, Val<S>>;
 	}
 };
 

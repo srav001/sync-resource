@@ -1385,7 +1385,7 @@ describe('Solid reactive ownership', () => {
 		}
 	});
 
-	it('supports lenses on Promise serve() with effectCodecAdapter and rejects unbounded JSON on HTTP POST', async () => {
+	it('supports lenses on Promise serve() with effectCodecAdapter', async () => {
 		const source = collection('source', {
 			params: board,
 			item: textRow,
@@ -1463,20 +1463,200 @@ describe('Solid reactive ownership', () => {
 			});
 			await expect.poll(() => pickedWin.row(key)?.text).toBe('world');
 			await expect.poll(() => mappedWin.row(key)?.upper).toBe('WORLD');
-
-			// EDGE_CASE: HTTP POST parseJson must reject nesting > 128 and overflow numbers.
-			const deepBody = `{"params":${'['.repeat(129)}1${']'.repeat(129)}}`;
-			const deepRes = await server.fetch(new Request(`${base}/source`, { method: 'POST', body: deepBody }));
-			expect(deepRes.status).toBe(400);
-			const overflowRes = await server.fetch(
-				new Request(`${base}/source`, { method: 'POST', body: '{"params":1e309}' })
-			);
-			expect(overflowRes.status).toBe(400);
 		} finally {
 			pickedWin.dispose();
 			mappedWin.dispose();
 			app.$client.dispose();
 			server.dispose();
+		}
+	});
+
+	it('rejects unbounded JSON depth and overflow numbers on HTTP POST', async () => {
+		const source = collection('source', {
+			params: board,
+			item: textRow,
+			key: (row) => row.id
+		});
+		using server = serve(
+			contract({ source }),
+			{
+				source: {
+					check: () => {},
+					snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
+					actions: {}
+				}
+			},
+			{ log: memoryLog(), codecs: effectCodecAdapter, authenticate: () => principal }
+		);
+		const deepBody = `{"params":${'['.repeat(129)}1${']'.repeat(129)}}`;
+		const deepRes = await server.fetch(new Request(`${base}/source`, { method: 'POST', body: deepBody }));
+		expect(deepRes.status).toBe(400);
+		const overflowRes = await server.fetch(
+			new Request(`${base}/source`, { method: 'POST', body: '{"params":1e309}' })
+		);
+		expect(overflowRes.status).toBe(400);
+	});
+
+	it('encodes async Promise action and commit emissions concurrently in order without partial commits on failure', async () => {
+		type Row = { readonly id: string; readonly order: number };
+		let inFlight = 0;
+		let peakConcurrency = 0;
+		let failId: string | undefined;
+		const asyncRow = defineCodec<Row, Row>({
+			decode: (wire) => wire,
+			async encode(row) {
+				inFlight++;
+				peakConcurrency = Math.max(peakConcurrency, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 15));
+				inFlight--;
+				if (row.id === failId) {
+					throw new Error(`encode failed for ${row.id}`);
+				}
+				return row;
+			}
+		});
+		const plainParams = defineCodec<{ readonly board: string }>({
+			decode: (wire) => wire,
+			encode: (value) => value
+		});
+		const countInput = defineCodec<number>({ decode: (wire) => wire, encode: (value) => value });
+		const batch = collection('batch', {
+			params: plainParams,
+			item: asyncRow,
+			key: (row) => row.id,
+			actions: (action) => ({
+				bulk: action({ input: countInput })
+			})
+		});
+		const log = memoryLog();
+		using server = serve(
+			contract({ batch }),
+			{
+				batch: {
+					check: () => {},
+					snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
+					actions: {
+						bulk: {
+							commit({ input, emit }) {
+								for (let i = 0; i < input; i++) {
+									emit.upsert({ id: `row-${i}`, order: i });
+								}
+							}
+						}
+					}
+				}
+			},
+			{ log, authenticate: () => principal }
+		);
+		const count = 12;
+		const start = performance.now();
+		const res = await server.fetch(
+			new Request(`${base}/batch/actions/bulk`, {
+				method: 'POST',
+				body: JSON.stringify({
+					params,
+					input: count,
+					mutationId: 'm-concurrent',
+					attempt: 1,
+					clientNamespace: 'ns-1'
+				})
+			})
+		);
+		const elapsed = performance.now() - start;
+		expect(res.status).toBe(200);
+		expect(peakConcurrency).toBe(count);
+		expect(elapsed).toBeLessThan(count * 10);
+		const replayed = log.replay(
+			principal.tenantId,
+			batch.name,
+			makeScopeKey(batch.name, params),
+			log.epoch,
+			0,
+			Date.now()
+		);
+		expect(replayed.ok && replayed.entries[0]?.ops.map((op) => ('key' in op ? op.key : ''))).toEqual(
+			Array.from({ length: count }, (_, i) => `row-${i}`)
+		);
+
+		peakConcurrency = 0;
+		await server.commit('batch', { tenantId: principal.tenantId, params }, (emit) => {
+			for (let i = 0; i < count; i++) {
+				emit.upsert({ id: `commit-${i}`, order: i });
+			}
+		});
+		expect(peakConcurrency).toBe(count);
+		expect(log.head(principal.tenantId)).toBe(2);
+
+		failId = 'row-5';
+		const failedRes = await server.fetch(
+			new Request(`${base}/batch/actions/bulk`, {
+				method: 'POST',
+				body: JSON.stringify({
+					params,
+					input: count,
+					mutationId: 'm-fail',
+					attempt: 1,
+					clientNamespace: 'ns-1'
+				})
+			})
+		);
+		expect(await failedRes.json()).toMatchObject({ ok: false, error: { _tag: 'OutcomeUnknown' } });
+		expect(log.head(principal.tenantId)).toBe(2);
+		await expect.poll(() => inFlight).toBe(0);
+
+		failId = undefined;
+		peakConcurrency = 0;
+		const effectLog = memoryLog();
+		const effectServer = Effect.runSync(
+			serveEffect(
+				contract({ batch }),
+				{
+					batch: {
+						check: () => Effect.void,
+						snapshot: () => Effect.succeed({ at: 0, items: [], range: {}, next: 'end' }),
+						actions: {
+							bulk: {
+								commit({ input, emit }) {
+									for (let i = 0; i < input; i++) {
+										emit.upsert({ id: `eff-${i}`, order: i });
+									}
+									return Effect.void;
+								}
+							}
+						}
+					}
+				},
+				{ log: effectLog, authenticate: () => Effect.succeed(principal) }
+			)
+		);
+		try {
+			const effRes = await effectServer.fetch(
+				new Request(`${base}/batch/actions/bulk`, {
+					method: 'POST',
+					body: JSON.stringify({
+						params,
+						input: count,
+						mutationId: 'm-eff-concurrent',
+						attempt: 1,
+						clientNamespace: 'ns-1'
+					})
+				})
+			);
+			expect(effRes.status).toBe(200);
+			expect(peakConcurrency).toBe(count);
+			const effReplay = effectLog.replay(
+				principal.tenantId,
+				batch.name,
+				makeScopeKey(batch.name, params),
+				effectLog.epoch,
+				0,
+				Date.now()
+			);
+			expect(effReplay.ok && effReplay.entries[0]?.ops.map((op) => ('key' in op ? op.key : ''))).toEqual(
+				Array.from({ length: count }, (_, i) => `eff-${i}`)
+			);
+		} finally {
+			Effect.runSync(effectServer.dispose());
 		}
 	});
 });

@@ -3,12 +3,28 @@ import { EventEmitter } from 'node:events';
 import { Schema } from 'effect';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { ACTOR_FEED_NAME, collection, contract, defineCodec, events, lens, value } from '../../src/contract/index.ts';
+import { createCodecCache } from '../../src/contract/codec.ts';
+import {
+	ACTOR_FEED_NAME,
+	collection,
+	contract,
+	defineCodec,
+	events,
+	lens,
+	standardCodecAdapter,
+	value
+} from '../../src/contract/index.ts';
 import type { AnyFeed, Contract } from '../../src/contract/index.ts';
 import { createMemoryTxLogAdapter, MAX_SAFE_LOG_SEQ, memoryLog, REVISION_STRIDE, txLog } from '../../src/core/log.ts';
 import type { AppendLogInput, DurableJobRecord, TxLogStorageAdapter } from '../../src/core/log.ts';
 import type { ConnectionSink } from '../../src/core/router.ts';
-import { makeScopeKey, makeSourceScope, projectLensFromDecoded, ServerKernel } from '../../src/core/server-kernel.ts';
+import {
+	createLensProjector,
+	makeScopeKey,
+	makeSourceScope,
+	projectLensFromDecoded,
+	ServerKernel
+} from '../../src/core/server-kernel.ts';
 import type { PositionedSnapshot, PrincipalContext } from '../../src/core/server-kernel.ts';
 import { createNodeSseSink, createWebSseSink, serve } from '../../src/server/index.ts';
 import { snapshotPlan } from '../../src/server/shared.ts';
@@ -1243,17 +1259,25 @@ describe('server kernel fences', () => {
 		});
 	});
 
-	it('projects transformed decoded values and replays only rows matching the snapshot query and range', async () => {
+	it('projects transformed decoded values and replays only rows matching the snapshot query and range', () => {
 		const value = defineCodec<string, { title: string }>({
 			decode: (title) => ({ title }),
 			encode: ({ title }) => title
 		});
 		const source = collection('source', { params: paramsSchema, item: value, key: (item) => item.title });
 		const view = lens('view', { from: source, params: paramsSchema, pick: ['title'] });
-		const encode = vi.fn(async (decoded: { title: string }) => decoded.title);
-		const output = await projectLensFromDecoded(view, sourceScope, [upsert], encode);
+		const encode = vi.fn((decoded: { title: string }) => decoded.title);
+		const output = projectLensFromDecoded(view, sourceScope, [upsert], encode);
 		expect(output).toMatchObject([{ row: 'hello' }]);
 		expect(encode).toHaveBeenCalledExactlyOnceWith({ title: 'hello' });
+		const mappedView = lens('mappedView', {
+			from: source,
+			params: paramsSchema,
+			item: value,
+			map: ({ title }) => ({ title: title.toUpperCase() })
+		});
+		const project = createLensProjector(createCodecCache(standardCodecAdapter));
+		expect(project(mappedView, sourceScope, [{ ...upsert, row: 'hello' }])).toMatchObject([{ row: 'HELLO' }]);
 
 		const kernel = new ServerKernel(definition, memoryLog());
 		kernel.publishCommit({
@@ -1478,7 +1502,7 @@ describe('server transports and persistence', () => {
 	});
 
 	it('enforces maxPendingWritesPerPrincipal across concurrent transactions and releases after commit or rollback', async () => {
-		const committed = { domain: new Map<string, typeof row>(), journal: createMemoryTxLogAdapter() };
+		const committed = createMemoryTxLogAdapter();
 		let gateResolve: (() => void) | undefined;
 		const txEntered = new Promise<void>((resolve) => {
 			gateResolve = resolve;
@@ -1487,37 +1511,14 @@ describe('server transports and persistence', () => {
 		const holdTx = new Promise<void>((resolve) => {
 			releaseTx = resolve;
 		});
-		let shouldFail = true;
+		let attempts = 0;
 		const adapter: TxLogStorageAdapter = {
-			...committed.journal,
+			...committed,
 			get epoch() {
-				return committed.journal.epoch;
+				return committed.epoch;
 			},
-			head: (tenant) => committed.journal.head(tenant),
-			append: (input) => committed.journal.append(input),
-			replay: (...args) => committed.journal.replay(...args),
-			replaySources: (...args) => committed.journal.replaySources!(...args),
-			getReceipt: (...args) => committed.journal.getReceipt(...args),
-			beginReceipt: (...args) => committed.journal.beginReceipt(...args),
-			finishReceipt: (...args) => committed.journal.finishReceipt(...args),
-			isNamespaceRetired: (...args) => committed.journal.isNamespaceRetired(...args),
-			retireNamespace: (...args) => committed.journal.retireNamespace(...args),
-			putJob: (...args) => committed.journal.putJob(...args),
-			getJob: (...args) => committed.journal.getJob(...args),
-			stats: () => committed.journal.stats(),
 			async withTransaction(work) {
-				const stageDomain = new Map(committed.domain);
-				const stageJournal = createMemoryTxLogAdapter();
-				const tx: TxLogStorageAdapter = {
-					...stageJournal,
-					get epoch() {
-						return stageJournal.epoch;
-					}
-				};
-				const result = await work(tx);
-				committed.domain = stageDomain;
-				committed.journal = stageJournal;
-				return result;
+				return await work(attempts++ === 0 ? createMemoryTxLogAdapter({ epoch: committed.epoch }) : committed);
 			}
 		};
 		const check = () => undefined;
@@ -1532,8 +1533,7 @@ describe('server transports and persistence', () => {
 						unsafe: {
 							check,
 							async commit({ input, emit }) {
-								if (shouldFail) {
-									shouldFail = false;
+								if (attempts === 1) {
 									gateResolve?.();
 									await holdTx;
 									throw syncError('Conflict', 'Simulated rollback');
@@ -1578,12 +1578,16 @@ describe('server transports and persistence', () => {
 		const firstRes = await first;
 		expect(firstRes.status).toBe(409);
 		expect(await firstRes.json()).toMatchObject({ ok: false, error: { _tag: 'Conflict' } });
-		expect(committed.journal.head(tenantId)).toBe(0);
-		// EDGE_CASE: After rollback releases the limiter slot, a subsequent transaction succeeds cleanly.
+		expect(committed.head(tenantId)).toBe(0);
+		// EDGE_CASE: After rollback and after commit, the limiter slot must be released for subsequent transactions.
 		const thirdRes = await sendAction('tx-3');
 		expect(thirdRes.status).toBe(200);
 		expect(await thirdRes.json()).toMatchObject({ ok: true, at: 1 });
-		expect(committed.journal.head(tenantId)).toBe(1);
+		expect(committed.head(tenantId)).toBe(1);
+		const fourthRes = await sendAction('tx-4');
+		expect(fourthRes.status).toBe(200);
+		expect(await fourthRes.json()).toMatchObject({ ok: true, at: 2 });
+		expect(committed.head(tenantId)).toBe(2);
 	});
 });
 

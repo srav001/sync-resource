@@ -723,37 +723,37 @@ describe('wire protocol', () => {
 	});
 
 	it('enforces bounded JSON depth and finite numbers across decodeClientFrame, event frames, and parseBoundedJson', () => {
-		const deep = `${'['.repeat(129)}1${']'.repeat(129)}`;
-		const validDeep = `${'['.repeat(128)}1${']'.repeat(128)}`;
-		const overflowExp = '1e309';
-		const overflowDigits = `1${'0'.repeat(309)}`;
-		const validExp = '1e2';
-
-		expect(parseBoundedJson(validDeep)).toBeDefined();
-		expect(parseBoundedJson(deep)).toBeUndefined();
-		expect(parseBoundedJson(overflowExp)).toBeUndefined();
-		expect(parseBoundedJson(overflowDigits)).toBeUndefined();
-		expect(parseBoundedJson(validExp)).toBe(100);
+		const invalidPayloads = [`${'['.repeat(129)}1${']'.repeat(129)}`, '1e309', `1${'0'.repeat(309)}`];
+		expect(parseBoundedJson(`${'['.repeat(128)}1${']'.repeat(128)}`)).toBeDefined();
+		expect(parseBoundedJson('1e2')).toBe(100);
 		expect(parseBoundedJson('{invalid')).toBeUndefined();
-
-		const clientAction = (inputRaw: string) =>
-			`{"t":"req","reqId":"r1","op":"action","feed":"notes","params":{},"action":"add","input":${inputRaw},"mutationId":"m1","attempt":1,"clientNamespace":"c1"}`;
-		expect(decodeClientFrame(clientAction(validExp)).ok).toBe(true);
-		expectProtocolFailure(decodeClientFrame(clientAction(deep)));
-		expectProtocolFailure(decodeClientFrame(clientAction(overflowExp)));
-		expectProtocolFailure(decodeClientFrame(clientAction(overflowDigits)));
-
-		const clientSub = (paramsRaw: string) =>
-			`{"t":"sub","add":[{"subId":"s1","gen":1,"feed":"notes","params":${paramsRaw}}]}`;
-		expect(decodeClientFrame(clientSub('{"board":"a"}')).ok).toBe(true);
-		expectProtocolFailure(decodeClientFrame(clientSub(deep)));
-		expectProtocolFailure(decodeClientFrame(clientSub(overflowExp)));
-
-		const serverEvent = (payloadRaw: string) =>
-			`{"t":"event","subId":"s1","gen":1,"eventId":"e1","payload":${payloadRaw}}`;
-		expect(decodeServerFrame(serverEvent('{"ok":true}')).ok).toBe(true);
-		expectProtocolFailure(decodeServerFrame(serverEvent(deep)));
-		expectProtocolFailure(decodeServerFrame(serverEvent(overflowExp)));
+		for (const raw of invalidPayloads) {
+			expect(parseBoundedJson(raw)).toBeUndefined();
+		}
+		const boundaries = [
+			{
+				valid: '1e2',
+				decode: decodeClientFrame,
+				frame: (raw: string) =>
+					`{"t":"req","reqId":"r1","op":"action","feed":"notes","params":{},"action":"add","input":${raw},"mutationId":"m1","attempt":1,"clientNamespace":"c1"}`
+			},
+			{
+				valid: '{"board":"a"}',
+				decode: decodeClientFrame,
+				frame: (raw: string) => `{"t":"sub","add":[{"subId":"s1","gen":1,"feed":"notes","params":${raw}}]}`
+			},
+			{
+				valid: '{"ok":true}',
+				decode: decodeServerFrame,
+				frame: (raw: string) => `{"t":"event","subId":"s1","gen":1,"eventId":"e1","payload":${raw}}`
+			}
+		];
+		for (const { valid, decode, frame } of boundaries) {
+			expect(decode(frame(valid)).ok).toBe(true);
+			for (const raw of invalidPayloads) {
+				expectProtocolFailure(decode(frame(raw)));
+			}
+		}
 	});
 });
 
