@@ -53,13 +53,11 @@ export interface WindowState {
 	ignoredDeltaAt?: number;
 	removedRevs?: Map<string, number>;
 	removedOverflowAt?: number;
-	readonly debt: boolean;
 	status: WindowStatus;
 	dataState: WindowDataState;
 	error?: SyncError;
 	config?: ReplicaFeedConfig;
 	repairGen: number;
-	readonly authorized: boolean;
 }
 
 export interface WindowSpec extends Pick<
@@ -271,12 +269,6 @@ export function createWindow(spec: WindowSpec): WindowState {
 		attachedRefs: new Map(),
 		at: 0,
 		pageAt: 0,
-		get debt() {
-			return this.status === 'repairing';
-		},
-		get authorized() {
-			return this.status === 'live';
-		},
 		status: 'idle',
 		dataState: 'none',
 		repairGen: 0

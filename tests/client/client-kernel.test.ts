@@ -175,7 +175,7 @@ describe('client kernel windows', () => {
 		kernel.drainCommands();
 		const readRepairGen = a.repairGen;
 		kernel.handleFrame({ t: 'reset', subId: a.subId, gen: a.gen, reason: 'gap' });
-		const repairing = () => expect(a).toMatchObject({ debt: true, status: 'repairing', at: 1 });
+		const repairing = () => expect(a).toMatchObject({ status: 'repairing', at: 1 });
 		repairing();
 		expect(kernel.drainCommands()).toEqual([registerRepair(a)]);
 		delta(kernel, a, 2, [{ op: 'upsert', ...task('t1', 9, 2) }]);
@@ -194,7 +194,7 @@ describe('client kernel windows', () => {
 		expect(kernel.applyExtend(a.subId, a.gen, page)).toBe(false);
 		repairing();
 		expect(kernel.applySnapshot(a.subId, a.gen, page, a.repairGen)).toBe(true);
-		expect(a).toMatchObject({ debt: false, status: 'live', at: 2 });
+		expect(a).toMatchObject({ status: 'live', at: 2 });
 	});
 
 	it('retires repair retry budget on confirmed cuts while keeping consecutive unconfirmed repairs bounded', () => {
@@ -233,7 +233,7 @@ describe('client kernel windows', () => {
 			).toBe(true);
 			const ackCmd = kernel.drainCommands().find((c) => c.type === 'send' && c.frame.t === 'ack');
 			expect(ackCmd).toBeDefined();
-			expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
+			expect(window).toMatchObject({ status: 'live', error: undefined });
 		}
 
 		// EDGE_CASE: refreshes sent before registration confirms do not consume the repair retry budget.
@@ -272,7 +272,7 @@ describe('client kernel windows', () => {
 			)
 		).toBe(true);
 		expect(kernel.drainCommands().some((c) => c.type === 'send' && c.frame.t === 'ack')).toBe(true);
-		expect(window).toMatchObject({ status: 'live', debt: false, error: undefined });
+		expect(window).toMatchObject({ status: 'live', error: undefined });
 
 		// EDGE_CASE: with no reconnect in between, these attempts share one lifecycle budget.
 		kernel.handleFrame({
@@ -520,7 +520,7 @@ describe('client kernel windows', () => {
 		expect(head.refs).toBe(2);
 		kernel.handleFrame({ t: 'revoked', subId: a.subId, gen: a.gen, scope: scopeKey, reason: 'access removed' });
 		for (const window of [a, b]) {
-			expect(window).toMatchObject({ ids: [], debt: false, status: 'revoked', meta: undefined });
+			expect(window).toMatchObject({ ids: [], status: 'revoked', meta: undefined });
 			expect(window.attachedRefs.size).toBe(0);
 			expect(kernel.applySnapshot(window.subId, window.gen, { at: 2, epoch, items: [task('t1')] })).toBe(false);
 		}
@@ -992,7 +992,7 @@ describe('streaming append', () => {
 		const window = open(kernel);
 		snapshot(kernel, window, [{ key: 'r1', row: { id: 'r1', text: 'old' }, rev: 1 }]);
 		delta(kernel, window, 2, [{ ...append(9, '!', 2), key: 'unloaded' }]);
-		expect(window).toMatchObject({ at: 2, debt: false });
+		expect(window).toMatchObject({ at: 2, status: 'live' });
 		delta(kernel, window, 3, [append(0, 'new', 3)]);
 		expect(kernel.replica.readRow(scopeKey, 'r1')).toEqual({ id: 'r1', text: 'new' });
 		const rope = kernel.replica.replicas.get(scopeKey)?.rows.get('r1')?.ropes?.get('text');
@@ -1026,7 +1026,7 @@ describe('streaming append', () => {
 		snapshot(kernel, window, [{ key: 'r1', row: { text: 'a' }, rev: 1, textGenerations: { text: 1 } }]);
 		kernel.drainCommands();
 		delta(kernel, window, 2, [append(offset, chunk, 2)]);
-		expect(window).toMatchObject({ status: 'repairing', debt: true, at: 1 });
+		expect(window).toMatchObject({ status: 'repairing', at: 1 });
 		expect(kernel.replica.readRow(scopeKey, 'r1')).toEqual({ text: 'a' });
 		expect(kernel.drainCommands()).toEqual([registerRepair(window)]);
 	});
@@ -1089,7 +1089,7 @@ describe('cached windows', () => {
 		welcome(reloaded);
 		reloaded.drainCommands();
 		delta(reloaded, target, 2, [{ op: 'upsert', ...task('t2', 7, 2) }]);
-		expect(target).toMatchObject({ status: 'loading', authorized: false, at: 2 });
+		expect(target).toMatchObject({ status: 'loading', at: 2 });
 		expect(reloaded.drainCommands()).toEqual([]);
 		reloaded.handleFrame({
 			t: 'subResult',
@@ -1645,7 +1645,7 @@ describe('replay and repair', () => {
 		snapshot(kernel, b, [row], { meta: { total: 1 } });
 		kernel.drainCommands();
 		snapshot(kernel, a, [task('new')], { epoch: 'new-epoch', at: 0 });
-		expect(b).toMatchObject({ status: 'repairing', debt: true, ids: [], meta: undefined });
+		expect(b).toMatchObject({ status: 'repairing', ids: [], meta: undefined });
 		expect(kernel.replica.readRow(scopeKey, 'old')).toBeUndefined();
 		expect(kernel.replica.readAttached(scopeKey, 'turnHeads', 'head')).toBeUndefined();
 		expect(kernel.drainCommands()).toEqual([
@@ -1663,7 +1663,7 @@ describe('replay and repair', () => {
 		]);
 		expect(kernel.applySnapshot(b.subId, b.gen, { epoch, at: 2, items: [row] })).toBe(false);
 		snapshot(kernel, b, [task('new')], { epoch: 'new-epoch', at: 0 });
-		expect(b).toMatchObject({ status: 'live', debt: false, ids: ['new'] });
+		expect(b).toMatchObject({ status: 'live', ids: ['new'] });
 	});
 
 	it('sorts bounded IDs, batches coalesced notifications and ignores duplicates', () => {
@@ -1731,7 +1731,7 @@ describe('replay and repair', () => {
 			throughInclusive: 3,
 			ops: []
 		});
-		expect(window).toMatchObject({ at: 1, status: 'repairing', debt: true });
+		expect(window).toMatchObject({ at: 1, status: 'repairing' });
 		expect(kernel.drainCommands()).toEqual([registerRepair(window)]);
 	});
 

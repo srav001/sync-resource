@@ -2133,13 +2133,17 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 				reqId: 'snap-1',
 				op: 'snapshot',
 				feed: 'settings',
-				params: { orgId: 't1' }
+				params: { orgId: 't1' },
+				subId: 's1',
+				gen: 2,
+				cutGrant: true
 			})
 		})
 	);
 	// SAFETY: the in-process test server writes this JSON body, whose shape is declared here.
-	const snapBody = (await snapRes.json()) as { ok: boolean; at: number; epoch: string };
+	const snapBody = (await snapRes.json()) as { ok: boolean; at: number; epoch: string; cutGrant?: string };
 	expect(snapBody.ok).toBe(true);
+	expect(typeof snapBody.cutGrant).toBe('string');
 	const attachRes = await server.fetch(
 		new Request(
 			`http://sync.local/api/sync/control?sessionId=${encodeURIComponent(welcome.sessionId)}&term=${welcome.term}`,
@@ -2156,7 +2160,8 @@ it('requires a fresh snapshot on reconnect when a feed sets replay: false', asyn
 								feed: 'settings',
 								params: { orgId: 't1' },
 								at: snapBody.at,
-								epoch: snapBody.epoch
+								epoch: snapBody.epoch,
+								cutGrant: snapBody.cutGrant
 							}
 						]
 					}

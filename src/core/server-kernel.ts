@@ -35,7 +35,14 @@ import type {
 	TextRope,
 	WelcomeFrame
 } from '../shared/index.ts';
-import { allocateSnapshotSeq, checkRevision, MAX_SAFE_LOG_SEQ, REVISION_STRIDE } from './log.ts';
+import {
+	allocateSnapshotSeq,
+	checkRevision,
+	commitRevisions,
+	isOwnedTxAdapter,
+	MAX_SAFE_LOG_SEQ,
+	nextLogSequence
+} from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
@@ -233,44 +240,6 @@ function resolveDefaultCodec(schema: AnyLensContract['from']['item']): RuntimeCo
 
 function defaultDecode(schema: AnyLensContract['from']['item'], value: JsonValue): unknown {
 	return syncCodec(resolveDefaultCodec(schema).decode(value));
-}
-
-function prepareTxAppend(log: Pick<SyncLog, 'head'>, input: AppendLogInput): AppendLogInput {
-	const head = log.head(input.tenantId);
-	if (!Number.isSafeInteger(head) || head < 0 || head >= MAX_SAFE_LOG_SEQ) {
-		throw syncError('Unavailable', 'Log sequence limit reached');
-	}
-	const seq = head + 1;
-	const base = (seq - 1) * REVISION_STRIDE;
-	const end = seq * REVISION_STRIDE;
-	const revise = (op: Exclude<JournalOp, { readonly op: 'advance' }>, previous: number, count: number) => {
-		checkRevision(op.rev);
-		const rev = op.rev <= base ? Math.max(base + count, previous + 1) : op.rev;
-		if (count >= REVISION_STRIDE || rev <= previous || rev >= end) {
-			throw syncError('Protocol', 'Invalid commit row revision');
-		}
-		return rev === op.rev ? op : { ...op, rev };
-	};
-	if (input.ops.length <= 1) {
-		const op = input.ops[0];
-		if (!op || op.op === 'advance') {
-			return input;
-		}
-		const revised = revise(op, base, 1);
-		return revised === op ? input : { ...input, ops: [revised] };
-	}
-	const revisions = new Map<string, number>();
-	let count = 0;
-	const ops = input.ops.map((op) => {
-		if (op.op === 'advance') {
-			return op;
-		}
-		const key = 'kind' in op ? `\0${op.kind.length}:${op.kind}${op.key}` : `\x01${op.key}`;
-		const revised = revise(op, revisions.get(key) ?? base, ++count);
-		revisions.set(key, revised.rev);
-		return revised;
-	});
-	return { ...input, ops };
 }
 
 function matchesQuery<Q, R>(
@@ -998,11 +967,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	}
 
 	mutationSession(tx: TxLogStorageAdapter): MutationSession {
+		const owned = isOwnedTxAdapter(tx);
 		return {
 			log: tx,
 			prepareMutation: (principal, req, actionSpec, now) =>
 				this.#prepareMutation(tx, principal, req, actionSpec, now, true),
-			appendCommit: (input, beforeAppend) => this.#appendCommit(tx, input, beforeAppend, true),
+			appendCommit: (input, beforeAppend) => this.#appendCommit(tx, input, beforeAppend, !owned),
 			finishMutation: (key, result) => {
 				tx.finishReceipt(key, result);
 			}
@@ -1317,7 +1287,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			throw syncError('Protocol', 'Commit source scope is outside its tenant or feed');
 		}
 		beforeAppend?.();
-		return { entry: log.append(prepareRevisions ? prepareTxAppend(log, delta) : delta), events };
+		return {
+			entry: log.append(
+				prepareRevisions ? commitRevisions(delta, nextLogSequence(log.head(delta.tenantId))) : delta
+			),
+			events
+		};
 	}
 
 	appendCommit(input: PublishCommitInput, beforeAppend?: () => void) {

@@ -278,7 +278,7 @@ function receiptId(key: MutationReceiptKey): string {
 export const REVISION_STRIDE = 4096;
 export const MAX_SAFE_LOG_SEQ = Math.floor(Number.MAX_SAFE_INTEGER / REVISION_STRIDE) - 1;
 
-function nextLogSequence(head: number): number {
+export function nextLogSequence(head: number): number {
 	if (!Number.isSafeInteger(head) || head < 0 || head >= MAX_SAFE_LOG_SEQ) {
 		throw syncError('Unavailable', 'Log sequence limit reached');
 	}
@@ -307,7 +307,7 @@ function commitRevision(
 	return rev === op.rev ? op : { ...op, rev };
 }
 
-function commitRevisions(input: AppendLogInput, seq: number): AppendLogInput {
+export function commitRevisions(input: AppendLogInput, seq: number): AppendLogInput {
 	const base = (seq - 1) * REVISION_STRIDE;
 	const end = seq * REVISION_STRIDE;
 	if (input.ops.length <= 1) {
@@ -731,6 +731,10 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 }
 
 const ownedTxAdapters = new WeakSet<TxLogStorageAdapter>();
+
+export function isOwnedTxAdapter(adapter: TxLogStorageAdapter): boolean {
+	return ownedTxAdapters.has(adapter);
+}
 
 export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStorageAdapter {
 	const log = memoryLog(options);

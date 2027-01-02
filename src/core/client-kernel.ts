@@ -91,13 +91,6 @@ export function cacheIdentityMismatch(
 	return undefined;
 }
 
-export interface CacheAdapter {
-	load(key: string): Promise<CachedWindowRecord | undefined>;
-	saveAtomic(key: string, record: CachedWindowRecord, expectedContractVersion: string): Promise<boolean>;
-	delete(key: string): Promise<void>;
-	clearAll(): Promise<void>;
-}
-
 interface Presenter {
 	shouldPresentEvent(eventId: string, mode: 'one' | 'all', activeSubscriberTabs: readonly string[]): boolean;
 }
