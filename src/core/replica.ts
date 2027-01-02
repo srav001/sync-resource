@@ -486,8 +486,8 @@ export class ReplicaStore {
 			(expectedRepairGen !== undefined && expectedRepairGen !== window.repairGen) ||
 			!Number.isSafeInteger(page.at) ||
 			page.at < 0 ||
-			(extend && (window.debt || window.status !== 'live' || window.epoch !== page.epoch)) ||
-			(cached && (window.debt || window.epoch !== undefined)) ||
+			(extend && (window.status !== 'live' || window.epoch !== page.epoch)) ||
+			(cached && (window.status === 'repairing' || window.epoch !== undefined)) ||
 			(window.epoch === page.epoch && page.at < Math.max(window.at, window.pageAt))
 		) {
 			return undefined;
@@ -582,7 +582,7 @@ export class ReplicaStore {
 
 	applyDelta(subId: string, gen: number, delta: DeltaBody): ReplicaChanges | undefined {
 		const window = this.#activeWindow(subId, gen);
-		if (!window || window.debt) {
+		if (!window || window.status === 'repairing') {
 			return undefined;
 		}
 		const c = new Changes();
@@ -651,7 +651,9 @@ export class ReplicaStore {
 					window.ignoredDeltaAt = delta.throughInclusive;
 				}
 				if (!replica.isValue && (belongs || current)) {
-					checkOrder = true;
+					if (belongs) {
+						checkOrder = true;
+					}
 					if (belongs !== (ids ?? windowMembers(window.ids)).has(key)) {
 						ids ??= new Set(window.ids);
 						if (belongs) {
@@ -694,17 +696,26 @@ export class ReplicaStore {
 			}
 		}
 		if (!replica.isValue) {
-			if (ids || (checkOrder && config.sort && !this.#inOrder(window.ids, replica, config.sort))) {
-				this.#setIds(window, this.#sorted(ids ?? windowMembers(window.ids), replica, config, false), c);
+			if (ids && !checkOrder) {
+				this.#setIds(window, [...ids], c);
+			} else if (checkOrder && (ids || (config.sort && !this.#inOrder(window.ids, replica, config.sort)))) {
+				this.#setIds(window, this.#sorted(ids ?? window.ids, replica, config, false), c);
 			}
 			if (removed.size) {
 				for (const sibling of replica.windows.values()) {
-					if (sibling !== window) {
-						this.#setIds(
-							sibling,
-							sibling.ids.filter((key) => !removed.has(key)),
-							c
-						);
+					if (sibling === window || !sibling.ids.length) {
+						continue;
+					}
+					const members = windowMembers(sibling.ids);
+					for (const key of removed) {
+						if (members.has(key)) {
+							this.#setIds(
+								sibling,
+								sibling.ids.filter((id) => !removed.has(id)),
+								c
+							);
+							break;
+						}
 					}
 				}
 			}
@@ -1054,7 +1065,7 @@ export class ReplicaStore {
 				merged.set(key, live);
 			}
 		}
-		const ids = this.#sorted(new Set(merged.keys()), undefined, config, false, (key) => merged.get(key));
+		const ids = this.#sorted(merged.keys(), undefined, config, false, (key) => merged.get(key));
 		const attached = new Map<string, Map<string, { readonly row: JsonValue; readonly rev: number }>>();
 		for (const [kind, entries] of Object.entries(base.attached ?? {})) {
 			attached.set(kind, new Map(Object.entries(entries)));
@@ -1121,7 +1132,7 @@ export class ReplicaStore {
 	}
 
 	#sorted(
-		ids: ReadonlySet<string>,
+		ids: Iterable<string>,
 		replica: ScopeReplica | undefined,
 		config: ReplicaFeedConfig,
 		optimistic: boolean,

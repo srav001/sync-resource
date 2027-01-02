@@ -165,7 +165,9 @@ type EventListener = (payload: JsonValue, event: EventFrame) => void;
 
 const defaultBatch = (run: () => void): void => run();
 
-type RepairState =
+type SubLifecycle =
+	| { readonly phase: 'held' }
+	| { readonly phase: 'released'; readonly gen: number }
 	| {
 			readonly phase: 'snapshot';
 			readonly repairGen: number;
@@ -177,6 +179,7 @@ type RepairState =
 			readonly phase: 'registering';
 			readonly unconfirmedCount: number;
 			readonly unconfirmedEpoch: string;
+			readonly cutGrant?: string;
 	  };
 
 interface Subscription {
@@ -185,10 +188,7 @@ interface Subscription {
 	readonly tabs: 'one' | 'all';
 	readonly events: boolean;
 	remainingCredit: number;
-	held?: boolean;
-	releasedGen?: number;
-	repair?: RepairState;
-	pendingGrant?: string;
+	lifecycle?: SubLifecycle;
 }
 
 interface WindowView {
@@ -203,6 +203,15 @@ interface WindowView {
 interface WindowListeners {
 	readonly listeners: Set<Listener>;
 	view: WindowView;
+}
+
+function mapGet<V>(parent: Map<string, Map<string, V>>, key: string): Map<string, V> {
+	let child = parent.get(key);
+	if (!child) {
+		child = new Map();
+		parent.set(key, child);
+	}
+	return child;
 }
 
 function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): () => void {
@@ -235,8 +244,8 @@ export class ClientKernel {
 	readonly ledger: PendingLedger;
 	readonly #subscriptions = new Map<string, Subscription>();
 	readonly #windowListeners = new Map<string, WindowListeners>();
-	readonly #rowListeners = new Map<string, Set<Listener>>();
-	readonly #attachedListeners = new Map<string, Set<Listener>>();
+	readonly #rowListeners = new Map<string, Map<string, Set<Listener>>>();
+	readonly #attachedListeners = new Map<string, Map<string, Map<string, Set<Listener>>>>();
 	readonly #eventListeners = new Map<string, Set<EventListener>>();
 	readonly #requests = new Map<string, PendingMutation>();
 	readonly #accessGens = new Map<string, number>();
@@ -298,10 +307,24 @@ export class ClientKernel {
 			}
 			return;
 		}
-		const set = new Set(listeners);
-		if (set.size) {
-			this.#flushListeners(set);
+		this.#enqueueOwned(new Set(listeners));
+	}
+
+	#enqueueOwned(listeners: Set<Listener>): void {
+		if (!listeners.size) {
+			return;
 		}
+		if (this.#transactionDepth > 0) {
+			if (!this.#pendingListeners) {
+				this.#pendingListeners = listeners;
+				return;
+			}
+			for (const listener of listeners) {
+				this.#pendingListeners.add(listener);
+			}
+			return;
+		}
+		this.#flushListeners(listeners);
 	}
 
 	queueCacheSaves(): void {
@@ -318,8 +341,8 @@ export class ClientKernel {
 					return false;
 				}
 				return command.type === 'needSnapshot'
-					? window.debt && window.repairGen === command.repairGen
-					: window.authorized &&
+					? window.status === 'repairing' && window.repairGen === command.repairGen
+					: window.status === 'live' &&
 							window.epoch === command.epoch &&
 							this.scopeAccessGen(window.scopeKey) === command.accessGen;
 			}
@@ -367,7 +390,7 @@ export class ClientKernel {
 
 	registerWindow(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (this.#session !== undefined && sub && !sub.held && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub && sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', add: [this.#manifestEntry(sub)] });
 		}
 	}
@@ -377,7 +400,7 @@ export class ClientKernel {
 		if (!sub) {
 			return;
 		}
-		if (this.#session !== undefined && !sub.held && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', remove: [{ subId, gen: sub.window.gen }] });
 		}
 		this.#subscriptions.delete(subId);
@@ -395,7 +418,7 @@ export class ClientKernel {
 	manifest(): readonly SubAddSpec[] {
 		const entries: SubAddSpec[] = [];
 		for (const sub of this.#subscriptions.values()) {
-			if (!sub.held && sub.window.status !== 'revoked') {
+			if (sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
 				entries.push(this.#manifestEntry(sub));
 			}
 		}
@@ -410,12 +433,12 @@ export class ClientKernel {
 		this.#session = undefined;
 		this.#requests.clear();
 		for (const sub of this.#subscriptions.values()) {
-			this.#retireRepair(sub);
-			if (invalidateSubs) {
-				sub.releasedGen = undefined;
-				if (sub.window.status !== 'revoked') {
-					sub.window.gen++;
-				}
+			const phase = sub.lifecycle?.phase;
+			if (phase === 'snapshot' || phase === 'registering' || (invalidateSubs && phase === 'released')) {
+				sub.lifecycle = undefined;
+			}
+			if (invalidateSubs && sub.window.status !== 'revoked') {
+				sub.window.gen++;
 			}
 		}
 		for (let i = this.#commands.length - 1; i >= 0; i--) {
@@ -469,7 +492,12 @@ export class ClientKernel {
 
 	requestRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (!sub || sub.held || sub.window.status === 'revoked' || sub.window.status === 'repairing') {
+		if (
+			!sub ||
+			sub.lifecycle?.phase === 'held' ||
+			sub.window.status === 'revoked' ||
+			sub.window.status === 'repairing'
+		) {
 			return;
 		}
 		if (this.#session !== undefined || sub.events) {
@@ -480,7 +508,7 @@ export class ClientKernel {
 	}
 
 	isHeld(subId: string): boolean {
-		return Boolean(this.#subscriptions.get(subId)?.held);
+		return this.#subscriptions.get(subId)?.lifecycle?.phase === 'held';
 	}
 
 	holdRepair(subId: string): void {
@@ -488,9 +516,8 @@ export class ClientKernel {
 		if (!sub || sub.events || sub.window.status === 'revoked') {
 			return;
 		}
-		const wasHeld = sub.held;
-		sub.held = true;
-		this.#retireRepair(sub);
+		const wasHeld = sub.lifecycle?.phase === 'held';
+		sub.lifecycle = { phase: 'held' };
 		const { window } = sub;
 		if (!wasHeld && this.#session !== undefined) {
 			this.#send({ t: 'sub', remove: [{ subId, gen: window.gen }] });
@@ -504,10 +531,9 @@ export class ClientKernel {
 
 	releaseRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (sub?.held) {
-			sub.held = false;
+		if (sub?.lifecycle?.phase === 'held') {
+			sub.lifecycle = { phase: 'released', gen: sub.window.gen };
 			sub.remainingCredit = this.#defaultCredit;
-			sub.releasedGen = sub.window.gen;
 			this.registerWindow(subId);
 		}
 	}
@@ -518,7 +544,7 @@ export class ClientKernel {
 			return;
 		}
 		const { window } = sub;
-		this.#retireRepair(sub);
+		sub.lifecycle = undefined;
 		if (sub.events) {
 			window.status = 'loading';
 		} else {
@@ -551,11 +577,29 @@ export class ClientKernel {
 	}
 
 	subscribeRow(scopeKey: string, rowKey: string, listener: Listener): () => void {
-		return subscribe(this.#rowListeners, stableJson([scopeKey, rowKey]), listener);
+		const byRow = mapGet(this.#rowListeners, scopeKey);
+		const unsubscribe = subscribe(byRow, rowKey, listener);
+		return () => {
+			unsubscribe();
+			if (!byRow.size && this.#rowListeners.get(scopeKey) === byRow) {
+				this.#rowListeners.delete(scopeKey);
+			}
+		};
 	}
 
 	subscribeAttached(scopeKey: string, kind: string, rowKey: string, listener: Listener): () => void {
-		return subscribe(this.#attachedListeners, stableJson([scopeKey, kind, rowKey]), listener);
+		const byKind = mapGet(this.#attachedListeners, scopeKey);
+		const byRow = mapGet(byKind, kind);
+		const unsubscribe = subscribe(byRow, rowKey, listener);
+		return () => {
+			unsubscribe();
+			if (!byRow.size && byKind.get(kind) === byRow) {
+				byKind.delete(kind);
+				if (!byKind.size && this.#attachedListeners.get(scopeKey) === byKind) {
+					this.#attachedListeners.delete(scopeKey);
+				}
+			}
+		};
 	}
 
 	subscribeEvents(subId: string, listener: EventListener): () => void {
@@ -585,13 +629,20 @@ export class ClientKernel {
 			return;
 		}
 		const notifications = new Set<Listener>();
-		for (const token of new Set(header.split(','))) {
-			const target = parseSubTarget(token);
+		if (header.includes(',')) {
+			for (const token of new Set(header.split(','))) {
+				const target = parseSubTarget(token);
+				if (target) {
+					this.#delta(target.subId, target.gen, body.value, notifications);
+				}
+			}
+		} else {
+			const target = parseSubTarget(header);
 			if (target) {
 				this.#delta(target.subId, target.gen, body.value, notifications);
 			}
 		}
-		this.enqueueListeners(notifications);
+		this.#enqueueOwned(notifications);
 	}
 
 	handleFrame(frame: ServerWireFrame): void {
@@ -602,7 +653,7 @@ export class ClientKernel {
 					this.#fail(syncError('Protocol', 'Server contract version mismatch.'));
 					break;
 				}
-				const session = stableJson([frame.term, frame.sessionId, frame.sessionGen]);
+				const session = `${frame.term}\0${frame.sessionGen}\0${frame.sessionId}`;
 				if (session === this.#session) {
 					break;
 				}
@@ -655,7 +706,7 @@ export class ClientKernel {
 						this.#notifyWindow(window);
 					} else if (
 						entry.status !== 'resumed' ||
-						window.debt ||
+						window.status === 'repairing' ||
 						entry.epoch === undefined ||
 						window.epoch !== entry.epoch ||
 						entry.at === undefined ||
@@ -663,8 +714,8 @@ export class ClientKernel {
 					) {
 						this.#needSnapshot(sub, entry);
 					} else {
-						this.#retireRepair(sub);
-						if (!window.authorized) {
+						sub.lifecycle = undefined;
+						if (window.status !== 'live') {
 							markLive(window);
 							this.#transition(window);
 						} else {
@@ -677,7 +728,7 @@ export class ClientKernel {
 			case 'delta': {
 				const listeners = new Set<Listener>();
 				this.#delta(frame.subId, frame.gen, frame, listeners);
-				this.enqueueListeners(listeners);
+				this.#enqueueOwned(listeners);
 				break;
 			}
 			case 'reset': {
@@ -1017,8 +1068,8 @@ export class ClientKernel {
 			: advanced;
 	}
 
-	#manifestEntry({ window, params, events, pendingGrant }: Subscription): SubAddSpec {
-		const usable = !window.debt && window.epoch !== undefined;
+	#manifestEntry({ window, params, events, lifecycle }: Subscription): SubAddSpec {
+		const usable = window.status !== 'repairing' && window.epoch !== undefined;
 		let attachedRefs: Record<string, string[]> | undefined;
 		if (usable && window.attachedRefs.size) {
 			attachedRefs = {};
@@ -1035,14 +1086,16 @@ export class ClientKernel {
 			window: window.isValue || events ? undefined : { limit: window.limit, after: window.after },
 			at: usable ? window.at : undefined,
 			epoch: usable ? window.epoch : undefined,
-			cutGrant: usable ? pendingGrant : undefined,
+			cutGrant: usable && lifecycle?.phase === 'registering' ? lifecycle.cutGrant : undefined,
 			attachedRefs
 		};
 	}
 
 	#active(subId: string, gen: number): Subscription | undefined {
 		const sub = this.#subscriptions.get(subId);
-		return sub && !sub.held && sub.window.gen === gen && sub.window.status !== 'revoked' ? sub : undefined;
+		return sub && sub.lifecycle?.phase !== 'held' && sub.window.gen === gen && sub.window.status !== 'revoked'
+			? sub
+			: undefined;
 	}
 
 	#send(frame: ClientWireFrame): void {
@@ -1077,15 +1130,10 @@ export class ClientKernel {
 		}
 	}
 
-	#retireRepair(sub: Subscription): void {
-		sub.repair = undefined;
-		sub.pendingGrant = undefined;
-	}
-
 	#needSnapshot(sub: Subscription, registration?: SubResultEntry): void {
 		const { window } = sub;
-		sub.pendingGrant = undefined;
 		if (sub.events) {
+			sub.lifecycle = undefined;
 			window.gen++;
 			window.status = 'loading';
 			this.registerWindow(window.subId);
@@ -1096,9 +1144,9 @@ export class ClientKernel {
 		if (
 			snapshotRequired &&
 			registration.epoch !== undefined &&
-			sub.repair?.phase === 'registering' &&
-			sub.repair.unconfirmedCount >= 2 &&
-			sub.repair.unconfirmedEpoch === registration.epoch
+			sub.lifecycle?.phase === 'registering' &&
+			sub.lifecycle.unconfirmedCount >= 2 &&
+			sub.lifecycle.unconfirmedEpoch === registration.epoch
 		) {
 			const error = syncError('Unavailable', 'Snapshot could not be confirmed by the stream server.');
 			this.#fail(error);
@@ -1108,10 +1156,10 @@ export class ClientKernel {
 		// EDGE_CASE: An explicit refresh may start after permit release but before the registration reply.
 		const adoptRepairGen =
 			snapshotRequired &&
-			(sub.releasedGen === window.gen || (window.status === 'loading' && window.repairGen === 0))
+			((sub.lifecycle?.phase === 'released' && sub.lifecycle.gen === window.gen) ||
+				(window.status === 'loading' && window.repairGen === 0))
 				? window.repairGen
 				: undefined;
-		sub.releasedGen = undefined;
 		const changed = this.replica.applyReset(window.subId, window.gen);
 		this.#startRepair(sub, snapshotRequired ? this.#session : undefined, adoptRepairGen, registration?.epoch);
 		if (changed) {
@@ -1121,20 +1169,21 @@ export class ClientKernel {
 
 	#startRepair(sub: Subscription, confirmSession?: string, adoptRepairGen?: number, expectedEpoch?: string): void {
 		const { subId, gen, repairGen } = sub.window;
-		const previous = sub.repair;
-		sub.repair = {
+		const previous = sub.lifecycle;
+		const tracking = previous?.phase === 'snapshot' || previous?.phase === 'registering' ? previous : undefined;
+		sub.lifecycle = {
 			phase: 'snapshot',
 			repairGen,
 			confirmSession,
-			unconfirmedCount: previous?.unconfirmedCount ?? 0,
-			unconfirmedEpoch: previous?.unconfirmedEpoch
+			unconfirmedCount: tracking?.unconfirmedCount ?? 0,
+			unconfirmedEpoch: tracking?.unconfirmedEpoch
 		};
 		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
 		this.#commands.push(adoptRepairGen === undefined ? command : { ...command, adoptRepairGen, expectedEpoch });
 	}
 
 	#queueSave(window: WindowState, immediate: boolean): void {
-		if (this.options.hasCache && window.authorized && window.epoch !== undefined) {
+		if (this.options.hasCache && window.status === 'live' && window.epoch !== undefined) {
 			this.#commands.push({
 				type: 'saveCache',
 				subId: window.subId,
@@ -1171,10 +1220,8 @@ export class ClientKernel {
 			if (window.scopeKey !== scopeKey || window.status === 'revoked') {
 				continue;
 			}
-			const wasHeld = sub.held;
-			sub.held = false;
-			sub.releasedGen = undefined;
-			this.#retireRepair(sub);
+			const wasHeld = sub.lifecycle?.phase === 'held';
+			sub.lifecycle = undefined;
 			const error = denials?.get(window) ?? fallback;
 			if (events) {
 				window.status = 'revoked';
@@ -1205,7 +1252,7 @@ export class ClientKernel {
 			this.#collect(scopeKey, undefined, this.ledger.purgeScope(replica), listeners);
 		}
 		this.#dispatch();
-		this.enqueueListeners(listeners);
+		this.#enqueueOwned(listeners);
 	}
 
 	#delta(subId: string, gen: number, delta: DeltaBody, listeners: Set<Listener>): void {
@@ -1218,11 +1265,11 @@ export class ClientKernel {
 		sub.remainingCredit--;
 		if (update?.needsRepair) {
 			this.#startRepair(sub);
-		} else if (update) {
-			this.#retireRepair(sub);
+		} else if (update && (sub.lifecycle?.phase === 'snapshot' || sub.lifecycle?.phase === 'registering')) {
+			sub.lifecycle = undefined;
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
-			if (!window.debt) {
+			if (window.status !== 'repairing') {
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: window.at }] });
 			}
 			this.#send({ t: 'credit', items: [{ subId, gen, add: this.#defaultCredit - sub.remainingCredit }] });
@@ -1255,14 +1302,14 @@ export class ClientKernel {
 			this.#evictCache(scopeKey, priorEpoch);
 		}
 		if (!extend && this.#session !== undefined) {
-			const active = sub.repair;
+			const active = sub.lifecycle;
 			const confirm =
 				cutOffered &&
 				active?.phase === 'snapshot' &&
 				active.repairGen === window.repairGen &&
 				active.confirmSession === this.#session;
 			if (confirm) {
-				this.#retireRepair(sub);
+				sub.lifecycle = undefined;
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
 			} else {
 				// EDGE_CASE: Reset or unoffered cut unlinks the server slot; restart replay at the installed cut.
@@ -1271,8 +1318,7 @@ export class ClientKernel {
 						? active.unconfirmedCount + 1
 						: 1
 					: 0;
-				sub.repair = { phase: 'registering', unconfirmedCount, unconfirmedEpoch: page.epoch };
-				sub.pendingGrant = cutGrant;
+				sub.lifecycle = { phase: 'registering', unconfirmedCount, unconfirmedEpoch: page.epoch, cutGrant };
 				window.gen++;
 				sub.remainingCredit = this.#defaultCredit;
 				this.registerWindow(subId);
@@ -1280,7 +1326,12 @@ export class ClientKernel {
 		}
 		for (const id of update.changedWindows) {
 			const sibling = this.#subscriptions.get(id);
-			if (sibling && sibling !== sub && !sibling.held && sibling.window.debt) {
+			if (
+				sibling &&
+				sibling !== sub &&
+				sibling.lifecycle?.phase !== 'held' &&
+				sibling.window.status === 'repairing'
+			) {
 				this.#startRepair(sibling);
 			}
 		}
@@ -1298,10 +1349,16 @@ export class ClientKernel {
 			}
 			this.#queueSave(window, snapshotAt !== undefined);
 			const snapshot = snapshotAt === undefined ? undefined : { at: snapshotAt, epoch };
-			ledger =
-				window.authorized || update?.coveredMutations.length
-					? this.ledger.reconcileCoverage(replica, update?.changedRowKeys, update?.coveredMutations, snapshot)
-					: update && this.ledger.rebaseRows(replica, update.changedRowKeys, snapshot);
+			const reconcile = window.status === 'live' || Boolean(update?.coveredMutations.length);
+			if (reconcile || update) {
+				ledger = this.ledger.reconcileCoverage(
+					replica,
+					update?.changedRowKeys,
+					update?.coveredMutations,
+					snapshot,
+					reconcile
+				);
+			}
 		}
 		const listeners = batch ?? new Set<Listener>();
 		this.#collect(scopeKey, update, ledger, listeners);
@@ -1309,7 +1366,7 @@ export class ClientKernel {
 			this.#collectWindow(window, listeners);
 		}
 		if (!batch) {
-			this.enqueueListeners(listeners);
+			this.#enqueueOwned(listeners);
 		}
 	}
 
@@ -1350,7 +1407,7 @@ export class ClientKernel {
 	#notifyWindow(window: WindowState): void {
 		const listeners = new Set<Listener>();
 		this.#collectWindow(window, listeners);
-		this.enqueueListeners(listeners);
+		this.#enqueueOwned(listeners);
 	}
 
 	#flushListeners(listeners: Set<Listener>): void {
@@ -1394,21 +1451,34 @@ export class ClientKernel {
 		for (const { mutationId, error } of ledger?.cancelled ?? []) {
 			this.#commands.push({ type: 'mutationFailed', mutationId, error });
 		}
-		if (this.#rowListeners.size) {
+		const scopeRows = this.#rowListeners.get(scopeKey);
+		if (scopeRows) {
 			const changedRowKeys = update?.changedRowKeys;
 			for (const keys of [changedRowKeys, ledger?.affectedKeys]) {
-				for (const key of keys ?? []) {
+				if (!keys) {
+					continue;
+				}
+				for (const key of keys) {
 					if (keys === changedRowKeys || !changedRowKeys?.has(key)) {
-						for (const listener of this.#rowListeners.get(stableJson([scopeKey, key])) ?? []) {
-							listeners.add(listener);
+						const rowListeners = scopeRows.get(key);
+						if (rowListeners) {
+							for (const listener of rowListeners) {
+								listeners.add(listener);
+							}
 						}
 					}
 				}
 			}
 		}
-		for (const { kind, key } of update?.changedAttached ?? []) {
-			for (const listener of this.#attachedListeners.get(stableJson([scopeKey, kind, key])) ?? []) {
-				listeners.add(listener);
+		const scopeAttached = this.#attachedListeners.get(scopeKey);
+		if (scopeAttached && update?.changedAttached.length) {
+			for (const { kind, key } of update.changedAttached) {
+				const attachedListeners = scopeAttached.get(kind)?.get(key);
+				if (attachedListeners) {
+					for (const listener of attachedListeners) {
+						listeners.add(listener);
+					}
+				}
 			}
 		}
 		const replica = this.replica.replicas.get(scopeKey);
@@ -1434,6 +1504,6 @@ export class ClientKernel {
 	#notify(scopeKey: string, update?: ReplicaChanges, ledger?: LedgerChanges): void {
 		const listeners = new Set<Listener>();
 		this.#collect(scopeKey, update, ledger, listeners);
-		this.enqueueListeners(listeners);
+		this.#enqueueOwned(listeners);
 	}
 }

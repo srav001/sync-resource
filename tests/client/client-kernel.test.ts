@@ -309,6 +309,37 @@ describe('client kernel windows', () => {
 		}
 	});
 
+	it('clears released repair adoption state once subResult resumes the window', () => {
+		const kernel = client(false);
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1')]);
+		kernel.holdRepair(window.subId);
+		expect(kernel.isHeld(window.subId)).toBe(true);
+		kernel.releaseRepair(window.subId);
+		expect(kernel.isHeld(window.subId)).toBe(false);
+		// EDGE_CASE: an offline snapshot restores status='live' at the released gen before the first welcome/subResult.
+		snapshot(kernel, window, [task('t1', 2, 2)], { at: 2 });
+		welcome(kernel);
+		kernel.drainCommands();
+		kernel.handleFrame({
+			t: 'subResult',
+			results: [{ subId: window.subId, gen: window.gen, status: 'resumed', epoch, at: 2 }]
+		});
+		expect(window.status).toBe('live');
+		kernel.drainCommands();
+		kernel.handleFrame({
+			t: 'subResult',
+			results: [{ subId: window.subId, gen: window.gen, status: 'snapshot_required', epoch, at: 3 }]
+		});
+		const cmd = kernel.drainCommands().find((c) => c.type === 'needSnapshot');
+		expect(cmd).toEqual({
+			type: 'needSnapshot',
+			subId: window.subId,
+			gen: window.gen,
+			repairGen: window.repairGen
+		});
+	});
+
 	const orders = [
 		['receipt', 'a', 'b'],
 		['receipt', 'b', 'a'],
@@ -1437,13 +1468,8 @@ describe('transport leader', () => {
 			first.onLine(a);
 			second.onLine(b);
 			first.onSend(outbound);
-			const rawRelay = vi.fn();
-			const unsubRaw = first.onSendLine(rawRelay);
 			second.send({ t: 'ack', items: [{ subId: 't2.1', gen: 1, seq: 17 }] });
-			expect(rawRelay).toHaveBeenCalledExactlyOnceWith(
-				encodeWireFrame({ t: 'ack', items: [{ subId: 't2.1', gen: 1, seq: 17 }] })
-			);
-			unsubRaw();
+			expect(outbound).toHaveBeenCalledExactlyOnceWith({ t: 'ack', items: [{ subId: 't2.1', gen: 1, seq: 17 }] });
 			outbound.mockClear();
 			const greeting = encodeWireFrame({ ...welcomeFrame, term: first.term });
 			first.routeServerLine(greeting);
@@ -1533,6 +1559,78 @@ describe('transport leader', () => {
 			second.dispose();
 			first.dispose();
 			vi.useRealTimers();
+		}
+	});
+
+	it('preserves a re-entrant start() triggered inside abdicate() role notification', async () => {
+		vi.useFakeTimers();
+		let locked = false;
+		const locks: LockAdapter = {
+			request: async (_name, options, acquire) => {
+				if (locked && options.ifAvailable) {
+					await acquire(false);
+					return;
+				}
+				locked = true;
+				try {
+					await acquire(true);
+				} finally {
+					locked = false;
+				}
+			}
+		};
+		const port: Port = { send: () => {}, onMessage: () => () => {}, dispose: () => {} };
+		const leader = new TransportLeader({
+			tabId: 't1',
+			channelName: 'reentrant-abdicate',
+			port,
+			locks,
+			heartbeatIntervalMs: 10,
+			staleLeaderTimeoutMs: 30
+		});
+		try {
+			locked = true;
+			leader.start();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(leader.role).toBe('follower');
+			locked = false;
+			// EDGE_CASE: when the lock is free, a re-entrant start() inside abdicate() must not have its election aborted.
+			let restarted = false;
+			leader.onRoleChange((role) => {
+				if (!restarted && role === 'follower') {
+					restarted = true;
+					leader.start();
+				}
+			});
+			leader.abdicate();
+			expect(restarted).toBe(true);
+			expect(leader.paused).toBe(false);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(leader.role).toBe('leader');
+		} finally {
+			leader.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not emit role callbacks or port close broadcasts when disposing a standalone leader', () => {
+		vi.stubGlobal('navigator', undefined);
+		const send = vi.fn();
+		const dispose = vi.fn();
+		const port: Port = { send, onMessage: () => () => {}, dispose };
+		const standalone = new TransportLeader({ tabId: 'solo', channelName: 'solo-channel', port });
+		try {
+			const roles = vi.fn();
+			standalone.onRoleChange(roles);
+			standalone.start();
+			expect(roles).toHaveBeenCalledExactlyOnceWith('standalone', 0);
+			roles.mockClear();
+			standalone.dispose();
+			expect(roles).not.toHaveBeenCalled();
+			expect(send).not.toHaveBeenCalled();
+			expect(dispose).toHaveBeenCalledOnce();
+		} finally {
+			vi.unstubAllGlobals();
 		}
 	});
 });
@@ -1635,6 +1733,26 @@ describe('replay and repair', () => {
 		});
 		expect(window).toMatchObject({ at: 1, status: 'repairing', debt: true });
 		expect(kernel.drainCommands()).toEqual([registerRepair(window)]);
+	});
+
+	it('keeps a mutation settled across disconnect and retry when authoritative coverage precedes the receipt', () => {
+		const kernel = client(false);
+		const window = open(kernel);
+		snapshot(kernel, window, [task('t1')]);
+		welcome(kernel);
+		const pending = increment(kernel);
+		const first = required(requests(kernel)[0]);
+		delta(kernel, window, 2, [{ op: 'upsert', ...task('t1', 1, 2) }], [pending.mutationId]);
+		expect(pending.state).toBe('settled');
+		kernel.disconnected();
+		expect(pending.state).toBe('settled');
+		welcome(kernel);
+		const retry = required(requests(kernel)[0]);
+		expect(retry).toMatchObject({ mutationId: first.mutationId, attempt: 2 });
+		expect(pending.state).toBe('settled');
+		kernel.handleFrame({ t: 'res', ok: true, reqId: retry.reqId, data: null, at: 2, epoch });
+		expect(pending.state).toBe('settled');
+		expect(kernel.ledger.nextDispatchable()).toEqual([]);
 	});
 });
 

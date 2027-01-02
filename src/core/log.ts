@@ -371,6 +371,10 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 	let clock = -Infinity;
 	let snapshotSeq = 0;
 
+	function isNamespaceRetired(tenantId: string, clientNamespace: string): boolean {
+		return namesClosed || retired.has(namespaceKey(tenantId, clientNamespace));
+	}
+
 	function dropReceipt(id: string, namespace: string): void {
 		receipts.delete(id);
 		completed.delete(id);
@@ -624,7 +628,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			return receipts.entries.get(receiptId(key))?.value;
 		},
 		beginReceipt(key, meta) {
-			if (this.isNamespaceRetired(key.tenantId, key.clientNamespace)) {
+			if (isNamespaceRetired(key.tenantId, key.clientNamespace)) {
 				return { kind: 'conflict', message: 'Retry horizon expired' };
 			}
 			const id = receiptId(key);
@@ -667,22 +671,35 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 				return;
 			}
 			const namespace = namespaceKey(key.tenantId, key.clientNamespace);
-			if (this.isNamespaceRetired(key.tenantId, key.clientNamespace)) {
+			if (isNamespaceRetired(key.tenantId, key.clientNamespace)) {
 				dropReceipt(id, namespace);
 				throw syncError('OutcomeUnknown', 'Retry horizon expired during mutation');
 			}
 			const { now, ...fields } = result;
 			expire(now);
-			completed.set(id, { namespace, at: clock });
-			if (!receipts.put(id, { ...record, ...fields, ts: now }, maxReceipts)) {
-				const error = syncError('OutcomeUnknown', 'Mutation outcome exceeds receipt capacity');
-				receipts.put(id, { ...record, ts: now, status: 'failed', error: error.toWire() }, maxReceipts);
-				throw error;
+			const finished: MutationReceiptRecord = { ...record, ...fields, ts: now };
+			while (!receipts.put(id, finished, maxReceipts)) {
+				const oldest = completed.entries().next().value;
+				if (!oldest) {
+					const error = syncError('OutcomeUnknown', 'Mutation outcome exceeds receipt capacity');
+					const failed: MutationReceiptRecord = {
+						...record,
+						ts: now,
+						status: 'failed',
+						error: error.toWire()
+					};
+					if (receipts.put(id, failed, maxReceipts)) {
+						completed.set(id, { namespace, at: clock });
+					} else {
+						dropReceipt(id, namespace);
+					}
+					throw error;
+				}
+				dropReceipt(oldest[0], oldest[1].namespace);
 			}
+			completed.set(id, { namespace, at: clock });
 		},
-		isNamespaceRetired(tenantId, clientNamespace) {
-			return namesClosed || retired.has(namespaceKey(tenantId, clientNamespace));
-		},
+		isNamespaceRetired,
 		retireNamespace(tenantId, clientNamespace) {
 			const namespace = namespaceKey(tenantId, clientNamespace);
 			if (namesClosed || retired.has(namespace)) {
@@ -717,11 +734,12 @@ const ownedTxAdapters = new WeakSet<TxLogStorageAdapter>();
 
 export function createMemoryTxLogAdapter(options?: MemoryLogOptions): TxLogStorageAdapter {
 	const log = memoryLog(options);
+	const { _tier: _ignore, ...base } = log;
 	const jobs = new BoundedRecords<DurableJobRecord>();
 	const maxJobs = limit(options?.maxReceipts, 50_000);
 	const wakes = new Map<string, true>();
 	const adapter: TxLogStorageAdapter = {
-		...log,
+		...base,
 		get epoch() {
 			return log.epoch;
 		},
