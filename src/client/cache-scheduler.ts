@@ -1,7 +1,7 @@
 import type { CacheAdvanceResult, CachedWindowRecord, ClientCommand } from '../core/client-kernel.ts';
 import type { LockAdapter } from '../core/leader.ts';
-import { isBoolean, isFiniteNumber, isJsonObject, isString } from '../shared/index.ts';
-import type { JsonValue } from '../shared/index.ts';
+import { isBoolean, isFiniteNumber, isJsonObject, isJsonValue, isString } from '../shared/index.ts';
+import type { JsonArray, JsonObject, JsonValue, SortKey } from '../shared/index.ts';
 import type { CacheAdapter, CachePermit, CacheWorkQueue } from './cache.ts';
 
 type SaveCommand = Extract<ClientCommand, { type: 'saveCache' }>;
@@ -9,9 +9,172 @@ export type SaveSource = 'delta' | 'open' | 'refresh';
 type ScheduledSaveCommand = SaveCommand & { readonly source: SaveSource };
 
 const MAX_JSON_DEPTH = 128;
+const INVALID = Symbol('invalid');
 
 function isCallable(value: unknown): value is (...args: never[]) => unknown {
 	return typeof value === 'function';
+}
+
+function ownProp(target: JsonObject | JsonArray, key: string | number): unknown {
+	const desc = Object.getOwnPropertyDescriptor(target, key);
+	if (!desc) {
+		return undefined;
+	}
+	return Object.hasOwn(desc, 'value') ? desc.value : INVALID;
+}
+
+function hasInvalidToJson(value: JsonObject | JsonArray): boolean {
+	if (!Object.hasOwn(value, 'toJSON')) {
+		return false;
+	}
+	const desc = Object.getOwnPropertyDescriptor(value, 'toJSON');
+	return Boolean(desc && (!Object.hasOwn(desc, 'value') || isCallable(desc.value)));
+}
+
+function isPlainObject(value: unknown): value is JsonObject {
+	if (!isJsonObject(value)) {
+		return false;
+	}
+	const proto: unknown = Object.getPrototypeOf(value);
+	return (proto === Object.prototype || proto === null) && !hasInvalidToJson(value);
+}
+
+function isPlainArray(value: unknown): value is JsonArray {
+	return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype && !hasInvalidToJson(value);
+}
+
+function isValidSortKey(value: unknown): value is SortKey {
+	if (!isPlainArray(value)) {
+		return false;
+	}
+	for (let i = 0; i < value.length; i++) {
+		const item = ownProp(value, i);
+		if (!isString(item) && !isFiniteNumber(item)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isValidCachedRow(value: unknown): value is CachedWindowRecord['rows'][string] {
+	if (!isPlainObject(value)) {
+		return false;
+	}
+	const row = ownProp(value, 'row');
+	const rev = ownProp(value, 'rev');
+	const sortKey = ownProp(value, 'sortKey');
+	const sourceScope = ownProp(value, 'sourceScope');
+	const textGenerations = ownProp(value, 'textGenerations');
+	if (
+		row === INVALID ||
+		!isJsonValue(row) ||
+		!isFiniteNumber(rev) ||
+		(sortKey !== undefined && !isValidSortKey(sortKey)) ||
+		(sourceScope !== undefined && !isString(sourceScope))
+	) {
+		return false;
+	}
+	if (textGenerations !== undefined) {
+		if (!isPlainObject(textGenerations)) {
+			return false;
+		}
+		for (const key of Object.keys(textGenerations)) {
+			if (!isFiniteNumber(ownProp(textGenerations, key))) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+function isValidCachedRows(value: unknown): value is CachedWindowRecord['rows'] {
+	if (!isPlainObject(value)) {
+		return false;
+	}
+	for (const key of Object.keys(value)) {
+		if (!isValidCachedRow(ownProp(value, key))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+export function isValidCachedWindowRecord(value: unknown): value is CachedWindowRecord {
+	if (!isPlainObject(value)) {
+		return false;
+	}
+	if (
+		!isString(ownProp(value, 'contractVersion')) ||
+		!isString(ownProp(value, 'principalKey')) ||
+		!isString(ownProp(value, 'feedName')) ||
+		!isString(ownProp(value, 'scopeKey')) ||
+		!isString(ownProp(value, 'queryKey')) ||
+		!isString(ownProp(value, 'epoch')) ||
+		!isFiniteNumber(ownProp(value, 'checkpoint')) ||
+		!isString(ownProp(value, 'next'))
+	) {
+		return false;
+	}
+	const accessGen = ownProp(value, 'accessGen');
+	const savedAt = ownProp(value, 'savedAt');
+	const snapshotSeq = ownProp(value, 'snapshotSeq');
+	if (
+		(accessGen !== undefined && !isFiniteNumber(accessGen)) ||
+		(savedAt !== undefined && !isFiniteNumber(savedAt)) ||
+		(snapshotSeq !== undefined && !isFiniteNumber(snapshotSeq))
+	) {
+		return false;
+	}
+	const ids = ownProp(value, 'ids');
+	if (!isPlainArray(ids)) {
+		return false;
+	}
+	const rows = ownProp(value, 'rows');
+	if (!isPlainObject(rows) || !isValidCachedRows(rows)) {
+		return false;
+	}
+	for (let i = 0; i < ids.length; i++) {
+		const id = ownProp(ids, i);
+		if (!isString(id) || (Object.hasOwn(rows, id) && ownProp(rows, id) === INVALID)) {
+			return false;
+		}
+	}
+	const range = ownProp(value, 'range');
+	if (!isPlainObject(range)) {
+		return false;
+	}
+	const from = ownProp(range, 'from');
+	const to = ownProp(range, 'to');
+	const fromInclusive = ownProp(range, 'fromInclusive');
+	const toInclusive = ownProp(range, 'toInclusive');
+	if (
+		(from !== undefined && !isValidSortKey(from)) ||
+		(to !== undefined && !isValidSortKey(to)) ||
+		(fromInclusive !== undefined && !isBoolean(fromInclusive)) ||
+		(toInclusive !== undefined && !isBoolean(toInclusive))
+	) {
+		return false;
+	}
+	const bound = ownProp(value, 'bound');
+	if (bound !== undefined && !isValidSortKey(bound)) {
+		return false;
+	}
+	const meta = ownProp(value, 'meta');
+	if (meta !== undefined && (meta === INVALID || !isJsonValue(meta))) {
+		return false;
+	}
+	const attached = ownProp(value, 'attached');
+	if (attached !== undefined) {
+		if (!isPlainObject(attached)) {
+			return false;
+		}
+		for (const kind of Object.keys(attached)) {
+			if (!isValidCachedRows(ownProp(attached, kind))) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 function sortedKeys<T>(obj: Readonly<Record<string, T>>): string[] {
@@ -80,10 +243,9 @@ export function recordFingerprint(record: CachedWindowRecord): string {
 				throw new TypeError('Expected a plain JSON value.');
 			}
 			const proto: unknown = Object.getPrototypeOf(value);
-			const toJSON = Object.getOwnPropertyDescriptor(value, 'toJSON');
 			if (
 				(array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) ||
-				(toJSON && (!Object.hasOwn(toJSON, 'value') || isCallable(toJSON.value)))
+				hasInvalidToJson(value)
 			) {
 				throw new TypeError('Expected a plain JSON value.');
 			}
@@ -92,12 +254,10 @@ export function recordFingerprint(record: CachedWindowRecord): string {
 				mix(0x5b);
 				mix(value.length);
 				for (let i = 0; i < value.length; i++) {
-					const entry = Object.getOwnPropertyDescriptor(value, i);
-					if (!entry || !Object.hasOwn(entry, 'value')) {
+					if (!Object.hasOwn(value, i)) {
 						throw new TypeError('Expected a plain JSON array.');
 					}
-					const item: JsonValue = entry.value;
-					json(item);
+					json(value[i]!);
 				}
 				mix(0x5d);
 			} else {
@@ -106,13 +266,8 @@ export function recordFingerprint(record: CachedWindowRecord): string {
 				mix(keys.length);
 				for (let i = 0; i < keys.length; i++) {
 					const key = keys[i]!;
-					const entry = Object.getOwnPropertyDescriptor(value, key);
-					if (!entry || !Object.hasOwn(entry, 'value')) {
-						throw new TypeError('Expected a plain JSON object.');
-					}
 					str(key);
-					const item: JsonValue = entry.value;
-					json(item);
+					json(value[key]!);
 				}
 				mix(0x7d);
 			}
@@ -443,10 +598,7 @@ export class CacheSaveScheduler {
 		slot.tracked++;
 	}
 
-	finishOpen(key: string, loaded?: CachedWindowRecord): boolean {
-		if (loaded === undefined) {
-			return false;
-		}
+	finishOpen(key: string, loaded: CachedWindowRecord): boolean {
 		const fingerprint = safeRecordFingerprint(loaded, this.#deps.onError);
 		if (fingerprint === undefined) {
 			return false;
@@ -870,7 +1022,15 @@ export class CacheSaveScheduler {
 			slot.inFlight = active;
 			try {
 				const cache = this.#deps.cache;
-				const stored = this.#deps.locks ? await cache.load(key) : undefined;
+				const loadValid = async () => {
+					const loaded = await cache.load(key);
+					if (loaded !== undefined && !isValidCachedWindowRecord(loaded)) {
+						this.#deps.onError(new TypeError('Invalid cached window record.'));
+						return undefined;
+					}
+					return loaded;
+				};
+				const stored = this.#deps.locks ? await loadValid() : undefined;
 				if (this.#deps.locks && stored === undefined && !owned && latest.source === 'open') {
 					if (!queued.capture && !slot.entry) {
 						this.#demote(slot, undefined, latest, active.pendingDelta);
@@ -910,7 +1070,7 @@ export class CacheSaveScheduler {
 					) {
 						return;
 					}
-					const base = stored ?? (await cache.load(key));
+					const base = stored ?? (await loadValid());
 					if (!base || compareCachePosition(recordPosition(base), existingPos) !== 0) {
 						return;
 					}
@@ -976,7 +1136,7 @@ export class CacheSaveScheduler {
 										permit
 									);
 								} else {
-									const base = stored ?? (await cache.load(key));
+									const base = stored ?? (await loadValid());
 									if (base && compareCachePosition(recordPosition(base), existingPos) === 0) {
 										touched = await cache.saveAtomic(
 											key,

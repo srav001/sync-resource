@@ -61,6 +61,7 @@ import {
 	CacheSaveScheduler,
 	effectiveAccessGen,
 	flushMessages,
+	isValidCachedWindowRecord,
 	positionCacheRecord,
 	resetMessageFlush
 } from './cache-scheduler.ts';
@@ -102,9 +103,6 @@ type RuntimeAction = ActionSpec<unknown, Tx<unknown> | ValueTx<unknown>, object,
 type RuntimeActions = Record<string, <Input>(input: Input) => Promise<unknown>>;
 type RuntimeScope = { readonly wire: JsonValue; readonly key: string };
 type ScopeSource = () => Awaitable<RuntimeScope>;
-
-const MAX_CLOSED_CACHE_KEYS_PER_SCOPE = 64;
-const MAX_CLOSED_CACHE_SCOPES = 256;
 
 interface Deferred<T> {
 	readonly promise: Promise<T>;
@@ -211,16 +209,7 @@ function parseSnapshot(frame: ResOkFrame, validated: boolean): Snapshot {
 				if (!snapshotRows(rows, validated)) {
 					throw syncError('Protocol', 'Invalid attached snapshot rows.');
 				}
-				if (kind === '__proto__') {
-					Object.defineProperty(attachedRows, kind, {
-						value: rows,
-						enumerable: true,
-						writable: true,
-						configurable: true
-					});
-				} else {
-					attachedRows[kind] = rows;
-				}
+				StableJson.setJsonProp(attachedRows, kind, rows);
 			}
 		}
 	}
@@ -232,34 +221,6 @@ function successful(frame: ResFrame): ResOkFrame {
 		throw fromWireError(frame.error);
 	}
 	return frame;
-}
-
-function pruneEntries<K>(
-	collection: { keys(): Iterable<K>; delete(key: K): unknown },
-	open: ReadonlySet<K>,
-	maxClosed: number
-): boolean {
-	let closed = 0;
-	for (const key of collection.keys()) {
-		if (!open.has(key)) {
-			closed++;
-		}
-	}
-	if (closed <= maxClosed) {
-		return false;
-	}
-	let dropped = false;
-	for (const key of collection.keys()) {
-		if (closed <= maxClosed) {
-			break;
-		}
-		if (!open.has(key)) {
-			collection.delete(key);
-			closed--;
-			dropped = true;
-		}
-	}
-	return dropped;
 }
 
 function relayable(frame: ClientWireFrame): frame is Extract<ClientWireFrame, { t: 'req' | 'sub' | 'ack' | 'credit' }> {
@@ -364,10 +325,6 @@ class Client {
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
 	readonly #localEvicting = new Set<string>();
-	readonly #tracksClosedCacheKeys: boolean;
-	readonly #cacheKeys = new Map<string, Set<string>>();
-	readonly #cacheKeysOverflowed = new Set<string>();
-	#cacheScopesOverflowed = false;
 	readonly #readLifetime = new AbortController();
 	readonly #actorListeners = new Map<string, Set<Listener>>();
 	readonly #readyListeners = new Set<Listener>();
@@ -400,9 +357,6 @@ class Client {
 			throw syncError('Validation', 'Tab ID must contain only letters, digits, underscores, or hyphens.');
 		}
 		this.#principal = options.principalKey ?? 'anonymous';
-		this.#tracksClosedCacheKeys = Boolean(
-			options.cache && (!options.cache.revokeScope || !options.cache.fenceScope)
-		);
 		const multi = options.multiTab === true ? {} : options.multiTab || undefined;
 		const channelName =
 			multi?.channelName ??
@@ -555,6 +509,9 @@ class Client {
 							owner.status() === 'repairing'),
 					true
 				);
+				if (retiredEpoch !== undefined && this.#options.cache?.readForOpen) {
+					this.#refreshPeerEpochPermits(scopeKey, retiredEpoch);
+				}
 			});
 			this.#leader.onSessionReset(() => {
 				if (this.#session) {
@@ -715,95 +672,22 @@ class Client {
 		}
 	}
 
-	#trackCacheKey(scopeKey: string, key: string): void {
-		if (!this.#tracksClosedCacheKeys) {
-			return;
-		}
-		let keys = this.#cacheKeys.get(scopeKey);
-		if (keys) {
-			this.#cacheKeys.delete(scopeKey);
-		} else {
-			keys = new Set();
-		}
-		this.#cacheKeys.set(scopeKey, keys);
-		keys.delete(key);
-		keys.add(key);
-		if (keys.size > MAX_CLOSED_CACHE_KEYS_PER_SCOPE) {
-			this.#pruneClosedCacheKeys(scopeKey, MAX_CLOSED_CACHE_KEYS_PER_SCOPE);
-		}
-		if (this.#cacheKeys.size > MAX_CLOSED_CACHE_SCOPES) {
-			this.#pruneClosedCacheScopes();
-		}
-	}
-
-	#openCacheValues(pick: (owner: ClientWindow) => string | undefined): Set<string> {
-		const open = new Set<string>();
-		for (const owner of this.#windows.values()) {
-			if (owner.status() !== 'revoked') {
-				const value = pick(owner);
-				if (value) {
-					open.add(value);
-				}
-			}
-		}
-		for (const owner of this.#opening) {
-			const value = pick(owner);
-			if (value) {
-				open.add(value);
-			}
-		}
-		return open;
-	}
-
-	#pruneClosedCacheKeys(scopeKey: string, maxClosed: number, markOverflow = true): void {
-		const keys = this.#cacheKeys.get(scopeKey);
-		if (!keys) {
-			return;
-		}
-		const dropped = pruneEntries(
-			keys,
-			this.#openCacheValues((owner) => (owner.cache.scopeKey === scopeKey ? owner.cache.cacheKey : undefined)),
-			maxClosed
-		);
-		if (dropped && markOverflow) {
-			this.#cacheKeysOverflowed.add(scopeKey);
-		}
-		if (!keys.size) {
-			this.#cacheKeys.delete(scopeKey);
-		}
-	}
-
-	#pruneClosedCacheScopes(): void {
-		const dropped = pruneEntries(
-			this.#cacheKeys,
-			this.#openCacheValues((owner) => owner.cache.scopeKey),
-			MAX_CLOSED_CACHE_SCOPES
-		);
-		if (dropped) {
-			this.#cacheScopesOverflowed = true;
-		}
-	}
-
-	#onWindowClosedCache(owner: ClientWindow): void {
-		const scopeKey = owner.cache.scopeKey;
-		if (!this.#tracksClosedCacheKeys || !scopeKey) {
-			return;
-		}
-		if ((this.#cacheKeys.get(scopeKey)?.size ?? 0) > MAX_CLOSED_CACHE_KEYS_PER_SCOPE) {
-			this.#pruneClosedCacheKeys(scopeKey, MAX_CLOSED_CACHE_KEYS_PER_SCOPE);
-		}
-		if (this.#cacheKeys.size > MAX_CLOSED_CACHE_SCOPES) {
-			this.#pruneClosedCacheScopes();
-		}
-	}
-
 	async #readCacheOpen(key: string, expected: Required<Parameters<typeof cacheIdentityMismatch>[1]>) {
 		const cache = this.#options.cache!;
 		const { contractVersion, principalKey, scopeKey } = expected;
 		if (cache.readForOpen) {
-			return cache.readForOpen(key, { contractVersion, principalKey, scopeKey });
+			const opened = await cache.readForOpen(key, { contractVersion, principalKey, scopeKey });
+			if (opened.record !== undefined && !isValidCachedWindowRecord(opened.record)) {
+				this.report(new TypeError('Invalid cached window record.'));
+				return { record: undefined, permit: opened.permit };
+			}
+			return opened;
 		}
 		const record = await cache.load(key);
+		if (record !== undefined && !isValidCachedWindowRecord(record)) {
+			this.report(new TypeError('Invalid cached window record.'));
+			return { record: undefined, permit: undefined };
+		}
 		return {
 			record,
 			permit:
@@ -1008,9 +892,6 @@ class Client {
 			action.reject(syncError('Cancelled', 'Sync client disposed.'));
 		}
 		this.#actions.clear();
-		this.#cacheKeys.clear();
-		this.#cacheKeysOverflowed.clear();
-		this.#cacheScopesOverflowed = false;
 		this.#remoteSavedAt.clear();
 		this.#routing?.dispose();
 		this.lenses.clear();
@@ -1061,9 +942,6 @@ class Client {
 		this.#leader?.start();
 		if (!restartedLeader) {
 			this.#resume(wasPaused);
-			if (!wasPaused) {
-				this.#repairWindows((owner, subId) => this.kernel.isHeld(subId) && !owner.permitHeld, true);
-			}
 		}
 		this.#open();
 	};
@@ -1236,7 +1114,7 @@ class Client {
 		if (untrack && this.#routing) {
 			const affected = this.#routing.untrackSub(spec.subId, spec.gen);
 			if (affected) {
-				this.#routing.syncCacheOwners([affected]);
+				this.#routing.syncKeyOwner(affected);
 			}
 		}
 		if (StableJson.tabPrefix(spec.subId) === this.#tabId) {
@@ -1481,103 +1359,186 @@ class Client {
 		}
 	}
 
+	#readPermit(
+		cache: NonNullable<ConnectOptions['cache']>,
+		byKey: Map<string, CachePermit>,
+		key: string,
+		scopeKey: string
+	): Promise<CachePermit> {
+		const cached = byKey.get(key);
+		if (cached) {
+			return Promise.resolve(cached);
+		}
+		return cache.readForOpen!(key, {
+			contractVersion: this.#version,
+			principalKey: this.#principal,
+			scopeKey
+		}).then(({ permit }) => {
+			byKey.set(key, permit);
+			return permit;
+		});
+	}
+
+	#refreshPeerEpochPermits(scopeKey: string, retiredEpoch: string): void {
+		const cache = this.#options.cache;
+		if (!cache?.readForOpen) {
+			return;
+		}
+		const eligible = (subId: string, owner: ClientWindow) =>
+			Boolean(
+				owner.cache.cacheKey &&
+				owner.cache.permit &&
+				!owner.disposed &&
+				owner.cache.scopeKey === scopeKey &&
+				owner.status() === 'live' &&
+				owner.cache.hydratedSavedAt === undefined &&
+				this.kernel.replica.windowsBySubId.get(subId)?.epoch !== retiredEpoch
+			);
+		let found = false;
+		for (const [subId, owner] of this.#windows) {
+			if (eligible(subId, owner)) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			return;
+		}
+		this.#waitEvictBarrier(scopeKey, () =>
+			this.#cacheWork.exclusive(async () => {
+				const byKey = new Map<string, CachePermit>();
+				for (const [subId, owner] of this.#windows) {
+					if (!eligible(subId, owner)) {
+						continue;
+					}
+					const permit = await this.#readPermit(cache, byKey, owner.cache.cacheKey!, scopeKey);
+					if (
+						!owner.disposed &&
+						owner.status() !== 'revoked' &&
+						owner.cache.permit?.scopeToken === permit.scopeToken
+					) {
+						owner.cache.permit = permit;
+					}
+				}
+			})
+		).catch((cause) => this.report(cause));
+	}
+
 	#evictCache(command: EvictCommand): void {
 		const cache = this.#options.cache;
 		if (!cache) {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
-		const keys = this.#tracksClosedCacheKeys ? [...(this.#cacheKeys.get(scopeKey) ?? [])] : [];
 		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
 		const fence = { ...command, principalKey: this.#principal };
 		const runEvict = () =>
 			this.#cacheWork.exclusive(async () => {
-				const permits = new Map<string, CachePermit>();
-				let clearedAll = false;
+				const refreshes: {
+					readonly owner: ClientWindow;
+					readonly expectedScopeToken: string | undefined;
+					readonly permit: CachePermit;
+				}[] = [];
 				try {
+					const willClearAll = retiredEpoch === undefined ? !cache.revokeScope : !cache.fenceScope;
+					const beforeCandidates: {
+						readonly owner: ClientWindow;
+						readonly key: string;
+						readonly ownerScope: string;
+						readonly expectedScopeToken: string | undefined;
+					}[] = [];
+					if (willClearAll && cache.readForOpen) {
+						const beforePermits = new Map<string, CachePermit>();
+						for (const [subId, owner] of this.#windows) {
+							const key = owner.cache.cacheKey;
+							const ownerScope = owner.cache.scopeKey;
+							const currentPermit = owner.cache.permit;
+							if (
+								!key ||
+								!ownerScope ||
+								!currentPermit ||
+								owner.status() === 'revoked' ||
+								(retiredEpoch === undefined && ownerScope === scopeKey) ||
+								(retiredEpoch !== undefined &&
+									ownerScope === scopeKey &&
+									this.kernel.replica.windowsBySubId.get(subId)?.epoch === retiredEpoch)
+							) {
+								continue;
+							}
+							const beforeScopeToken = (await this.#readPermit(cache, beforePermits, key, ownerScope))
+								.scopeToken;
+							if (currentPermit.scopeToken === beforeScopeToken) {
+								beforeCandidates.push({
+									owner,
+									key,
+									ownerScope,
+									expectedScopeToken: beforeScopeToken
+								});
+							}
+						}
+					}
+
 					if (retiredEpoch === undefined && cache.revokeScope) {
 						await cache.revokeScope(fence);
 						this.#evictionFailed.delete(scopeKey);
-						if (this.#tracksClosedCacheKeys) {
-							this.#pruneClosedCacheKeys(scopeKey, 0, false);
-							this.#cacheKeysOverflowed.delete(scopeKey);
-						}
 					} else if (retiredEpoch !== undefined && cache.fenceScope) {
 						await cache.fenceScope(fence);
-					} else if (this.#cacheScopesOverflowed || this.#cacheKeysOverflowed.has(scopeKey)) {
-						await cache.clearAll();
-						clearedAll = true;
-						this.#cacheSaves?.clearAllPersisted();
-						this.#cacheKeys.clear();
-						this.#cacheKeysOverflowed.clear();
-						this.#cacheScopesOverflowed = false;
-						for (const owner of this.#windows.values()) {
-							if (owner.status() !== 'revoked' && owner.cache.scopeKey && owner.cache.cacheKey) {
-								this.#trackCacheKey(owner.cache.scopeKey, owner.cache.cacheKey);
-							}
-						}
-						for (const owner of this.#opening) {
-							if (owner.cache.scopeKey && owner.cache.cacheKey) {
-								this.#trackCacheKey(owner.cache.scopeKey, owner.cache.cacheKey);
-							}
-						}
-						if (retiredEpoch === undefined) {
-							this.#evictionFailed.delete(scopeKey);
-						}
-						if (cache.readForOpen) {
-							for (const owner of this.#windows.values()) {
-								const key = owner.cache.cacheKey;
-								const ownerScope = owner.cache.scopeKey;
-								if (
-									key &&
-									ownerScope &&
-									owner.status() !== 'revoked' &&
-									(retiredEpoch !== undefined || ownerScope !== scopeKey) &&
-									!permits.has(key)
-								) {
-									permits.set(
-										key,
-										(
-											await cache.readForOpen(key, {
-												contractVersion: this.#version,
-												principalKey: this.#principal,
-												scopeKey: ownerScope
-											})
-										).permit
-									);
-								}
-							}
-						}
 					} else {
-						for (const key of keys) {
-							if (retiredEpoch !== undefined && cache.fence) {
-								await cache.fence(key, fence);
-							} else {
-								await cache.delete(key);
-								if (retiredEpoch !== undefined && cache.readForOpen) {
-									permits.set(key, (await cache.readForOpen(key, fence)).permit);
-								}
-							}
-						}
+						await cache.clearAll();
+						this.#cacheSaves?.clearAllPersisted();
 						if (retiredEpoch === undefined) {
 							this.#evictionFailed.delete(scopeKey);
-							this.#pruneClosedCacheKeys(scopeKey, 0, false);
+						}
+					}
+
+					if (cache.readForOpen) {
+						const afterPermits = new Map<string, CachePermit>();
+						if (willClearAll) {
+							for (const candidate of beforeCandidates) {
+								if (candidate.owner.disposed || candidate.owner.status() === 'revoked') {
+									continue;
+								}
+								const permit = await this.#readPermit(
+									cache,
+									afterPermits,
+									candidate.key,
+									candidate.ownerScope
+								);
+								refreshes.push({
+									owner: candidate.owner,
+									expectedScopeToken: candidate.expectedScopeToken,
+									permit
+								});
+							}
+						} else if (retiredEpoch !== undefined && cache.fenceScope) {
+							for (const [subId, owner] of this.#windows) {
+								const key = owner.cache.cacheKey;
+								if (
+									!key ||
+									owner.disposed ||
+									owner.cache.scopeKey !== scopeKey ||
+									!owner.cache.permit ||
+									owner.status() === 'revoked' ||
+									this.kernel.replica.windowsBySubId.get(subId)?.epoch === retiredEpoch
+								) {
+									continue;
+								}
+								const permit = await this.#readPermit(cache, afterPermits, key, scopeKey);
+								refreshes.push({ owner, expectedScopeToken: permit.scopeToken, permit });
+							}
 						}
 					}
 				} catch (cause) {
 					this.#evictionFailed.add(scopeKey);
 					this.report(cause);
 				} finally {
-					if (permits.size) {
-						for (const owner of this.#windows.values()) {
-							const permit = owner.cache.cacheKey && permits.get(owner.cache.cacheKey);
-							if (
-								permit &&
-								owner.cache.permit &&
-								(clearedAll || owner.cache.permit.scopeToken === permit.scopeToken)
-							) {
-								owner.cache.permit = permit;
-							}
+					for (const entry of refreshes) {
+						if (
+							!entry.owner.disposed &&
+							entry.owner.status() !== 'revoked' &&
+							entry.owner.cache.permit?.scopeToken === entry.expectedScopeToken
+						) {
+							entry.owner.cache.permit = entry.permit;
 						}
 					}
 				}
@@ -1607,7 +1568,6 @@ class Client {
 			const key = cacheKeyFor(this.#principal, scopeKey, queryKey);
 			owner.cache.cacheKey = key;
 			this.#cacheSaves?.beginOpen(key, scopeKey);
-			this.#trackCacheKey(scopeKey, key);
 			const expected = {
 				contractVersion: this.#version,
 				principalKey: this.#principal,
@@ -1635,7 +1595,6 @@ class Client {
 			if (owner.cache.cacheKey) {
 				this.#cacheSaves?.untrackKey(owner.cache.cacheKey);
 			}
-			this.#onWindowClosedCache(owner);
 			return undefined;
 		}
 		const state = this.kernel.openWindow({ ...spec, scopeKey, queryKey });
@@ -1672,7 +1631,6 @@ class Client {
 		this.#opening.add(owner);
 		owner.onDispose(() => {
 			this.#opening.delete(owner);
-			this.#onWindowClosedCache(owner);
 		});
 	}
 
@@ -1682,7 +1640,6 @@ class Client {
 			this.#cacheSaves?.untrackKey(owner.cache.cacheKey);
 		}
 		this.#windows.delete(state.subId);
-		this.#onWindowClosedCache(owner);
 		this.kernel.transaction(() => {
 			this.kernel.closeWindow(state.subId);
 			this.drain();
@@ -2133,10 +2090,6 @@ class ClientWindow implements EventsHandle {
 
 	get disposed(): boolean {
 		return this.#disposed;
-	}
-
-	get permitHeld(): boolean {
-		return this.#permitHold !== undefined;
 	}
 
 	holdPermit(): () => void {
