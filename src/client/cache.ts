@@ -1,16 +1,18 @@
 import type { CachedWindowRecord } from '../core/client-kernel.ts';
 import { isJsonObject, isString, stableJson } from '../shared/index.ts';
 
-interface CacheIdentity {
+export interface CacheIdentity {
 	readonly contractVersion: string;
 	readonly principalKey: string;
 	readonly scopeKey: string;
 }
 
-interface CacheFence extends CacheIdentity {
+export interface CacheFence extends CacheIdentity {
 	readonly accessGen: number;
 	readonly retiredEpoch?: string;
 }
+
+const MAX_RETIRED_EPOCHS = 16;
 
 interface Tombstone {
 	readonly fenced: true;
@@ -19,6 +21,7 @@ interface Tombstone {
 	readonly accessGen: number;
 	readonly revokedAt: number;
 	readonly retiredEpoch?: string;
+	readonly retiredEpochs?: readonly string[];
 	readonly token?: string;
 }
 
@@ -54,6 +57,7 @@ export interface CacheAdapter {
 	readForOpen?(key: string, identity: CacheIdentity): Promise<CacheOpen>;
 	touchSavedAt?(key: string, touch: CacheFreshnessTouch, permit?: CachePermit): Promise<boolean>;
 	fence?(key: string, fence: CacheFence): Promise<void>;
+	fenceScope?(fence: CacheFence): Promise<void>;
 	revokeScope?(identity: CacheIdentity): Promise<void>;
 }
 
@@ -84,6 +88,38 @@ function sameIdentity(a: CacheIdentity, b: CacheIdentity): boolean {
 
 function tokenOf(entry?: CacheEntry): string | undefined {
 	return isJsonObject(entry) && 'fenced' in entry && isString(entry.token) ? entry.token : undefined;
+}
+
+function isRetiredEpoch(scope: CacheEntry | undefined, epoch: string): boolean {
+	return (
+		isJsonObject(scope) &&
+		'fenced' in scope &&
+		Array.isArray(scope.retiredEpochs) &&
+		scope.retiredEpochs.includes(epoch)
+	);
+}
+
+function scopeEpochFence(existing: CacheEntry | undefined, fence: CacheFence): Tombstone {
+	const prior =
+		isJsonObject(existing) && 'fenced' in existing && Array.isArray(existing.retiredEpochs)
+			? existing.retiredEpochs
+			: [];
+	const retiredEpochs = prior.filter((epoch) => epoch !== fence.retiredEpoch);
+	if (fence.retiredEpoch !== undefined) {
+		retiredEpochs.push(fence.retiredEpoch);
+		if (retiredEpochs.length > MAX_RETIRED_EPOCHS) {
+			retiredEpochs.splice(0, retiredEpochs.length - MAX_RETIRED_EPOCHS);
+		}
+	}
+	return {
+		fenced: true,
+		contractVersion: fence.contractVersion,
+		principalKey: fence.principalKey,
+		accessGen: Math.max(fence.accessGen, existing?.accessGen ?? 0),
+		revokedAt: Date.now(),
+		retiredEpochs,
+		token: tokenOf(existing)
+	};
 }
 
 function canSave(
@@ -124,9 +160,10 @@ function tombstone(existing?: CacheEntry, fence?: CacheFence): CacheEntry {
 		existing &&
 		(existing.contractVersion !== fence.contractVersion ||
 			existing.principalKey !== fence.principalKey ||
-			(existing.accessGen ?? 0) > fence.accessGen ||
 			('fenced' in existing
-				? existing.token !== undefined || existing.retiredEpoch === fence.retiredEpoch
+				? (existing.accessGen ?? 0) > fence.accessGen ||
+					existing.token !== undefined ||
+					existing.retiredEpoch === fence.retiredEpoch
 				: existing.epoch !== fence.retiredEpoch))
 	) {
 		return existing;
@@ -135,7 +172,7 @@ function tombstone(existing?: CacheEntry, fence?: CacheFence): CacheEntry {
 		fenced: true,
 		contractVersion: fence?.contractVersion ?? existing?.contractVersion,
 		principalKey: fence?.principalKey ?? existing?.principalKey,
-		accessGen: Math.max(fence?.accessGen ?? 0, (existing?.accessGen ?? 0) + 1),
+		accessGen: fence ? Math.max(fence.accessGen, existing?.accessGen ?? 0) : (existing?.accessGen ?? 0) + 1,
 		revokedAt: Date.now(),
 		retiredEpoch: fence?.retiredEpoch,
 		token: fence ? undefined : crypto.randomUUID()
@@ -146,6 +183,29 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 	const fence = (key: string, info?: CacheFence) =>
 		transaction<void>('readwrite', (store) => {
 			store.get(key, (entry) => store.put(key, tombstone(entry, info)));
+		});
+	const evictScope = (identity: CacheIdentity, info?: CacheFence) =>
+		transaction<void>('readwrite', (store) => {
+			const key = scopeKey(identity);
+			const epochFence = info?.retiredEpoch !== undefined ? info : undefined;
+			if (epochFence) {
+				store.get(key, (existing) => store.put(key, scopeEpochFence(existing, epochFence)));
+			} else {
+				store.put(key, tombstone());
+			}
+			store.each((entryKey, entry) => {
+				if (!isString(entryKey) || entryKey.startsWith('\0')) {
+					return;
+				}
+				const record = recordOf(entry);
+				if (
+					record &&
+					sameIdentity(record, identity) &&
+					(epochFence === undefined || record.epoch === epochFence.retiredEpoch)
+				) {
+					store.put(entryKey, tombstone(entry, epochFence));
+				}
+			});
 		});
 	return {
 		load: (key) =>
@@ -182,6 +242,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 									};
 						const accepted =
 							tokenOf(scope) === permit?.scopeToken &&
+							!isRetiredEpoch(scope, positioned.epoch) &&
 							canSave(entry, positioned, expected, permit?.keyToken);
 						if (accepted) {
 							store.put(key, positioned);
@@ -197,6 +258,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						const record = recordOf(entry);
 						const accepted =
 							tokenOf(scope) === permit?.scopeToken &&
+							!isRetiredEpoch(scope, touch.epoch) &&
 							record !== undefined &&
 							sameIdentity(record, touch) &&
 							record.epoch === touch.epoch &&
@@ -212,21 +274,9 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 				});
 			}),
 		fence,
+		fenceScope: (info) => evictScope(info, info),
 		delete: fence,
-		revokeScope: (identity) =>
-			transaction<void>('readwrite', (store) => {
-				const key = scopeKey(identity);
-				store.put(key, tombstone());
-				store.each((entryKey, entry) => {
-					if (!isString(entryKey)) {
-						return;
-					}
-					const record = recordOf(entry);
-					if (record && sameIdentity(record, identity)) {
-						store.put(entryKey, tombstone(entry));
-					}
-				});
-			}),
+		revokeScope: (identity) => evictScope(identity),
 		clearAll: () =>
 			transaction<void>('readwrite', (store) => {
 				store.each((key, entry) => {

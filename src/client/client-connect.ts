@@ -1,13 +1,11 @@
+import { createCodecCache } from '../contract/codec.ts';
 import { ACTOR_FEED_NAME, standardCodecAdapter } from '../contract/index.ts';
 import type {
 	ActionSpec,
 	AnyCollectionContract,
 	AnyFeed,
 	AnyLensContract,
-	CodecAdapter,
 	Contract,
-	EffectSchemaLike,
-	RuntimeCodec,
 	Tx,
 	ValueTx,
 	WindowOptions
@@ -58,13 +56,20 @@ import type {
 	SubAddSpec,
 	SyncError
 } from '../shared/index.ts';
-import { CacheSaveScheduler, flushMessages, positionCacheRecord, resetMessageFlush } from './cache-scheduler.ts';
+import * as StableJson from '../shared/stableJson.ts';
+import {
+	CacheSaveScheduler,
+	effectiveAccessGen,
+	flushMessages,
+	positionCacheRecord,
+	resetMessageFlush
+} from './cache-scheduler.ts';
 import type { SaveSource } from './cache-scheduler.ts';
 import { CacheWorkQueue } from './cache.ts';
 import type { CachePermit } from './cache.ts';
 import { chunkControlFrames } from './control-frames.ts';
 import type { ClientStats, ClientTree, ConnectOptions, EventOptions, EventsHandle, SyncClientControl } from './core.ts';
-import { cacheKeyFor, LeaderRouting, queryKeyFor, scopeKeyFor, setFor, tabOf } from './leader-routing.ts';
+import { cacheKeyFor, LeaderRouting, queryKeyFor, setFor } from './leader-routing.ts';
 import { coversLensMutation, LensOverlay, lensSourceKey } from './lens-overlay.ts';
 import type { LensMutation } from './lens-overlay.ts';
 import { createBroadcastChannelPort, createWebLockAdapter, ResponseWaiters } from './transports.ts';
@@ -128,12 +133,14 @@ function wireValue(cause: unknown): JsonValue {
 	return cause;
 }
 
-function samePatchField(previous: JsonValue, next: JsonValue): boolean {
+function sameJsonValue(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
 	return (
-		previous === next ||
-		((isJsonObject(previous) || Array.isArray(previous)) &&
-			(isJsonObject(next) || Array.isArray(next)) &&
-			stableJson(previous) === stableJson(next))
+		left === right ||
+		(left !== undefined &&
+			right !== undefined &&
+			(isJsonObject(left) || Array.isArray(left)) &&
+			(isJsonObject(right) || Array.isArray(right)) &&
+			stableJson(left) === stableJson(right))
 	);
 }
 
@@ -196,17 +203,27 @@ function parseSnapshot(frame: ResOkFrame, validated: boolean): Snapshot {
 	) {
 		throw syncError('Protocol', 'Invalid positioned snapshot.');
 	}
-	const attachedRows: Record<string, readonly RowRecord[]> = attached
-		? Object.fromEntries(
-				// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
-				Object.entries(attached).map(([kind, rows]) => {
-					if (!snapshotRows(rows, validated)) {
-						throw syncError('Protocol', 'Invalid attached snapshot rows.');
-					}
-					return [kind, rows];
-				})
-			)
-		: {};
+	const attachedRows: Record<string, readonly RowRecord[]> = {};
+	if (attached) {
+		for (const kind in attached) {
+			if (Object.hasOwn(attached, kind)) {
+				const rows = attached[kind];
+				if (!snapshotRows(rows, validated)) {
+					throw syncError('Protocol', 'Invalid attached snapshot rows.');
+				}
+				if (kind === '__proto__') {
+					Object.defineProperty(attachedRows, kind, {
+						value: rows,
+						enumerable: true,
+						writable: true,
+						configurable: true
+					});
+				} else {
+					attachedRows[kind] = rows;
+				}
+			}
+		}
+	}
 	return { at, epoch, items, bound, next, meta, range, includedMutations, attached: attachedRows };
 }
 
@@ -217,55 +234,32 @@ function successful(frame: ResFrame): ResOkFrame {
 	return frame;
 }
 
-function pruneMapSet<K>(map: Map<K, unknown>, open: ReadonlySet<K>, maxClosed: number): void {
+function pruneEntries<K>(
+	collection: { keys(): Iterable<K>; delete(key: K): unknown },
+	open: ReadonlySet<K>,
+	maxClosed: number
+): boolean {
 	let closed = 0;
-	for (const key of map.keys()) {
+	for (const key of collection.keys()) {
 		if (!open.has(key)) {
 			closed++;
 		}
 	}
 	if (closed <= maxClosed) {
-		return;
+		return false;
 	}
-	for (const key of map.keys()) {
+	let dropped = false;
+	for (const key of collection.keys()) {
 		if (closed <= maxClosed) {
 			break;
 		}
 		if (!open.has(key)) {
-			map.delete(key);
+			collection.delete(key);
 			closed--;
+			dropped = true;
 		}
 	}
-}
-
-function pruneSet<K>(set: Set<K>, open: ReadonlySet<K>, maxClosed: number): void {
-	let closed = 0;
-	for (const key of set) {
-		if (!open.has(key)) {
-			closed++;
-		}
-	}
-	if (closed <= maxClosed) {
-		return;
-	}
-	for (const key of set) {
-		if (closed <= maxClosed) {
-			break;
-		}
-		if (!open.has(key)) {
-			set.delete(key);
-			closed--;
-		}
-	}
-}
-
-function setOwn(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
-	// EDGE_CASE: Keep a "__proto__" key as an own property.
-	if (key === '__proto__') {
-		Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
-	} else {
-		target[key] = value;
-	}
+	return dropped;
 }
 
 function relayable(frame: ClientWireFrame): frame is Extract<ClientWireFrame, { t: 'req' | 'sub' | 'ack' | 'credit' }> {
@@ -348,18 +342,17 @@ interface WindowCacheState {
 }
 
 class Client {
-	readonly #kernel: ClientKernel;
+	readonly kernel: ClientKernel;
+	readonly lenses: LensOverlay;
+	readonly codec: ReturnType<typeof createCodecCache>;
 	readonly #leader?: TransportLeader;
-	readonly #routing: LeaderRouting;
-	readonly #lenses: LensOverlay;
+	readonly #routing?: LeaderRouting;
 	readonly #transport: SyncTransport;
 	readonly #options: ConnectOptions;
 	readonly #tabId: string;
 	readonly #namespace: string;
 	readonly #principal: string;
 	readonly #version: string;
-	readonly #codecAdapter: CodecAdapter;
-	readonly #codecs = new Map<object, RuntimeCodec<JsonValue, unknown>>();
 	readonly #sorts = new Map<string, NonNullable<ReplicaFeedConfig['sort']>>();
 	readonly #actions = new Map<string, Deferred<ResFrame>>();
 	readonly #remote: ResponseWaiters;
@@ -371,7 +364,10 @@ class Client {
 	readonly #opening = new Set<ClientWindow>();
 	readonly #evictionFailed = new Set<string>();
 	readonly #localEvicting = new Set<string>();
+	readonly #tracksClosedCacheKeys: boolean;
 	readonly #cacheKeys = new Map<string, Set<string>>();
+	readonly #cacheKeysOverflowed = new Set<string>();
+	#cacheScopesOverflowed = false;
 	readonly #readLifetime = new AbortController();
 	readonly #actorListeners = new Map<string, Set<Listener>>();
 	readonly #readyListeners = new Set<Listener>();
@@ -395,7 +391,7 @@ class Client {
 	constructor(contract: Contract<FeedsMap>, options: ConnectOptions, mode: ClientMode) {
 		this.#options = options;
 		this.#mode = mode;
-		this.#lenses = new LensOverlay(contract.feeds);
+		this.lenses = new LensOverlay(contract.feeds);
 		this.#transport = options.transport;
 		this.#remote = new ResponseWaiters(options.transport.responseLimits);
 		this.#version = contract.version;
@@ -404,12 +400,15 @@ class Client {
 			throw syncError('Validation', 'Tab ID must contain only letters, digits, underscores, or hyphens.');
 		}
 		this.#principal = options.principalKey ?? 'anonymous';
+		this.#tracksClosedCacheKeys = Boolean(
+			options.cache && (!options.cache.revokeScope || !options.cache.fenceScope)
+		);
 		const multi = options.multiTab === true ? {} : options.multiTab || undefined;
 		const channelName =
 			multi?.channelName ??
 			stableJson(['sync-resource', this.#principal, contract.version, options.clientNamespace ?? null]);
 		this.#namespace = options.clientNamespace ?? (multi ? channelName : this.#tabId);
-		this.#codecAdapter = options.codecs ?? standardCodecAdapter;
+		this.codec = createCodecCache(options.codecs ?? standardCodecAdapter);
 		const locks = multi && (multi.locks ?? createWebLockAdapter());
 		const port =
 			multi?.port ??
@@ -425,28 +424,30 @@ class Client {
 			});
 		}
 		this.#locks = this.#leader ? locks : undefined;
-		this.#kernel = new ClientKernel(contract, {
+		this.kernel = new ClientKernel(contract, {
 			tabId: this.#tabId,
 			presenter: this.#leader,
 			principalKey: this.#principal,
 			hasCache: options.cache !== undefined,
 			batch: options.batch,
 			onObserverError: (cause) => this.report(cause),
-			onMutationCoverage: (subId, mutationIds) => this.#lenses.markCovered(subId, mutationIds)
+			onMutationCoverage: (subId, mutationIds) => this.lenses.markCovered(subId, mutationIds)
 		});
-		this.#routing = new LeaderRouting({
-			tabId: this.#tabId,
-			principal: this.#principal,
-			leader: this.#leader,
-			feedKind: (feedName) => this.#kernel.contract.feedByName.get(feedName)?.feed._kind,
-			role: this.role,
-			localKeyFreshness: (key) => this.#localKeyFreshness(key),
-			onOwnedChange: (key, owned) => this.#cacheSaves?.setOwned(key, owned),
-			onInvalidateOpening: (scopeKey) => this.#invalidateOpening(scopeKey)
-		});
+		if (this.#leader) {
+			this.#routing = new LeaderRouting({
+				tabId: this.#tabId,
+				principal: this.#principal,
+				leader: this.#leader,
+				feedKind: (feedName) => this.kernel.contract.feedByName.get(feedName)?.feed._kind,
+				role: this.role,
+				localKeyFreshness: (key) => this.#localKeyFreshness(key),
+				onOwnedChange: (key, owned) => this.#cacheSaves?.setOwned(key, owned),
+				onInvalidateOpening: (scopeKey) => this.#invalidateOpening(scopeKey)
+			});
+		}
 		if (options.cache) {
 			const captureAdvancer = (command: Extract<ClientCommand, { type: 'saveCache' }>) =>
-				this.#kernel.captureCacheAdvancer(command.subId, this.#principal, command);
+				this.kernel.captureCacheAdvancer(command.subId, this.#principal, command);
 			this.#cacheSaves = new CacheSaveScheduler({
 				cache: options.cache,
 				work: this.#cacheWork,
@@ -454,22 +455,17 @@ class Client {
 				version: this.#version,
 				principalKey: this.#principal,
 				debounceMs: options.cacheSaveDebounceMs ?? 250,
-				isOwner: (key) => this.#routing.isCacheOwner(key),
+				isOwner: this.#routing ? (key) => this.#routing!.isCacheOwner(key) : () => true,
 				observeClock: (savedAt) => this.#observeClock(savedAt),
-				isCurrent: (command) => this.#kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
+				isCurrent: (command) => this.kernel.scopeAccessGen(command.scopeKey) === command.accessGen,
 				position: (command) => {
-					const pos = this.#kernel.windowCachePosition(command.subId, command);
+					const pos = this.kernel.windowCachePosition(command.subId, command);
 					if (!pos) {
 						return undefined;
 					}
 					const cache = this.#windows.get(command.subId)?.cache;
-					const permit = cache?.permit;
-					const accessGen =
-						permit?.minimumAccessGen !== undefined && pos.accessGen < permit.minimumAccessGen
-							? permit.minimumAccessGen
-							: pos.accessGen;
 					return {
-						accessGen,
+						accessGen: effectiveAccessGen(pos.accessGen, cache?.permit),
 						epoch: pos.epoch,
 						checkpoint: pos.checkpoint,
 						savedAt: cache?.freshness ?? 0,
@@ -477,25 +473,23 @@ class Client {
 					};
 				},
 				capture: (command) => {
-					const record = this.#kernel.exportCacheRecord(command.subId, this.#principal, command);
+					const record = this.kernel.exportCacheRecord(command.subId, this.#principal, command);
 					if (!record) {
 						return undefined;
 					}
 					const cache = this.#windows.get(command.subId)?.cache;
 					const permit = cache?.permit;
-					const positioned = positionCacheRecord(record, permit);
-					const savedAt = cache?.freshness;
 					return {
-						record: savedAt === undefined ? positioned : { ...positioned, savedAt },
+						record: positionCacheRecord(record, permit, cache?.freshness),
 						permit
 					};
 				},
 				captureAdvancer,
 				advanceRecord: (command, base) =>
-					this.#kernel.advanceCachedRecord(command.subId, this.#principal, base, command),
+					this.kernel.advanceCachedRecord(command.subId, this.#principal, base, command),
 				onRemovalOverflow: (command) => {
-					this.#kernel.transaction(() => {
-						this.#kernel.requestRepair(command.subId);
+					this.kernel.transaction(() => {
+						this.kernel.requestRepair(command.subId);
 						this.drain();
 					});
 				},
@@ -508,7 +502,7 @@ class Client {
 				onPersistedSnapshot: this.#leader
 					? (key, savedAt) => {
 							if (this.role() === 'leader') {
-								this.#routing.claimPreferredOwner(key, this.#tabId, savedAt);
+								this.#routing!.claimPreferredOwner(key, this.#tabId, savedAt);
 							} else {
 								this.#leader?.claimCacheOwner(key, savedAt);
 							}
@@ -524,11 +518,12 @@ class Client {
 			globalThis.document?.addEventListener('visibilitychange', this.#visibilityChange);
 		}
 		if (this.#leader) {
+			const routing = this.#routing!;
 			this.#leader.onLine((line) => this.#receive(line));
 			this.#leader.onSend((frame) => this.#physicalSend(frame));
 			this.#leader.onCacheOwnerClaim((key, owner, savedAt) => {
 				this.#observeClock(savedAt);
-				this.#routing.claimPreferredOwner(key, owner, savedAt);
+				routing.claimPreferredOwner(key, owner, savedAt);
 			});
 			this.#leader.onCacheSaved((key, savedAt, snapshot) => {
 				this.#observeClock(savedAt);
@@ -548,11 +543,7 @@ class Client {
 				}
 			});
 			this.#leader.onCacheEvict((scopeKey, retiredEpoch) => {
-				this.#cacheSaves?.cancelDisposed(
-					scopeKey,
-					this.#cacheKeys.get(scopeKey) ?? [],
-					(subId) => !this.#windows.has(subId)
-				);
+				this.#cacheSaves?.cancelDisposed(scopeKey, (subId) => !this.#windows.has(subId));
 				this.#invalidateOpening(scopeKey);
 				this.#repairWindows(
 					(owner) =>
@@ -572,25 +563,20 @@ class Client {
 			});
 			this.#leader.onCacheOwner((key, owner) => {
 				const owned = owner === this.#tabId;
-				this.#routing.setOwnedKey(key, owned);
+				routing.setOwnedKey(key, owned);
 				this.#cacheSaves?.setOwned(key, owned);
 			});
 			this.#leader.onSubFailed((subId, gen, wireError) => {
 				const error = fromWireError(wireError);
 				this.report(error);
-				this.#kernel.transaction(() => {
-					this.#kernel.failRegistration(subId, error, gen);
+				this.kernel.transaction(() => {
+					this.kernel.failRegistration(subId, error, gen);
 					this.drain();
 				});
 			});
-			this.#leader.onTabJoin((tab) => {
-				const affected = this.#routing.keysForTab(tab);
-				if (affected.length) {
-					this.#routing.syncCacheOwners(affected, tab);
-				}
-			});
+			this.#leader.onTabJoin((tab) => routing.syncTabOwners(tab));
 			this.#leader.onTabClose((tab) => {
-				const { remove, cancelReqIds } = this.#routing.closeTabTargets(tab);
+				const { remove, cancelReqIds } = routing.closeTabTargets(tab);
 				if (remove.length) {
 					this.#physicalSend({ t: 'sub', remove });
 				}
@@ -620,16 +606,16 @@ class Client {
 					this.#flushTeardown();
 				}
 				if (termChanged || wasLeader || isLeader) {
-					this.#routing.clearOwned();
+					routing.clearOwned();
 				}
 				if (termChanged || (!isLeader && this.#connection)) {
 					this.#disconnect(false);
 				}
 				if (isLeader) {
-					this.#routing.clearLeadershipOwners();
+					routing.clearLeadershipOwners();
 					this.#open();
 					if (!wasLeader) {
-						this.#kernel.queueCacheSaves();
+						this.kernel.queueCacheSaves();
 						this.drain();
 					}
 				}
@@ -644,10 +630,6 @@ class Client {
 		}
 	}
 
-	get lensRevision(): number {
-		return this.#lenses.revision;
-	}
-
 	#isPaused(): boolean {
 		return this.#lifecycle === 'paused' || Boolean(this.#leader?.paused);
 	}
@@ -657,13 +639,13 @@ class Client {
 		if (this.#lifecycle !== 'disposed') {
 			this.#flushTeardown();
 		}
-		this.#routing.clearOwned();
+		this.#routing?.clearOwned();
 		this.#disconnect(true);
 	}
 
 	#resume(revalidate: boolean): void {
 		this.#invalidateOpening();
-		if (revalidate && this.#lifecycle !== 'disposed') {
+		if (revalidate && this.#lifecycle === 'active' && !this.#isPaused()) {
 			this.#revalidateOnResume();
 		}
 	}
@@ -676,15 +658,15 @@ class Client {
 		}
 	}
 
-	#repairWindows(match: (owner: ClientWindow) => boolean, renewPermit = false): void {
+	#repairWindows(match: (owner: ClientWindow, subId: string) => boolean, renewPermit = false): void {
 		let repaired = false;
 		for (const [subId, owner] of this.#windows) {
-			if (!match(owner)) {
+			if (!match(owner, subId)) {
 				continue;
 			}
 			if (!renewPermit || !this.#holdAndRenewPermit(subId, owner)) {
 				owner.cache.hydratedSavedAt = undefined;
-				this.#kernel.requestRepair(subId);
+				this.kernel.requestRepair(subId);
 			}
 			repaired = true;
 		}
@@ -734,6 +716,9 @@ class Client {
 	}
 
 	#trackCacheKey(scopeKey: string, key: string): void {
+		if (!this.#tracksClosedCacheKeys) {
+			return;
+		}
 		let keys = this.#cacheKeys.get(scopeKey);
 		if (keys) {
 			this.#cacheKeys.delete(scopeKey);
@@ -770,27 +755,46 @@ class Client {
 		return open;
 	}
 
-	#pruneClosedCacheKeys(scopeKey: string, maxClosed: number): void {
+	#pruneClosedCacheKeys(scopeKey: string, maxClosed: number, markOverflow = true): void {
 		const keys = this.#cacheKeys.get(scopeKey);
 		if (!keys) {
 			return;
 		}
-		pruneSet(
+		const dropped = pruneEntries(
 			keys,
 			this.#openCacheValues((owner) => (owner.cache.scopeKey === scopeKey ? owner.cache.cacheKey : undefined)),
 			maxClosed
 		);
+		if (dropped && markOverflow) {
+			this.#cacheKeysOverflowed.add(scopeKey);
+		}
 		if (!keys.size) {
 			this.#cacheKeys.delete(scopeKey);
 		}
 	}
 
 	#pruneClosedCacheScopes(): void {
-		pruneMapSet(
+		const dropped = pruneEntries(
 			this.#cacheKeys,
 			this.#openCacheValues((owner) => owner.cache.scopeKey),
 			MAX_CLOSED_CACHE_SCOPES
 		);
+		if (dropped) {
+			this.#cacheScopesOverflowed = true;
+		}
+	}
+
+	#onWindowClosedCache(owner: ClientWindow): void {
+		const scopeKey = owner.cache.scopeKey;
+		if (!this.#tracksClosedCacheKeys || !scopeKey) {
+			return;
+		}
+		if ((this.#cacheKeys.get(scopeKey)?.size ?? 0) > MAX_CLOSED_CACHE_KEYS_PER_SCOPE) {
+			this.#pruneClosedCacheKeys(scopeKey, MAX_CLOSED_CACHE_KEYS_PER_SCOPE);
+		}
+		if (this.#cacheKeys.size > MAX_CLOSED_CACHE_SCOPES) {
+			this.#pruneClosedCacheScopes();
+		}
 	}
 
 	async #readCacheOpen(key: string, expected: Required<Parameters<typeof cacheIdentityMismatch>[1]>) {
@@ -878,7 +882,7 @@ class Client {
 
 	#holdAndRenewPermit(subId: string, owner: ClientWindow): boolean {
 		const { cacheKey: key, scopeKey } = owner.cache;
-		const state = this.#kernel.replica.windowsBySubId.get(subId);
+		const state = this.kernel.replica.windowsBySubId.get(subId);
 		if (!this.#options.cache || !key || !scopeKey || !state) {
 			return false;
 		}
@@ -893,7 +897,7 @@ class Client {
 		owner.cache.permit = undefined;
 		const gen = ++owner.cache.evictionGen;
 		const releaseHold = owner.holdPermit();
-		this.#kernel.holdRepair(subId);
+		this.kernel.holdRepair(subId);
 		const aborted = () =>
 			this.#lifecycle === 'disposed' ||
 			owner.disposed ||
@@ -901,8 +905,8 @@ class Client {
 			this.#isPaused() ||
 			owner.cache.evictionGen !== gen;
 		const release = () =>
-			this.#kernel.transaction(() => {
-				this.#kernel.releaseRepair(subId);
+			this.kernel.transaction(() => {
+				this.kernel.releaseRepair(subId);
 				this.drain();
 			});
 		const renew = async () => {
@@ -1005,9 +1009,11 @@ class Client {
 		}
 		this.#actions.clear();
 		this.#cacheKeys.clear();
+		this.#cacheKeysOverflowed.clear();
+		this.#cacheScopesOverflowed = false;
 		this.#remoteSavedAt.clear();
-		this.#routing.dispose();
-		this.#lenses.clear();
+		this.#routing?.dispose();
+		this.lenses.clear();
 	};
 
 	readonly role = (): LeaderRole => this.#leader?.role ?? 'standalone';
@@ -1027,12 +1033,18 @@ class Client {
 		if (this.#lifecycle === 'disposed') {
 			return;
 		}
+		const alreadyPaused = this.#isPaused();
 		this.#lifecycle = 'paused';
-		if (this.#leader && !this.#leader.paused) {
+		if (this.#leader) {
+			const leaderWasPaused = this.#leader.paused;
 			this.#leader.abdicate();
-			return;
+			if (!leaderWasPaused) {
+				return;
+			}
 		}
-		this.#suspend();
+		if (!alreadyPaused) {
+			this.#suspend();
+		}
 	};
 	readonly reconnect = () => {
 		if (this.#lifecycle === 'disposed') {
@@ -1040,14 +1052,18 @@ class Client {
 		}
 		const wasPaused = this.#lifecycle === 'paused';
 		const leaderPaused = this.#leader?.paused ?? false;
+		const restartedLeader = Boolean(this.#leader && (leaderPaused || !leads(this.role())));
 		this.#lifecycle = 'active';
 		this.#disconnect();
 		if (this.#leader && !leads(this.role())) {
 			this.#leader.abdicate();
 		}
 		this.#leader?.start();
-		if (!leaderPaused) {
-			this.#resume(wasPaused && !this.#leader);
+		if (!restartedLeader) {
+			this.#resume(wasPaused);
+			if (!wasPaused) {
+				this.#repairWindows((owner, subId) => this.kernel.isHeld(subId) && !owner.permitHeld, true);
+			}
 		}
 		this.#open();
 	};
@@ -1056,13 +1072,9 @@ class Client {
 		this.#lastError = normalizeSyncError(cause);
 	}
 
-	get kernel(): ClientKernel {
-		return this.#kernel;
-	}
-
 	readonly setBatch = (batch: (run: () => void) => void): void => {
 		if (!this.#options.batch) {
-			this.#kernel.setBatch(batch);
+			this.kernel.setBatch(batch);
 		}
 	};
 
@@ -1116,9 +1128,9 @@ class Client {
 		const connection = this.#connection;
 		this.#connection = undefined;
 		connection?.close();
-		this.#kernel.disconnected(invalidateSubs);
+		this.kernel.disconnected(invalidateSubs);
 		this.#remote.close('Sync connection changed.');
-		this.#routing.onDisconnect();
+		this.#routing?.onDisconnect();
 	}
 
 	#lost(cause: unknown): void {
@@ -1143,7 +1155,7 @@ class Client {
 		if (/^\s*\{\s*"t"\s*:\s*"(?:event|subResult|revoked|res)"/u.test(line)) {
 			const decoded = decodeServerFrame(line);
 			if (decoded.ok) {
-				routing = this.#routing.routeFrame(decoded.value);
+				routing = this.#routing!.routeFrame(decoded.value);
 			}
 		}
 		leader.routeServerLine(line, routing);
@@ -1164,19 +1176,19 @@ class Client {
 			this.#sessionLifetime = new AbortController();
 			this.#session = session;
 			this.#failures = 0;
-			this.#kernel.handleFrame(frame);
+			this.kernel.handleFrame(frame);
 			for (const listener of this.#readyListeners) {
 				listener();
 			}
 		} else if (frame.t === 'res') {
 			this.#remote.push(frame, rawBytes);
 		} else if (this.isConnected()) {
-			this.#kernel.handleFrame(frame);
+			this.kernel.handleFrame(frame);
 		}
 	}
 
 	#receiveFrame(frame: ServerWireFrame): void {
-		this.#kernel.transaction(() => {
+		this.kernel.transaction(() => {
 			try {
 				this.#applyFrame(frame, frame.t === 'res' ? byteLengthUtf8(encodeWireFrame(frame)) : 0);
 			} catch (cause) {
@@ -1188,7 +1200,7 @@ class Client {
 	}
 
 	#receive(line: string): void {
-		this.#kernel.transaction(() => {
+		this.kernel.transaction(() => {
 			try {
 				const header = /^\s*\{\s*"t"\s*:\s*"([^"]+)"/u.exec(line)?.[1];
 				if (
@@ -1203,7 +1215,7 @@ class Client {
 					}
 					this.#applyFrame(decoded.value, byteLengthUtf8(line));
 				} else if (this.isConnected() && header !== 'res') {
-					this.#kernel.handleLine(line);
+					this.kernel.handleLine(line);
 				}
 			} catch (cause) {
 				this.report(cause);
@@ -1221,16 +1233,16 @@ class Client {
 
 	#failSubRegistration(spec: SubAddSpec, untrack: boolean): void {
 		const error = this.#oversizedError();
-		if (untrack) {
+		if (untrack && this.#routing) {
 			const affected = this.#routing.untrackSub(spec.subId, spec.gen);
 			if (affected) {
 				this.#routing.syncCacheOwners([affected]);
 			}
 		}
-		if (tabOf(spec.subId) === this.#tabId) {
-			this.#kernel.failRegistration(spec.subId, error, spec.gen);
+		if (StableJson.tabPrefix(spec.subId) === this.#tabId) {
+			this.kernel.failRegistration(spec.subId, error, spec.gen);
 		} else {
-			this.#leader?.failFollowerSub(tabOf(spec.subId), spec.subId, spec.gen, error.toWire());
+			this.#leader?.failFollowerSub(StableJson.tabPrefix(spec.subId), spec.subId, spec.gen, error.toWire());
 		}
 	}
 
@@ -1239,7 +1251,7 @@ class Client {
 			if (this.role() === 'follower' && frame.t !== 'req') {
 				const chunks = chunkControlFrames(
 					[frame],
-					this.#kernel.maxFrameBytes,
+					this.kernel.maxFrameBytes,
 					this.#transport.kind === 'httpSse',
 					{
 						onOversizedSub: (spec) => this.#failSubRegistration(spec, false),
@@ -1280,7 +1292,7 @@ class Client {
 		if (!connection || (this.#transport.kind === 'httpSse' && (frame.t === 'pong' || frame.t === 'ping'))) {
 			return;
 		}
-		if (this.#leader) {
+		if (this.#routing) {
 			if (frame.t === 'req') {
 				this.#routing.trackRequest(frame);
 			} else if (frame.t === 'sub') {
@@ -1297,7 +1309,7 @@ class Client {
 
 	#deliverControlResult(frame: ServerWireFrame): void {
 		if (this.#leader) {
-			this.#route(encodeWireFrame(frame));
+			this.#leader.routeServerLine(encodeWireFrame(frame), this.#routing!.routeFrame(frame));
 		} else {
 			this.#receiveFrame(frame);
 		}
@@ -1310,7 +1322,7 @@ class Client {
 			return;
 		}
 		const { connection, frames } = pending;
-		const chunks = chunkControlFrames(frames, this.#kernel.maxFrameBytes, this.#transport.kind === 'httpSse', {
+		const chunks = chunkControlFrames(frames, this.kernel.maxFrameBytes, this.#transport.kind === 'httpSse', {
 			onOversizedSub: (spec) => this.#failSubRegistration(spec, true),
 			onOversizedFrame: (frame) => {
 				const error = this.#oversizedError();
@@ -1344,7 +1356,7 @@ class Client {
 		if (this.#transport.kind !== 'ws') {
 			return undefined;
 		}
-		if (this.isConnected() && byteLengthUtf8(encodeWireFrame(req)) > this.#kernel.maxFrameBytes) {
+		if (this.isConnected() && byteLengthUtf8(encodeWireFrame(req)) > this.kernel.maxFrameBytes) {
 			return Promise.resolve({ t: 'res', reqId: req.reqId, ok: false, error: this.#oversizedError().toWire() });
 		}
 		if (this.role() === 'follower') {
@@ -1389,9 +1401,9 @@ class Client {
 					response.error._tag !== 'Unavailable' ||
 					response.error.message !== 'Mutation is still in flight')
 			) {
-				this.#kernel.transaction(() => {
+				this.kernel.transaction(() => {
 					try {
-						this.#kernel.onReceipt(frame.mutationId, response);
+						this.kernel.onReceipt(frame.mutationId, response);
 					} finally {
 						this.drain();
 					}
@@ -1417,11 +1429,7 @@ class Client {
 		}
 		this.#draining = true;
 		try {
-			for (
-				let commands = this.#kernel.drainCommands();
-				commands.length;
-				commands = this.#kernel.drainCommands()
-			) {
+			for (let commands = this.kernel.drainCommands(); commands.length; commands = this.kernel.drainCommands()) {
 				for (const command of commands) {
 					switch (command.type) {
 						case 'send': {
@@ -1466,9 +1474,9 @@ class Client {
 			}
 		} finally {
 			this.#draining = false;
-			this.#lenses.reconcile(
+			this.lenses.reconcile(
 				(entry) => this.#awaitsLens(entry),
-				(listeners) => this.#kernel.enqueueListeners(listeners)
+				(listeners) => this.kernel.enqueueListeners(listeners)
 			);
 		}
 	}
@@ -1479,15 +1487,67 @@ class Client {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
-		const keys = [...(this.#cacheKeys.get(scopeKey) ?? [])];
-		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch, keys);
+		const keys = this.#tracksClosedCacheKeys ? [...(this.#cacheKeys.get(scopeKey) ?? [])] : [];
+		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
 		const fence = { ...command, principalKey: this.#principal };
 		const runEvict = () =>
 			this.#cacheWork.exclusive(async () => {
 				const permits = new Map<string, CachePermit>();
+				let clearedAll = false;
 				try {
 					if (retiredEpoch === undefined && cache.revokeScope) {
 						await cache.revokeScope(fence);
+						this.#evictionFailed.delete(scopeKey);
+						if (this.#tracksClosedCacheKeys) {
+							this.#pruneClosedCacheKeys(scopeKey, 0, false);
+							this.#cacheKeysOverflowed.delete(scopeKey);
+						}
+					} else if (retiredEpoch !== undefined && cache.fenceScope) {
+						await cache.fenceScope(fence);
+					} else if (this.#cacheScopesOverflowed || this.#cacheKeysOverflowed.has(scopeKey)) {
+						await cache.clearAll();
+						clearedAll = true;
+						this.#cacheSaves?.clearAllPersisted();
+						this.#cacheKeys.clear();
+						this.#cacheKeysOverflowed.clear();
+						this.#cacheScopesOverflowed = false;
+						for (const owner of this.#windows.values()) {
+							if (owner.status() !== 'revoked' && owner.cache.scopeKey && owner.cache.cacheKey) {
+								this.#trackCacheKey(owner.cache.scopeKey, owner.cache.cacheKey);
+							}
+						}
+						for (const owner of this.#opening) {
+							if (owner.cache.scopeKey && owner.cache.cacheKey) {
+								this.#trackCacheKey(owner.cache.scopeKey, owner.cache.cacheKey);
+							}
+						}
+						if (retiredEpoch === undefined) {
+							this.#evictionFailed.delete(scopeKey);
+						}
+						if (cache.readForOpen) {
+							for (const owner of this.#windows.values()) {
+								const key = owner.cache.cacheKey;
+								const ownerScope = owner.cache.scopeKey;
+								if (
+									key &&
+									ownerScope &&
+									owner.status() !== 'revoked' &&
+									(retiredEpoch !== undefined || ownerScope !== scopeKey) &&
+									!permits.has(key)
+								) {
+									permits.set(
+										key,
+										(
+											await cache.readForOpen(key, {
+												contractVersion: this.#version,
+												principalKey: this.#principal,
+												scopeKey: ownerScope
+											})
+										).permit
+									);
+								}
+							}
+						}
 					} else {
 						for (const key of keys) {
 							if (retiredEpoch !== undefined && cache.fence) {
@@ -1499,10 +1559,10 @@ class Client {
 								}
 							}
 						}
-					}
-					if (retiredEpoch === undefined) {
-						this.#evictionFailed.delete(scopeKey);
-						this.#pruneClosedCacheKeys(scopeKey, 0);
+						if (retiredEpoch === undefined) {
+							this.#evictionFailed.delete(scopeKey);
+							this.#pruneClosedCacheKeys(scopeKey, 0, false);
+						}
 					}
 				} catch (cause) {
 					this.#evictionFailed.add(scopeKey);
@@ -1511,7 +1571,11 @@ class Client {
 					if (permits.size) {
 						for (const owner of this.#windows.values()) {
 							const permit = owner.cache.cacheKey && permits.get(owner.cache.cacheKey);
-							if (permit && owner.cache.permit && owner.cache.permit.scopeToken === permit.scopeToken) {
+							if (
+								permit &&
+								owner.cache.permit &&
+								(clearedAll || owner.cache.permit.scopeToken === permit.scopeToken)
+							) {
 								owner.cache.permit = permit;
 							}
 						}
@@ -1534,7 +1598,7 @@ class Client {
 	}
 
 	async openWindow(owner: ClientWindow, spec: OpenWindowSpec, events: boolean): Promise<WindowState | undefined> {
-		const scopeKey = spec.scopeKey ?? scopeKeyFor(spec.feedName, spec.params);
+		const scopeKey = spec.scopeKey ?? StableJson.makeScopeKey(spec.feedName, spec.params);
 		const queryKey = queryKeyFor(spec.query, spec.limit, spec.after);
 		owner.cache.scopeKey = scopeKey;
 		let record: CachedWindowRecord | undefined;
@@ -1542,7 +1606,7 @@ class Client {
 		if (!events && cache) {
 			const key = cacheKeyFor(this.#principal, scopeKey, queryKey);
 			owner.cache.cacheKey = key;
-			this.#cacheSaves?.beginOpen(key);
+			this.#cacheSaves?.beginOpen(key, scopeKey);
 			this.#trackCacheKey(scopeKey, key);
 			const expected = {
 				contractVersion: this.#version,
@@ -1571,27 +1635,29 @@ class Client {
 			if (owner.cache.cacheKey) {
 				this.#cacheSaves?.untrackKey(owner.cache.cacheKey);
 			}
+			this.#onWindowClosedCache(owner);
 			return undefined;
 		}
-		if (record) {
-			this.#observeClock(record.savedAt);
-		}
-		const state = this.#kernel.openWindow({ ...spec, scopeKey, queryKey });
+		const state = this.kernel.openWindow({ ...spec, scopeKey, queryKey });
 		this.#opening.delete(owner);
 		this.#windows.set(state.subId, owner);
-		const hydrated = this.#canHydrate(owner, record) ? record : undefined;
-		if (owner.cache.cacheKey) {
-			this.#cacheSaves?.finishOpen(owner.cache.cacheKey, hydrated);
+		const candidate = this.#canHydrate(owner, record) ? record : undefined;
+		const hydrated =
+			candidate && owner.cache.cacheKey && this.#cacheSaves?.finishOpen(owner.cache.cacheKey, candidate)
+				? candidate
+				: undefined;
+		if (hydrated) {
+			this.#observeClock(hydrated.savedAt);
 		}
-		this.#kernel.transaction(() => {
+		this.kernel.transaction(() => {
 			if (hydrated) {
 				owner.cache.hydratedSavedAt = hydrated.savedAt ?? 0;
 				owner.cache.freshness = owner.cache.hydratedSavedAt;
-				this.#kernel.hydrateFromCache(state.subId, hydrated);
+				this.kernel.hydrateFromCache(state.subId, hydrated);
 			}
 			owner.install(state);
 			if (this.#lifecycle !== 'disposed' && !owner.disposed) {
-				this.#kernel.registerWindow(state.subId);
+				this.kernel.registerWindow(state.subId);
 				this.drain();
 			}
 		});
@@ -1604,7 +1670,10 @@ class Client {
 			return;
 		}
 		this.#opening.add(owner);
-		owner.onDispose(() => this.#opening.delete(owner));
+		owner.onDispose(() => {
+			this.#opening.delete(owner);
+			this.#onWindowClosedCache(owner);
+		});
 	}
 
 	closeWindow(owner: ClientWindow, state: WindowState): void {
@@ -1613,14 +1682,9 @@ class Client {
 			this.#cacheSaves?.untrackKey(owner.cache.cacheKey);
 		}
 		this.#windows.delete(state.subId);
-		if (
-			owner.cache.scopeKey &&
-			(this.#cacheKeys.get(owner.cache.scopeKey)?.size ?? 0) > MAX_CLOSED_CACHE_KEYS_PER_SCOPE
-		) {
-			this.#pruneClosedCacheKeys(owner.cache.scopeKey, MAX_CLOSED_CACHE_KEYS_PER_SCOPE);
-		}
-		this.#kernel.transaction(() => {
-			this.#kernel.closeWindow(state.subId);
+		this.#onWindowClosedCache(owner);
+		this.kernel.transaction(() => {
+			this.kernel.closeWindow(state.subId);
 			this.drain();
 		});
 	}
@@ -1635,7 +1699,7 @@ class Client {
 		const request: SnapshotReqFrame & { readonly clientNamespace: string } = {
 			t: 'req',
 			op: extend ? 'extend' : 'snapshot',
-			reqId: this.#kernel.nextRequestId(),
+			reqId: this.kernel.nextRequestId(),
 			feed: feedName,
 			params,
 			query,
@@ -1673,10 +1737,10 @@ class Client {
 			throw syncError('Cancelled', 'Initial snapshot belongs to a different epoch.');
 		}
 		const saveSource: SaveSource = attempt.extend || attempt.explicit ? 'refresh' : 'open';
-		const applied = this.#kernel.transaction(() => {
+		const applied = this.kernel.transaction(() => {
 			const ok = extend
-				? this.#kernel.applyExtend(subId, gen, page)
-				: this.#kernel.applySnapshot(
+				? this.kernel.applyExtend(subId, gen, page)
+				: this.kernel.applySnapshot(
 						subId,
 						gen,
 						page,
@@ -1704,16 +1768,6 @@ class Client {
 		}
 	}
 
-	codec<Schema extends object>(schema: Schema): RuntimeCodec<JsonValue, unknown> {
-		let codec = this.#codecs.get(schema);
-		if (!codec) {
-			// SAFETY: compile accepts any contract schema; the cast only fixes its codec to JSON wire values.
-			codec = this.#codecAdapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
-			this.#codecs.set(schema, codec);
-		}
-		return codec;
-	}
-
 	scope<Params>(feed: AnyFeed, params: Params): ScopeSource {
 		let scope: Awaitable<RuntimeScope> | undefined;
 		return () => {
@@ -1721,7 +1775,7 @@ class Client {
 				const encoded = this.codec(feed.params).encode(params);
 				const bound = (value: JsonValue) => ({
 					wire: wireValue(value),
-					key: scopeKeyFor(feed.name, value)
+					key: StableJson.makeScopeKey(feed.name, value)
 				});
 				scope = encoded instanceof Promise ? encoded.then(bound) : bound(encoded);
 			}
@@ -1772,9 +1826,9 @@ class Client {
 		this.#actions.set(mutationId, receipt);
 		try {
 			const missing = new Map<string, JsonObject>();
-			const tracksLens = this.#lenses.tracksSource(feed.name);
-			this.#kernel.transaction(() => {
-				const mutation = this.#kernel.enqueueMutation({
+			const tracksLens = this.lenses.tracksSource(feed.name);
+			this.kernel.transaction(() => {
+				const mutation = this.kernel.enqueueMutation({
 					feedName: feed.name,
 					scopeKey: binding.key,
 					actionName: name,
@@ -1801,8 +1855,8 @@ class Client {
 								if (before === undefined && tracksLens && isJsonObject(fields)) {
 									missing.set(id, { ...missing.get(id), ...fields });
 								} else if (isJsonObject(before) && row instanceof Object) {
-									// SAFETY: Object.create returns any; this only types the copy's target, and feed.item's codec encodes the result.
 									const patched = Object.assign(
+										// SAFETY: Object.create returns any; this only types the copy's target, and feed.item's codec encodes the result.
 										Object.create(Object.getPrototypeOf(row)) as Record<string, JsonValue>,
 										row,
 										fields
@@ -1831,9 +1885,9 @@ class Client {
 									for (const key in after) {
 										if (
 											Object.hasOwn(after, key) &&
-											(!Object.hasOwn(before, key) || !samePatchField(before[key]!, after[key]!))
+											(!Object.hasOwn(before, key) || !sameJsonValue(before[key]!, after[key]!))
 										) {
-											setOwn(diff, key, after[key]!);
+											StableJson.setJsonProp(diff, key, after[key]!);
 											changed = true;
 										}
 									}
@@ -1857,7 +1911,7 @@ class Client {
 						})
 				});
 				if (tracksLens) {
-					this.#lenses.add(mutationId, mutation, missing);
+					this.lenses.add(mutationId, mutation, missing);
 				}
 				this.drain();
 			});
@@ -1899,21 +1953,6 @@ class Client {
 		return false;
 	}
 
-	subscribeLens(listener: Listener): () => void {
-		return this.#lenses.subscribe(listener);
-	}
-
-	projectLens(
-		lens: AnyLensContract,
-		sourceScope: string,
-		key: string,
-		row: JsonValue | undefined,
-		window: WindowState,
-		replica?: ScopeReplica
-	): JsonValue | undefined {
-		return this.#lenses.project(lens, sourceScope, key, row, window, replica);
-	}
-
 	readonly actorOn = (
 		listener: (payload: JsonValue, event: EventFrame) => void,
 		options?: EventOptions
@@ -1921,7 +1960,7 @@ class Client {
 
 	events(spec: Awaitable<OpenWindowSpec>, listener: (payload: JsonValue, event: EventFrame) => void): ClientWindow {
 		const window = new ClientWindow(this, spec, true);
-		window.subscribe((state) => this.#kernel.subscribeEvents(state.subId, listener));
+		window.subscribe((state) => this.kernel.subscribeEvents(state.subId, listener));
 		return window;
 	}
 
@@ -1987,7 +2026,7 @@ class Client {
 			let frame: ResFrame | undefined;
 			try {
 				frame = await this.#request(
-					{ t: 'req', op: 'jobStatus', reqId: this.#kernel.nextRequestId(), feed, action, params, jobId },
+					{ t: 'req', op: 'jobStatus', reqId: this.kernel.nextRequestId(), feed, action, params, jobId },
 					signal
 				);
 			} catch (cause) {
@@ -2094,6 +2133,10 @@ class ClientWindow implements EventsHandle {
 
 	get disposed(): boolean {
 		return this.#disposed;
+	}
+
+	get permitHeld(): boolean {
+		return this.#permitHold !== undefined;
 	}
 
 	holdPermit(): () => void {
@@ -2329,7 +2372,7 @@ class ClientWindow implements EventsHandle {
 			return row;
 		}
 		const key = lensSourceKey(lens, id, source);
-		return key === undefined ? row : this.#client.projectLens(lens, source, key, row, state, scope);
+		return key === undefined ? row : this.#client.lenses.project(lens, source, key, row, state, scope);
 	}
 
 	attached(kind: string, id: string): JsonValue | undefined {
@@ -2526,14 +2569,6 @@ function reader<Schema extends object>(
 	};
 }
 
-function own<T>(map: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
-	return map && Object.hasOwn(map, key) ? map[key] : undefined;
-}
-
-function sameJsonValue(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
-	return left === right || (left !== undefined && right !== undefined && stableJson(left) === stableJson(right));
-}
-
 function windowHandle(
 	client: Client,
 	window: ClientWindow,
@@ -2552,33 +2587,32 @@ function windowHandle(
 				() => window.row(id),
 				(listener) => {
 					const stopRow = window.subscribeRow(id, listener);
-					const stopLens = pickLens && window.subscribe(() => client.subscribeLens(listener));
+					const stopLens = pickLens && window.subscribe(() => client.lenses.subscribe(listener));
 					return () => {
 						stopRow();
 						stopLens?.();
 					};
 				},
 				() => window.revision(id),
-				pickLens ? () => client.lensRevision : undefined,
+				pickLens ? () => client.lenses.revision : undefined,
 				pickLens ? sameJsonValue : undefined
 			);
 			rowReaders.set(id, entry);
 		}
 		return entry;
 	};
-	const stopPrune = window.subscribeIds(() => {
-		for (const [id, entry] of rowReaders) {
+	const pruneUnobserved = (map: Map<string, ReturnType<typeof reader>>) => {
+		for (const [id, entry] of map) {
 			if (!entry.observed && entry.get() === undefined) {
-				rowReaders.delete(id);
+				map.delete(id);
 			}
 		}
+	};
+	const stopPrune = window.subscribeIds(() => {
+		pruneUnobserved(rowReaders);
 		if (attachedReaders) {
 			for (const [kind, byId] of attachedReaders) {
-				for (const [id, entry] of byId) {
-					if (!entry.observed && entry.get() === undefined) {
-						byId.delete(id);
-					}
-				}
+				pruneUnobserved(byId);
 				if (!byId.size) {
 					attachedReaders.delete(kind);
 				}
@@ -2603,15 +2637,7 @@ function windowHandle(
 				return value;
 			}
 			const raw = window.row(id);
-			if (raw === undefined) {
-				return undefined;
-			}
-			const entry = rowReader(id);
-			const value = entry.get(raw);
-			if (value === undefined && !entry.observed && !window.revision(id)) {
-				rowReaders.delete(id);
-			}
-			return value;
+			return raw === undefined ? undefined : rowReader(id).get(raw);
 		},
 		status: window.status,
 		dataState: window.dataState,
@@ -2636,6 +2662,11 @@ function windowHandle(
 	}
 	const meta = reader(client, feed.meta, () => window.meta(), window.subscribeIds);
 	const attachedMap = attachedReaders!;
+	const pruneAttached = (kind: string, byId: Map<string, ReturnType<typeof reader>> | undefined, id: string) => {
+		if (byId?.delete(id) && !byId.size) {
+			attachedMap.delete(kind);
+		}
+	};
 	const attachedReader = (kind: string, id: string) => {
 		let byId = attachedMap.get(kind);
 		if (!byId) {
@@ -2646,7 +2677,7 @@ function windowHandle(
 		if (!entry) {
 			entry = reader(
 				client,
-				own(feed.attached, kind)?.item,
+				feed.attached && Object.hasOwn(feed.attached, kind) ? feed.attached[kind]!.item : undefined,
 				() => window.attached(kind, id),
 				(listener) => window.subscribeAttached(kind, id, listener)
 			);
@@ -2656,25 +2687,19 @@ function windowHandle(
 	};
 	return {
 		...base,
-		meta: meta.get,
+		meta: () => meta.get(),
 		attached: (kind: string, id: string) => {
 			const byId = attachedMap.get(kind);
 			const existing = byId?.get(id);
 			if (existing) {
 				const value = existing.get();
 				if (value === undefined && !existing.observed && window.attached(kind, id) === undefined) {
-					byId!.delete(id);
-					if (!byId!.size) {
-						attachedMap.delete(kind);
-					}
+					pruneAttached(kind, byId, id);
 				}
 				return value;
 			}
 			const raw = window.attached(kind, id);
-			if (raw === undefined) {
-				return undefined;
-			}
-			return attachedReader(kind, id).get(raw);
+			return raw === undefined ? undefined : attachedReader(kind, id).get(raw);
 		},
 		subscribeAttached: (kind: string, id: string, listener: Listener) => {
 			const entry = attachedReader(kind, id);
@@ -2682,11 +2707,7 @@ function windowHandle(
 			return () => {
 				stop();
 				if (!entry.observed) {
-					const byId = attachedMap.get(kind);
-					byId?.delete(id);
-					if (byId && !byId.size) {
-						attachedMap.delete(kind);
-					}
+					pruneAttached(kind, attachedMap.get(kind), id);
 				}
 			};
 		}

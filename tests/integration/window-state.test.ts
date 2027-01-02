@@ -3,7 +3,7 @@ import { createMemo, createRoot } from 'solid-js';
 import { expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
 import { recordFingerprint } from '../../src/client/cache-scheduler.ts';
-import { connect, createMemoryMultiTabBus, memoryCacheAdapter } from '../../src/client/core.ts';
+import { connect, createMemoryMultiTabBus, DecodedActionError, memoryCacheAdapter } from '../../src/client/core.ts';
 import type {
 	CacheAdapter,
 	CachedWindowRecord,
@@ -607,7 +607,12 @@ it('rejects an adopted snapshot from a different epoch before fetching a replace
 it('refreshes the fallback eviction permit for a currently open window', async () => {
 	const storage = memoryCacheAdapter();
 	const { key } = await seed(storage, 'items', [row]);
-	const cache = { ...storage, fence: undefined, delete: vi.fn((key: string) => storage.delete(key)) };
+	const cache = {
+		...storage,
+		fence: undefined,
+		fenceScope: undefined,
+		delete: vi.fn((key: string) => storage.delete(key))
+	};
 	const w = wire();
 	const client = app(w, { cache });
 	using _control = client.$client;
@@ -870,7 +875,7 @@ it('does not adopt a peer scope revocation token when refreshing the fallback ke
 	const { key, record } = await seed(storage, 'items', [row]);
 	const saveAtomic = vi.fn<CacheAdapter['saveAtomic']>((...args) => storage.saveAtomic(...args));
 	const w = wire();
-	const client = app(w, { cache: { ...storage, fence: undefined, saveAtomic } });
+	const client = app(w, { cache: { ...storage, fence: undefined, fenceScope: undefined, saveAtomic } });
 	using _control = client.$client;
 	using window = client.items(params).window();
 	await expect.poll(() => w.adds[0]?.epoch).toBe(epoch);
@@ -896,65 +901,324 @@ it('does not adopt a peer scope revocation token when refreshing the fallback ke
 	expect(await storage.load(key)).toBeUndefined();
 });
 
-it('prunes closed cache keys on full scope revocation and bounds closed-key retention per scope', async () => {
+function basicCacheAdapter(inner = memoryCacheAdapter()) {
+	const records = new Map<string, CachedWindowRecord>();
+	let clearAllCalls = 0;
+	const cache: CacheAdapter = {
+		load: async (key) => structuredClone(records.get(key)),
+		saveAtomic: async (key, record, expected) => {
+			if (record.contractVersion !== expected) {
+				return false;
+			}
+			records.set(key, structuredClone(record));
+			return true;
+		},
+		delete: async (key) => {
+			records.delete(key);
+		},
+		clearAll: async () => {
+			clearAllCalls++;
+			records.clear();
+		}
+	};
+	return { cache, inner, records, clearAllCalls: () => clearAllCalls };
+}
+
+it.each(['memory', 'basic'] as const)(
+	'revocation and retired-epoch eviction never let pruned persisted records reappear on client recreation (%s adapter)',
+	async (kind) => {
+		const basic = kind === 'basic' ? basicCacheAdapter() : undefined;
+		const storage = basic ? basic.cache : memoryCacheAdapter();
+
+		// EDGE_CASE: Revocation after >64 closed windows must not let the first persisted record reappear.
+		{
+			const w1 = wire();
+			const client1 = app(w1, { cache: storage, cacheSaveDebounceMs: 0 });
+			using first = client1.items(params).window({ limit: 1 });
+			await expect.poll(() => w1.adds.length).toBe(1);
+			const init = first.refresh();
+			await expect.poll(() => w1.reads.length).toBe(1);
+			w1.snapshot(0, { items: [row] }, 1, 'epoch-rev');
+			await init;
+			const firstKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 1, null])]);
+			await expect.poll(() => storage.load(firstKey)).toMatchObject({ ids: ['a'], epoch: 'epoch-rev' });
+			first.dispose();
+
+			const addsBefore = w1.adds.length;
+			const churn = Array.from({ length: 70 }, (_, i) => client1.items(params).window({ limit: i + 2 }));
+			await expect.poll(() => w1.adds.length).toBe(addsBefore + 70);
+			for (const win of churn) {
+				win.dispose();
+			}
+
+			using active = client1.items(params).window({ limit: 100 });
+			await expect.poll(() => w1.adds.at(-1)?.window?.limit).toBe(100);
+			w1.revoke(w1.adds.at(-1)!);
+			await expect.poll(() => active.status()).toBe('revoked');
+			await expect.poll(() => storage.load(firstKey)).toBeUndefined();
+			client1.$client.dispose();
+
+			const w2 = wire();
+			const client2 = app(w2, { cache: storage });
+			using _c2 = client2.$client;
+			using reopened = client2.items(params).window({ limit: 1 });
+			await expect.poll(() => w2.adds.length).toBe(1);
+			expect([reopened.dataState(), reopened.row('a'), w2.adds[0]?.at]).toEqual(['none', undefined, undefined]);
+		}
+
+		// EDGE_CASE: Retired-epoch transition (e1 -> e2) after >64 closed windows must not let e1 reappear on recreation.
+		{
+			const w1 = wire();
+			const client1 = app(w1, { cache: storage, cacheSaveDebounceMs: 0 });
+			using first = client1.items(params).window({ limit: 1 });
+			await expect.poll(() => w1.adds.length).toBe(1);
+			const init = first.refresh();
+			await expect.poll(() => w1.reads.length).toBe(1);
+			w1.snapshot(0, { items: [row] }, 1, 'e1');
+			await init;
+			const firstKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 1, null])]);
+			await expect.poll(() => storage.load(firstKey)).toMatchObject({ ids: ['a'], epoch: 'e1' });
+			first.dispose();
+
+			const addsBefore = w1.adds.length;
+			const churn = Array.from({ length: 70 }, (_, i) => client1.items(params).window({ limit: i + 2 }));
+			await expect.poll(() => w1.adds.length).toBe(addsBefore + 70);
+			for (const win of churn) {
+				win.dispose();
+			}
+
+			using active = client1.items(params).window({ limit: 100 });
+			await expect.poll(() => w1.adds.at(-1)?.window?.limit).toBe(100);
+			const r1 = active.refresh();
+			await expect.poll(() => w1.reads.length).toBe(2);
+			w1.snapshot(1, { items: [row] }, 1, 'e1');
+			await r1;
+
+			const r2 = active.refresh();
+			await expect.poll(() => w1.reads.length).toBe(3);
+			w1.snapshot(2, { items: [row] }, 2, 'e2');
+			await r2;
+			await expect.poll(() => storage.load(firstKey)).toBeUndefined();
+
+			// EDGE_CASE: On built-in fenceScope adapter, a stale e1 write to an unstored key is fenced while valid e2 writes succeed.
+			if (kind === 'memory') {
+				const scopeKey = 'items\0' + stableJson(params);
+				const unseenKey = stableJson([reader, scopeKey, stableJson([null, 999, null])]);
+				const permit = (
+					await storage.readForOpen!(unseenKey, {
+						contractVersion: definition.version,
+						principalKey: reader,
+						scopeKey
+					})
+				).permit;
+				const baseRec: CachedWindowRecord = {
+					contractVersion: definition.version,
+					principalKey: reader,
+					feedName: 'items',
+					scopeKey,
+					queryKey: stableJson([null, 999, null]),
+					epoch: 'e1',
+					checkpoint: 5,
+					accessGen: 10,
+					ids: ['a'],
+					rows: { a: { row: { id: 'a' }, rev: 1 } },
+					range: {},
+					next: 'end'
+				};
+				expect(await storage.saveAtomic(unseenKey, baseRec, definition.version, permit)).toBe(false);
+				expect(
+					await storage.saveAtomic(unseenKey, { ...baseRec, epoch: 'e2' }, definition.version, permit)
+				).toBe(true);
+			}
+			client1.$client.dispose();
+
+			const w2 = wire();
+			const client2 = app(w2, { cache: storage });
+			using _c2 = client2.$client;
+			using reopened = client2.items(params).window({ limit: 1 });
+			await expect.poll(() => w2.adds.length).toBe(1);
+			expect([reopened.dataState(), reopened.row('a'), w2.adds[0]?.at]).toEqual(['none', undefined, undefined]);
+		}
+	}
+);
+
+it('enforces closed-key bounds when 90 opens are canceled during pending readForOpen', async () => {
+	// EDGE_CASE: Built-in fenceScope adapter uses 1 scope fence call and 0 per-key fence calls.
+	{
+		const storage = memoryCacheAdapter();
+		const gate = deferred<void>();
+		let holdReads = true;
+		const fence = vi.fn<NonNullable<CacheAdapter['fence']>>((...args) => storage.fence!(...args));
+		const fenceScope = vi.fn<NonNullable<CacheAdapter['fenceScope']>>((...args) => storage.fenceScope!(...args));
+		const cache: CacheAdapter = {
+			...storage,
+			fence,
+			fenceScope,
+			async readForOpen(key, identity) {
+				if (holdReads) {
+					await gate.promise;
+				}
+				return storage.readForOpen!(key, identity);
+			}
+		};
+		const w = wire();
+		const client = app(w, { cache });
+		using _control = client.$client;
+		const canceled: ReturnType<ReturnType<typeof client.items>['window']>[] = [];
+		for (let i = 0; i < 90; i++) {
+			canceled.push(client.items(params).window({ limit: i + 1 }));
+		}
+		for (const win of canceled) {
+			win.dispose();
+		}
+		holdReads = false;
+		gate.resolve();
+
+		using active = client.items(params).window({ limit: 200 });
+		await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(200);
+		const r1 = active.refresh();
+		await expect.poll(() => w.reads.length).toBe(1);
+		w.snapshot(0, { items: [row] }, 0, 'epoch-1');
+		await r1;
+		const r2 = active.refresh();
+		await expect.poll(() => w.reads.length).toBe(2);
+		w.snapshot(1, { items: [row] }, 0, 'epoch-2');
+		await r2;
+		await expect.poll(() => fenceScope.mock.calls.length).toBe(1);
+		expect(fence).not.toHaveBeenCalled();
+	}
+
+	// EDGE_CASE: Without fenceScope, canceling 64 opens keeps <= 65 keys fenced and canceling 90 prunes + falls back to clearAll.
+	{
+		const storage = memoryCacheAdapter();
+		let gate = deferred<void>();
+		let holdReads = true;
+		const fence = vi.fn<NonNullable<CacheAdapter['fence']>>((...args) => storage.fence!(...args));
+		const clearAll = vi.fn<CacheAdapter['clearAll']>(() => storage.clearAll());
+		const cache: CacheAdapter = {
+			...storage,
+			fenceScope: undefined,
+			fence,
+			clearAll,
+			async readForOpen(key, identity) {
+				if (holdReads) {
+					await gate.promise;
+				}
+				return storage.readForOpen!(key, identity);
+			}
+		};
+		const w = wire();
+		const client = app(w, { cache });
+		using _control = client.$client;
+		const canceled64: ReturnType<ReturnType<typeof client.items>['window']>[] = [];
+		for (let i = 0; i < 64; i++) {
+			canceled64.push(client.items(params).window({ limit: i + 1 }));
+		}
+		for (const win of canceled64) {
+			win.dispose();
+		}
+		holdReads = false;
+		gate.resolve();
+
+		using active = client.items(params).window({ limit: 200 });
+		await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(200);
+		const r1 = active.refresh();
+		await expect.poll(() => w.reads.length).toBe(1);
+		w.snapshot(0, { items: [row] }, 0, 'epoch-a');
+		await r1;
+		const r2 = active.refresh();
+		await expect.poll(() => w.reads.length).toBe(2);
+		w.snapshot(1, { items: [row] }, 0, 'epoch-b');
+		await r2;
+		await expect.poll(() => fence.mock.calls.length).toBe(65);
+		expect(clearAll).not.toHaveBeenCalled();
+
+		// EDGE_CASE: Canceling 90 pending opens prunes to 64 closed keys and triggers clearAll fallback (never 91 fences).
+		fence.mockClear();
+		gate = deferred<void>();
+		holdReads = true;
+		const canceled90: ReturnType<ReturnType<typeof client.items>['window']>[] = [];
+		for (let i = 0; i < 90; i++) {
+			canceled90.push(client.items(params).window({ limit: i + 300 }));
+		}
+		for (const win of canceled90) {
+			win.dispose();
+		}
+		holdReads = false;
+		gate.resolve();
+
+		const r3 = active.refresh();
+		await expect.poll(() => w.reads.length).toBe(3);
+		w.snapshot(2, { items: [row] }, 0, 'epoch-c');
+		await r3;
+		await expect.poll(() => clearAll.mock.calls.length).toBe(1);
+		expect(fence).not.toHaveBeenCalled();
+	}
+});
+
+it('recovers open windows after abdicate() aborts an in-flight permit renewal and reconnect() is called', async () => {
 	const storage = memoryCacheAdapter();
-	const fencedKeys: string[] = [];
+	const renewEntered = deferred<void>();
+	const renewGate = deferred<void>();
+	let holdRenew = false;
 	const cache: CacheAdapter = {
 		...storage,
-		fence: async (key, fenceInfo) => {
-			fencedKeys.push(key);
-			await storage.fence!(key, fenceInfo);
+		async readForOpen(key, identity) {
+			if (holdRenew) {
+				holdRenew = false;
+				renewEntered.resolve();
+				await renewGate.promise;
+			}
+			return storage.readForOpen!(key, identity);
 		}
 	};
 	const w = wire();
-	const client = app(w, { cache });
-	using _control = client.$client;
-
-	// EDGE_CASE: Open and close 80 distinct paginated queries (exceeding the 64 closed-key cap).
-	const opened = Array.from({ length: 80 }, (_, index) => client.items(params).window({ limit: index + 1 }));
-	await expect.poll(() => w.adds.length).toBe(80);
-	for (const win of opened) {
-		win.dispose();
-	}
-
-	const active = client.items(params).window({ limit: 100 });
-	await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(100);
-	const firstRead = active.refresh();
+	const bus = createMemoryMultiTabBus();
+	const client = app(w, {
+		tabId: 'leader',
+		cache,
+		multiTab: { locks: bus.locks, port: bus.createTabPort('leader') }
+	});
+	using control = client.$client;
+	await expect.poll(() => control.role()).toBe('leader');
+	using win = client.items(params).window();
+	await expect.poll(() => w.adds.length).toBe(1);
+	const init = win.refresh();
 	await expect.poll(() => w.reads.length).toBe(1);
-	w.snapshot(0, { items: [row] }, 0, 'epoch-a');
-	await firstRead;
+	w.snapshot(0, { items: [row] }, 0);
+	await init;
+	await expect.poll(() => w.adds.length).toBe(2);
+	w.result(w.adds.at(-1)!, 'resumed');
+	await expect.poll(() => win.status()).toBe('live');
 
-	const epochBump = active.refresh();
-	await expect.poll(() => w.reads.length).toBe(2);
-	w.snapshot(1, { items: [row] }, 0, 'epoch-b');
-	await epochBump;
-	const activeKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 100, null])]);
-	await expect.poll(() => fencedKeys.includes(activeKey)).toBe(true);
-	expect(fencedKeys.length).toBe(65);
+	// EDGE_CASE: Aborting an in-flight permit renewal with abdicate() must not leave windows stuck in phase 'held' after reconnect().
+	const addsBefore = w.adds.length;
+	control.abdicate();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	holdRenew = true;
+	control.reconnect();
+	await renewEntered.promise;
+	control.abdicate();
+	renewGate.resolve();
+	await new Promise((resolve) => setTimeout(resolve, 0));
 
-	// EDGE_CASE: Full scope revocation must prune all closed keys for that scope.
-	fencedKeys.length = 0;
-	w.revoke(w.adds.at(-1)!);
-	await expect.poll(() => active.status()).toBe('revoked');
-	active.dispose();
-
-	using reopened = client.items(params).window({ limit: 200 });
-	await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(200);
-	const openRead = reopened.refresh();
-	await expect.poll(() => w.reads.length).toBe(3);
-	w.snapshot(2, { items: [row] }, 0, 'epoch-c');
-	await openRead;
-
-	const secondBump = reopened.refresh();
-	await expect.poll(() => w.reads.length).toBe(4);
-	w.snapshot(3, { items: [row] }, 0, 'epoch-d');
-	await secondBump;
-	const reopenedKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 200, null])]);
-	await expect.poll(() => fencedKeys.includes(reopenedKey)).toBe(true);
-	expect(fencedKeys).toEqual([reopenedKey]);
+	control.reconnect();
+	await expect.poll(() => control.role()).toBe('leader');
+	await expect.poll(() => w.adds.length).toBeGreaterThan(addsBefore);
+	const readsBefore = w.reads.length;
+	const addsBeforeSnap = w.adds.length;
+	w.result(w.adds.at(-1)!, 'snapshot_required');
+	await expect.poll(() => w.reads.length).toBeGreaterThan(readsBefore);
+	w.snapshot(w.reads.length - 1, { items: [row] }, 1);
+	await expect.poll(() => w.adds.length).toBeGreaterThan(addsBeforeSnap);
+	w.result(w.adds.at(-1)!, 'resumed');
+	await expect.poll(() => win.status()).toBe('live');
+	expect(win.row('a')).toEqual({ id: 'a' });
 });
 
-it('reads absent rows without decoding and produces deterministic streaming cache fingerprints', async () => {
+it('reads absent rows without decoding, keeps meta zero-arg safe, exports DecodedActionError, and enforces JSON validity on cache hydration', async () => {
+	expect(new DecodedActionError({ code: 'E' }).value).toEqual({ code: 'E' });
+
 	let decodes = 0;
 	const w = wire();
 	const client = app(w, {
@@ -979,7 +1243,7 @@ it('reads absent rows without decoding and produces deterministic streaming cach
 	await expect.poll(() => w.adds.length).toBe(1);
 	const load = win.refresh();
 	await expect.poll(() => w.reads.length).toBe(1);
-	w.snapshot(0, { items: [row] }, 1);
+	w.snapshot(0, { items: [row], meta: 7 }, 1);
 	await load;
 
 	expect(win.row('missing-1')).toBeUndefined();
@@ -989,6 +1253,11 @@ it('reads absent rows without decoding and produces deterministic streaming cach
 	expect(decodes).toBe(1);
 	expect(win.row('a')).toEqual({ id: 'a' });
 	expect(decodes).toBe(1);
+
+	const secondLoad = Promise.all([win.refresh(), Promise.resolve('extra')]).then(win.meta);
+	await expect.poll(() => w.reads.length).toBe(2);
+	w.snapshot(1, { items: [row], meta: 42 }, 2);
+	expect(await secondLoad).toBe(42);
 
 	const makeRecord = (overrides: Partial<CachedWindowRecord> = {}): CachedWindowRecord => ({
 		contractVersion: definition.version,
@@ -1028,9 +1297,30 @@ it('reads absent rows without decoding and produces deterministic streaming cach
 	};
 	expect(() => recordFingerprint(corruptRecord(new Date()))).toThrow(TypeError);
 	expect(() => recordFingerprint(corruptRecord({ toJSON: () => 1 }))).toThrow(TypeError);
-	let deep: JsonValue = 0;
-	for (let i = 0; i < 135; i++) {
-		deep = [deep];
+	const getterObj = {};
+	Object.defineProperty(getterObj, 'x', { enumerable: true, get: () => 1 });
+	expect(() => recordFingerprint(corruptRecord(getterObj))).toThrow(TypeError);
+
+	let depth128: JsonValue = 0;
+	for (let i = 0; i < 128; i++) {
+		depth128 = [depth128];
 	}
-	expect(() => recordFingerprint(makeRecord({ meta: deep }))).toThrow(TypeError);
+	expect(recordFingerprint(makeRecord({ meta: depth128 }))).toEqual(expect.any(String));
+	expect(() => recordFingerprint(makeRecord({ meta: [depth128] }))).toThrow(TypeError);
+
+	// EDGE_CASE: Malformed custom cache record (containing NaN) must be rejected before hydrateFromCache.
+	const malformedRecord = makeRecord({ meta: Number.NaN });
+	const badCache: CacheAdapter = {
+		load: async () => malformedRecord,
+		saveAtomic: async () => true,
+		delete: async () => {},
+		clearAll: async () => {}
+	};
+	const wBad = wire();
+	const badClient = app(wBad, { cache: badCache });
+	using badControl = badClient.$client;
+	using badWin = badClient.items(params).window();
+	await expect.poll(() => wBad.adds.length).toBe(1);
+	expect([badWin.dataState(), badWin.row('a'), wBad.adds[0]?.at]).toEqual(['none', undefined, undefined]);
+	expect(badControl.stats().lastError).toBeDefined();
 });
