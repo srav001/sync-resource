@@ -158,12 +158,14 @@ type EventListener = (payload: JsonValue, event: EventFrame) => void;
 
 const defaultBatch = (run: () => void): void => run();
 
-const IDLE_SUB_LIFECYCLE = { phase: 'idle' } as const;
-const HELD_SUB_LIFECYCLE = { phase: 'held' } as const;
+const IDLE_SUB = { phase: 'idle' } as const;
+const HELD_SUB = { phase: 'held' } as const;
+const CACHE_SKIP: CacheAdvanceResult = { status: 'skip' };
+const OBSOLETE_CACHE = { accepted: false, reason: 'obsolete' } as const;
 
 type SubLifecycle =
-	| typeof IDLE_SUB_LIFECYCLE
-	| typeof HELD_SUB_LIFECYCLE
+	| typeof IDLE_SUB
+	| typeof HELD_SUB
 	| { readonly phase: 'released'; readonly gen: number }
 	| {
 			readonly phase: 'snapshot';
@@ -202,16 +204,31 @@ interface WindowListeners {
 	view: WindowView;
 }
 
+function isOpenSub(sub: Subscription): boolean {
+	return sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked';
+}
+
+function isTracking(
+	lifecycle: SubLifecycle
+): lifecycle is Extract<SubLifecycle, { readonly phase: 'snapshot' | 'registering' }> {
+	return lifecycle.phase === 'snapshot' || lifecycle.phase === 'registering';
+}
+
+function addListeners(target: Set<Listener>, source: Iterable<Listener> | undefined): void {
+	if (source) {
+		for (const listener of source) {
+			target.add(listener);
+		}
+	}
+}
+
 function subscribeChild<V>(
 	parent: Map<string, Map<string, V>>,
 	key: string,
 	register: (child: Map<string, V>) => () => void
 ): () => void {
-	let child = parent.get(key);
-	if (!child) {
-		child = new Map();
-		parent.set(key, child);
-	}
+	const child = parent.get(key) ?? new Map<string, V>();
+	parent.set(key, child);
 	const unsubscribe = register(child);
 	return () => {
 		unsubscribe();
@@ -308,7 +325,7 @@ export class ClientKernel {
 
 	enqueueListeners(listeners: Iterable<Listener>): void {
 		if (this.#transactionDepth > 0) {
-			this.#mergePending(listeners);
+			addListeners((this.#pendingListeners ??= new Set()), listeners);
 		} else {
 			this.#enqueueOwned(new Set(listeners));
 		}
@@ -320,17 +337,10 @@ export class ClientKernel {
 		}
 		if (this.#transactionDepth === 0) {
 			this.#flushListeners(listeners);
-		} else if (!this.#pendingListeners) {
-			this.#pendingListeners = listeners;
+		} else if (this.#pendingListeners) {
+			addListeners(this.#pendingListeners, listeners);
 		} else {
-			this.#mergePending(listeners);
-		}
-	}
-
-	#mergePending(listeners: Iterable<Listener>): void {
-		const target = (this.#pendingListeners ??= new Set());
-		for (const listener of listeners) {
-			target.add(listener);
+			this.#pendingListeners = listeners;
 		}
 	}
 
@@ -391,14 +401,14 @@ export class ClientKernel {
 			tabs: spec.tabs ?? 'all',
 			remainingCredit: this.#defaultCredit,
 			events,
-			lifecycle: IDLE_SUB_LIFECYCLE
+			lifecycle: IDLE_SUB
 		});
 		return window;
 	}
 
 	registerWindow(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (this.#session !== undefined && sub && sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub && isOpenSub(sub)) {
 			this.#send({ t: 'sub', add: [this.#manifestEntry(sub)] });
 		}
 	}
@@ -408,7 +418,7 @@ export class ClientKernel {
 		if (!sub) {
 			return;
 		}
-		if (this.#session !== undefined && sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && isOpenSub(sub)) {
 			this.#send({ t: 'sub', remove: [{ subId, gen: sub.window.gen }] });
 		}
 		this.#subscriptions.delete(subId);
@@ -426,7 +436,7 @@ export class ClientKernel {
 	manifest(): readonly SubAddSpec[] {
 		const entries: SubAddSpec[] = [];
 		for (const sub of this.#subscriptions.values()) {
-			if (sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
+			if (isOpenSub(sub)) {
 				entries.push(this.#manifestEntry(sub));
 			}
 		}
@@ -441,9 +451,8 @@ export class ClientKernel {
 		this.#session = undefined;
 		this.#requests.clear();
 		for (const sub of this.#subscriptions.values()) {
-			const { phase } = sub.lifecycle;
-			if (phase === 'snapshot' || phase === 'registering' || (invalidateSubs && phase === 'released')) {
-				sub.lifecycle = IDLE_SUB_LIFECYCLE;
+			if (isTracking(sub.lifecycle) || (invalidateSubs && sub.lifecycle.phase === 'released')) {
+				sub.lifecycle = IDLE_SUB;
 			}
 			if (invalidateSubs && sub.window.status !== 'revoked') {
 				sub.window.gen++;
@@ -500,12 +509,7 @@ export class ClientKernel {
 
 	requestRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (
-			!sub ||
-			sub.lifecycle.phase === 'held' ||
-			sub.window.status === 'revoked' ||
-			sub.window.status === 'repairing'
-		) {
+		if (!sub || !isOpenSub(sub) || sub.window.status === 'repairing') {
 			return;
 		}
 		if (this.#session !== undefined || sub.events) {
@@ -525,7 +529,7 @@ export class ClientKernel {
 			return;
 		}
 		const wasHeld = sub.lifecycle.phase === 'held';
-		sub.lifecycle = HELD_SUB_LIFECYCLE;
+		sub.lifecycle = HELD_SUB;
 		const { window } = sub;
 		if (!wasHeld && this.#session !== undefined) {
 			this.#send({ t: 'sub', remove: [{ subId, gen: window.gen }] });
@@ -552,7 +556,7 @@ export class ClientKernel {
 			return;
 		}
 		const { window } = sub;
-		sub.lifecycle = IDLE_SUB_LIFECYCLE;
+		sub.lifecycle = IDLE_SUB;
 		if (sub.events) {
 			window.status = 'loading';
 		} else {
@@ -706,7 +710,7 @@ export class ClientKernel {
 					) {
 						this.#needSnapshot(sub, entry);
 					} else {
-						sub.lifecycle = IDLE_SUB_LIFECYCLE;
+						sub.lifecycle = IDLE_SUB;
 						if (window.status !== 'live') {
 							markLive(window);
 							this.#transition(window);
@@ -775,15 +779,11 @@ export class ClientKernel {
 		fromRepair = false,
 		cutGrant?: string
 	): boolean {
-		const sub = this.#active(subId, gen);
-		return sub && !sub.events
-			? this.#applyPage(sub, snapshot, false, expectedRepairGen, cutOffered, fromRepair, cutGrant)
-			: false;
+		return this.#applyPage(subId, gen, snapshot, false, expectedRepairGen, cutOffered, fromRepair, cutGrant);
 	}
 
 	applyExtend(subId: string, gen: number, page: Snapshot): boolean {
-		const sub = this.#active(subId, gen);
-		return sub && !sub.events ? this.#applyPage(sub, page, true) : false;
+		return this.#applyPage(subId, gen, page, true);
 	}
 
 	hydrateFromCache(
@@ -794,28 +794,21 @@ export class ClientKernel {
 		| { readonly accepted: false; readonly reason: 'version_mismatch' | 'identity_mismatch' | 'obsolete' } {
 		const sub = this.#subscriptions.get(subId);
 		if (!sub || sub.events) {
-			return { accepted: false, reason: 'obsolete' };
+			return OBSOLETE_CACHE;
 		}
 		const { window } = sub;
-		const { feedName, scopeKey, queryKey } = window;
-		const mismatch = cacheIdentityMismatch(cached, {
-			feedName,
-			scopeKey,
-			queryKey,
-			contractVersion: this.contract.version,
-			principalKey: this.options.principalKey
-		});
+		const mismatch = this.#cacheMismatch(cached, window, this.options.principalKey);
 		if (mismatch) {
 			return { accepted: false, reason: mismatch };
 		}
-		if ((cached.accessGen ?? 0) < this.scopeAccessGen(scopeKey)) {
-			return { accepted: false, reason: 'obsolete' };
+		if ((cached.accessGen ?? 0) < this.scopeAccessGen(window.scopeKey)) {
+			return OBSOLETE_CACHE;
 		}
 		const items: RowRecord[] = [];
 		for (const key of cached.ids) {
 			const row = Object.hasOwn(cached.rows, key) ? cached.rows[key] : undefined;
 			if (!row) {
-				return { accepted: false, reason: 'obsolete' };
+				return OBSOLETE_CACHE;
 			}
 			items.push({ ...row, key });
 		}
@@ -831,11 +824,21 @@ export class ClientKernel {
 		}
 		const update = this.replica.hydrate(subId, window.gen, { ...cached, items, attached, at: cached.checkpoint });
 		if (!update) {
-			return { accepted: false, reason: 'obsolete' };
+			return OBSOLETE_CACHE;
 		}
 		this.#accessGens.set(window.scopeKey, cached.accessGen ?? 0);
 		this.#transition(window, update, undefined, cached.checkpoint);
 		return { accepted: true };
+	}
+
+	#cacheMismatch(cached: CachedWindowRecord, window: WindowState, principalKey?: string) {
+		return cacheIdentityMismatch(cached, {
+			contractVersion: this.contract.version,
+			principalKey,
+			feedName: window.feedName,
+			scopeKey: window.scopeKey,
+			queryKey: window.queryKey
+		});
 	}
 
 	#cacheWindow(subId: string, expected?: CacheCheckpoint, principalKey?: string) {
@@ -889,10 +892,7 @@ export class ClientKernel {
 
 	exportCacheRecord(subId: string, principalKey: string, expected?: CacheCheckpoint): CachedWindowRecord | undefined {
 		const resolved = this.#cacheWindow(subId, expected, principalKey);
-		return (
-			resolved &&
-			this.#materializeWindow(resolved.window, resolved.replica, principalKey, resolved.epoch, resolved.accessGen)
-		);
+		return resolved && this.#materializeWindow(resolved, principalKey);
 	}
 
 	advanceCachedRecord(
@@ -902,16 +902,7 @@ export class ClientKernel {
 		expected?: CacheCheckpoint
 	): CacheAdvanceResult {
 		const resolved = this.#cacheWindow(subId, expected, principalKey);
-		return resolved
-			? this.#advanceRecord(
-					resolved.window,
-					resolved.replica,
-					principalKey,
-					resolved.epoch,
-					resolved.accessGen,
-					base
-				)
-			: { status: 'skip' };
+		return resolved ? this.#advanceRecord(resolved, principalKey, base) : CACHE_SKIP;
 	}
 
 	captureCacheAdvancer(
@@ -944,28 +935,39 @@ export class ClientKernel {
 				attached.set(kind, pick(byKind, refs));
 			}
 		}
-		const snapWindow = {
-			...window,
-			ids: [...window.ids],
-			attachedRefs,
-			removedRevs: window.removedRevs && new Map(window.removedRevs)
+		const snapshot = {
+			window: {
+				...window,
+				ids: [...window.ids],
+				attachedRefs,
+				removedRevs: window.removedRevs && new Map(window.removedRevs)
+			},
+			replica: {
+				isValue: replica.isValue,
+				rows: fullCoverage ? pick(replica.rows, window.ids) : new Map(replica.rows),
+				tombstones: fullCoverage ? new Map() : new Map(replica.tombstones),
+				valueRow: replica.valueRow,
+				attached
+			},
+			epoch,
+			accessGen
 		};
-		const snapReplica = {
-			isValue: replica.isValue,
-			rows: fullCoverage ? pick(replica.rows, window.ids) : new Map(replica.rows),
-			tombstones: fullCoverage ? new Map() : new Map(replica.tombstones),
-			valueRow: replica.valueRow,
-			attached
-		};
-		return (base) => this.#advanceRecord(snapWindow, snapReplica, principalKey, epoch, accessGen, base);
+		return (base) => this.#advanceRecord(snapshot, principalKey, base);
 	}
 
 	#materializeWindow(
-		window: WindowState,
-		replica: Pick<ScopeReplica, 'isValue' | 'rows' | 'valueRow' | 'attached'>,
-		principalKey: string,
-		epoch: string,
-		accessGen: number
+		{
+			window,
+			replica,
+			epoch,
+			accessGen
+		}: {
+			readonly window: WindowState;
+			readonly replica: Pick<ScopeReplica, 'isValue' | 'rows' | 'valueRow' | 'attached'>;
+			readonly epoch: string;
+			readonly accessGen: number;
+		},
+		principalKey: string
 	): CachedWindowRecord | undefined {
 		const ids = window.isValue ? (replica.valueRow ? [VALUE_KEY] : []) : [...window.ids];
 		const rows = new Map<string, CachedRow>();
@@ -1007,41 +1009,41 @@ export class ClientKernel {
 	}
 
 	#advanceRecord(
-		window: WindowState,
-		replica: Pick<ScopeReplica, 'isValue' | 'rows' | 'tombstones' | 'valueRow' | 'attached'>,
+		resolved: {
+			readonly window: WindowState;
+			readonly replica: Pick<ScopeReplica, 'isValue' | 'rows' | 'tombstones' | 'valueRow' | 'attached'>;
+			readonly epoch: string;
+			readonly accessGen: number;
+		},
 		principalKey: string,
-		epoch: string,
-		accessGen: number,
 		base: CachedWindowRecord
 	): CacheAdvanceResult {
+		const { window, replica, epoch, accessGen } = resolved;
+		const baseAccessGen = base.accessGen ?? 0;
 		if (
-			base.contractVersion !== this.contract.version ||
-			base.principalKey !== principalKey ||
-			base.feedName !== window.feedName ||
-			base.scopeKey !== window.scopeKey ||
-			base.queryKey !== window.queryKey ||
+			this.#cacheMismatch(base, window, principalKey) ||
 			base.epoch !== epoch ||
-			(base.accessGen ?? 0) < accessGen ||
+			baseAccessGen < accessGen ||
 			window.at <= base.checkpoint ||
 			window.pageAt > base.checkpoint
 		) {
-			return { status: 'skip' };
+			return CACHE_SKIP;
 		}
 		if (window.isValue || sameWindowCoverage(window, base)) {
-			const record = this.#materializeWindow(window, replica, principalKey, epoch, accessGen);
+			const record = this.#materializeWindow(resolved, principalKey);
 			return record
 				? {
 						status: 'advanced',
 						record: {
 							...record,
-							accessGen: base.accessGen ?? 0,
+							accessGen: baseAccessGen,
 							meta: base.meta,
 							next: base.next,
 							savedAt: base.savedAt,
 							attached: window.isValue ? (base.attached ?? {}) : record.attached
 						}
 					}
-				: { status: 'skip' };
+				: CACHE_SKIP;
 		}
 		const advanced = this.replica.advanceCachedWindow(window, replica, base);
 		return advanced.status === 'advanced'
@@ -1050,7 +1052,7 @@ export class ClientKernel {
 					record: {
 						...base,
 						checkpoint: advanced.checkpoint,
-						accessGen: base.accessGen ?? 0,
+						accessGen: baseAccessGen,
 						ids: advanced.ids,
 						// oxlint-disable-next-line code-rules/no-array-copy-chains -- EDGE_CASE: Object.fromEntries keeps a "__proto__" key as an own property.
 						rows: Object.fromEntries(advanced.ids.map((key) => [key, cacheRow(advanced.rows.get(key)!)])),
@@ -1085,9 +1087,7 @@ export class ClientKernel {
 
 	#active(subId: string, gen: number): Subscription | undefined {
 		const sub = this.#subscriptions.get(subId);
-		return sub && sub.lifecycle.phase !== 'held' && sub.window.gen === gen && sub.window.status !== 'revoked'
-			? sub
-			: undefined;
+		return sub && sub.window.gen === gen && isOpenSub(sub) ? sub : undefined;
 	}
 
 	#send(frame: ClientWireFrame): void {
@@ -1125,7 +1125,7 @@ export class ClientKernel {
 	#needSnapshot(sub: Subscription, registration?: SubResultEntry): void {
 		const { window } = sub;
 		if (sub.events) {
-			sub.lifecycle = IDLE_SUB_LIFECYCLE;
+			sub.lifecycle = IDLE_SUB;
 			window.gen++;
 			window.status = 'loading';
 			this.registerWindow(window.subId);
@@ -1161,8 +1161,7 @@ export class ClientKernel {
 
 	#startRepair(sub: Subscription, confirmSession?: string, adoptRepairGen?: number, expectedEpoch?: string): void {
 		const { subId, gen, repairGen } = sub.window;
-		const previous = sub.lifecycle;
-		const tracking = previous.phase === 'snapshot' || previous.phase === 'registering' ? previous : undefined;
+		const tracking = isTracking(sub.lifecycle) ? sub.lifecycle : undefined;
 		sub.lifecycle = {
 			phase: 'snapshot',
 			repairGen,
@@ -1213,7 +1212,7 @@ export class ClientKernel {
 				continue;
 			}
 			const wasHeld = sub.lifecycle.phase === 'held';
-			sub.lifecycle = IDLE_SUB_LIFECYCLE;
+			sub.lifecycle = IDLE_SUB;
 			const error = denials?.get(window) ?? fallback;
 			if (events) {
 				window.status = 'revoked';
@@ -1257,8 +1256,8 @@ export class ClientKernel {
 		sub.remainingCredit--;
 		if (update?.needsRepair) {
 			this.#startRepair(sub);
-		} else if (update && (sub.lifecycle.phase === 'snapshot' || sub.lifecycle.phase === 'registering')) {
-			sub.lifecycle = IDLE_SUB_LIFECYCLE;
+		} else if (update && isTracking(sub.lifecycle)) {
+			sub.lifecycle = IDLE_SUB;
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
 			if (window.status !== 'repairing') {
@@ -1273,7 +1272,8 @@ export class ClientKernel {
 	}
 
 	#applyPage(
-		sub: Subscription,
+		subId: string,
+		gen: number,
 		page: Snapshot,
 		extend: boolean,
 		expectedRepairGen?: number,
@@ -1281,8 +1281,12 @@ export class ClientKernel {
 		fromRepair = false,
 		cutGrant?: string
 	): boolean {
+		const sub = this.#active(subId, gen);
+		if (!sub || sub.events) {
+			return false;
+		}
 		const { window } = sub;
-		const { subId, gen, scopeKey } = window;
+		const { scopeKey } = window;
 		const priorEpoch = this.replica.replicas.get(scopeKey)?.epoch;
 		const update = extend
 			? this.replica.applyExtend(subId, gen, page)
@@ -1301,7 +1305,7 @@ export class ClientKernel {
 				active.repairGen === window.repairGen &&
 				active.confirmSession === this.#session;
 			if (confirm) {
-				sub.lifecycle = IDLE_SUB_LIFECYCLE;
+				sub.lifecycle = IDLE_SUB;
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
 			} else {
 				// EDGE_CASE: Reset or unoffered cut unlinks the server slot; restart replay at the installed cut.
@@ -1395,9 +1399,7 @@ export class ClientKernel {
 			previous.hasMore !== next.hasMore
 		) {
 			registered.view = next;
-			for (const listener of registered.listeners) {
-				listeners.add(listener);
-			}
+			addListeners(listeners, registered.listeners);
 		}
 	}
 
@@ -1451,18 +1453,15 @@ export class ClientKernel {
 		const scopeRows = this.#rowListeners.get(scopeKey);
 		if (scopeRows) {
 			const changedRowKeys = update?.changedRowKeys;
-			for (const keys of [changedRowKeys, ledger?.affectedKeys]) {
-				if (!keys) {
-					continue;
+			if (changedRowKeys) {
+				for (const key of changedRowKeys) {
+					addListeners(listeners, scopeRows.get(key));
 				}
-				for (const key of keys) {
-					if (keys === changedRowKeys || !changedRowKeys?.has(key)) {
-						const rowListeners = scopeRows.get(key);
-						if (rowListeners) {
-							for (const listener of rowListeners) {
-								listeners.add(listener);
-							}
-						}
+			}
+			if (ledger?.affectedKeys) {
+				for (const key of ledger.affectedKeys) {
+					if (!changedRowKeys?.has(key)) {
+						addListeners(listeners, scopeRows.get(key));
 					}
 				}
 			}
@@ -1470,12 +1469,7 @@ export class ClientKernel {
 		const scopeAttached = this.#attachedListeners.get(scopeKey);
 		if (scopeAttached && update?.changedAttached.length) {
 			for (const { kind, key } of update.changedAttached) {
-				const attachedListeners = scopeAttached.get(kind)?.get(key);
-				if (attachedListeners) {
-					for (const listener of attachedListeners) {
-						listeners.add(listener);
-					}
-				}
+				addListeners(listeners, scopeAttached.get(kind)?.get(key));
 			}
 		}
 		const replica = this.replica.replicas.get(scopeKey);

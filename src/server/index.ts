@@ -65,7 +65,6 @@ import {
 	jobStatusRequestPlan,
 	MAX_ASYNC_ENCODE_CONCURRENCY,
 	pendingWriteLimiter,
-	persistCommit,
 	prepareCommit,
 	prepareReply,
 	requestError,
@@ -77,6 +76,7 @@ import {
 	snapshotRequestPlan,
 	subscriptionPlan,
 	transactionRunner,
+	unknownOutcome,
 	validateMutation,
 	wireJson
 } from './shared.ts';
@@ -429,40 +429,30 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		firstWire: Promise<JsonValue>,
 		finish: (encoded: readonly JsonValue[]) => T
 	): Promise<T> {
-		let nextIndex = startIndex + 1;
+		let next = startIndex + 1;
 		let failed = false;
 		let firstError: unknown;
-		const recordError = (cause: unknown) => {
-			if (!failed) {
-				failed = true;
-				firstError = cause;
-			}
-		};
-		async function runWorker(initial?: Promise<JsonValue>): Promise<void> {
-			if (initial !== undefined) {
-				try {
+		async function worker(initial?: Promise<JsonValue>): Promise<void> {
+			try {
+				if (initial !== undefined) {
 					encoded[startIndex] = await initial;
-				} catch (cause) {
-					recordError(cause);
-					return;
 				}
-			}
-			while (!failed && nextIndex < steps.length) {
-				const index = nextIndex++;
-				const step = steps[index]!;
-				try {
+				while (!failed && next < steps.length) {
+					const i = next++;
+					const step = steps[i]!;
 					const wire = encode(step.schema, step.value);
-					encoded[index] = wire instanceof Promise ? await wire : wire;
-				} catch (cause) {
-					recordError(cause);
-					return;
+					encoded[i] = wire instanceof Promise ? await wire : wire;
+				}
+			} catch (cause) {
+				if (!failed) {
+					failed = true;
+					firstError = cause;
 				}
 			}
 		}
-		const workerCount = Math.min(MAX_ASYNC_ENCODE_CONCURRENCY, steps.length - startIndex);
-		const workers: Promise<void>[] = [runWorker(firstWire)];
-		for (let w = 1; w < workerCount && !failed && nextIndex < steps.length; w++) {
-			workers.push(runWorker());
+		const workers: Promise<void>[] = [worker(firstWire)];
+		while (workers.length < MAX_ASYNC_ENCODE_CONCURRENCY && !failed && next < steps.length) {
+			workers.push(worker());
 		}
 		await Promise.all(workers);
 		if (failed) {
@@ -627,16 +617,14 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				});
 				committed = true;
 				changes.close();
-				const planned = encodeBatch(encodeMutation(changes, spec, value));
-				const { output, jobId, ops, events } = planned instanceof Promise ? await planned : planned;
-				return persistCommit(mutations, prep.key, frame, principal, sourceScope, ops, events, output, jobId);
+				const planned = encodeBatch(
+					encodeMutation(mutations, prep.key, frame, principal, sourceScope, changes, spec, value)
+				);
+				return planned instanceof Promise ? await planned : planned;
 			} catch (cause) {
 				changes.close();
 				const response = committed
-					? requestError(
-							reqId,
-							syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause })
-						)
+					? unknownOutcome(reqId, cause)
 					: actionRejectedResponse(reqId, true, cause, await encodeActionError(cause));
 				if (transaction) {
 					// EDGE_CASE: A failed action must roll back domain writes as well as the journal reservation.

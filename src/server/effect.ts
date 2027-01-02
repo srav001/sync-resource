@@ -85,7 +85,6 @@ import {
 	jobStatusRequestPlan,
 	MAX_ASYNC_ENCODE_CONCURRENCY,
 	pendingWriteLimiter,
-	persistCommit,
 	prepareCommit,
 	prepareReply,
 	requestError,
@@ -97,6 +96,7 @@ import {
 	snapshotRequestPlan,
 	subscriptionPlan,
 	transactionRunner,
+	unknownOutcome,
 	validateMutation,
 	wireJson
 } from './shared.ts';
@@ -136,13 +136,17 @@ export const effectCodecAdapter: CodecAdapter = {
 	}
 };
 
+function isEffectSchema(adapter: CodecAdapter, schema: unknown): schema is Schema.Top {
+	return adapter === effectCodecAdapter && Schema.isSchema(schema);
+}
+
 function decodeSchema(
 	adapter: CodecAdapter,
 	resolve: ReturnType<typeof createCodecCache>,
 	schema: AnyActionSpec['input'],
 	wire: JsonValue
 ): Effect.Effect<unknown, SyncError> {
-	return adapter === effectCodecAdapter && Schema.isSchema(schema)
+	return isEffectSchema(adapter, schema)
 		? Effect.mapError(effectJsonCodec(schema).decode(wire), codecError)
 		: runCodec(() => resolve(schema).decode(wire));
 }
@@ -153,15 +157,10 @@ export function decodeWithEffect<S>(
 	adapter: CodecAdapter = effectCodecAdapter
 ): Effect.Effect<Val<S>, SyncError> {
 	return Effect.suspend(() => {
-		const decoded = decodeSchema(
-			adapter,
-			cachedCodec(adapter),
-			// SAFETY: Contract schemas and custom adapters pass object-backed schemas to cachedCodec.
-			schema as AnyActionSpec['input'],
-			wire
-		);
-		// SAFETY: Decoded using schema S's codec, so the result has type Val<S>.
-		return Effect.map(decoded, (value) => value as Val<S>);
+		// SAFETY: Contract schemas and custom adapters pass object-backed schemas to cachedCodec.
+		const runtimeSchema = schema as AnyActionSpec['input'];
+		// SAFETY: decodeSchema decodes wire using schema S's codec, so its success value has type Val<S>.
+		return decodeSchema(adapter, cachedCodec(adapter), runtimeSchema, wire) as Effect.Effect<Val<S>, SyncError>;
 	});
 }
 
@@ -171,7 +170,7 @@ function encodeSchema<T>(
 	schema: AnyActionSpec['input'],
 	value: T
 ): Effect.Effect<JsonValue, SyncError> {
-	return adapter === effectCodecAdapter && Schema.isSchema(schema)
+	return isEffectSchema(adapter, schema)
 		? Effect.mapError(effectJsonCodec(schema).encode(value), codecError)
 		: Effect.flatMap(
 				runCodec(() => resolve(schema).encode(value)),
@@ -420,10 +419,10 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 	const encode = <T>(schema: AnyActionSpec['input'], value: T) => encodeSchema(adapter, codec, schema, value);
 
 	const encodePlan = Effect.fnUntraced(function* <T>(plan: EncodePlan<T>) {
-		const advance = (wire?: JsonValue) => syncStep(() => (wire === undefined ? plan.next() : plan.next(wire)));
-		let step = yield* advance();
+		let step = yield* syncStep(() => plan.next());
 		while (!step.done) {
-			step = yield* advance(yield* encode(step.value.schema, step.value.value));
+			const wire = yield* encode(step.value.schema, step.value.value);
+			step = yield* syncStep(() => plan.next(wire));
 		}
 		return step.value;
 	});
@@ -435,7 +434,7 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 				const { schema, value } = steps[i]!;
 				let firstAsync: Effect.Effect<JsonValue, SyncError> | undefined;
 				try {
-					if (adapter === effectCodecAdapter && Schema.isSchema(schema)) {
+					if (isEffectSchema(adapter, schema)) {
 						const fiber = Effect.runFork(effectJsonCodec(schema).encode(value));
 						const polled = fiber.pollUnsafe();
 						if (polled) {
@@ -644,20 +643,14 @@ function createEffectServer<Feeds extends Record<string, AnyFeed>, R>(
 					if ('error' in committed) {
 						return { response: committed };
 					}
-					const { output, jobId, ops, events } = yield* encodeBatch(
-						encodeMutation(changes, spec, committed.value)
+					return yield* encodeBatch(
+						encodeMutation(mutations, key, frame, principal, sourceScope, changes, spec, committed.value)
 					);
-					return persistCommit(mutations, key, frame, principal, sourceScope, ops, events, output, jobId);
 				}),
 				(cause) =>
 					Effect.sync(() => {
 						changes.close();
-						return {
-							response: requestError(
-								reqId,
-								syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause })
-							)
-						};
+						return { response: unknownOutcome(reqId, cause) };
 					})
 			);
 			if (!result.response.ok) {
@@ -853,11 +846,15 @@ export function serveEffect<
 	options: ServeEffectOptions<NoInfer<Feeds>, RAuth>
 ): Effect.Effect<EffectSyncServer<Feeds>, never, RAuth | EffectReq<Impl>> {
 	type Requirements = RAuth | EffectReq<Impl>;
-	return Effect.map(Effect.context<Requirements>(), (context) => {
-		// SAFETY: Lookup keeps each handler paired with the schemas from its own contract entry.
-		const handlers = impl as Readonly<Record<string, RuntimeFeed<unknown, Requirements>>>;
-		return createEffectServer(contract, handlers, options, Context.omit(Scope.Scope, Tracer.ParentSpan)(context));
-	});
+	return Effect.map(Effect.context<Requirements>(), (context) =>
+		createEffectServer(
+			contract,
+			// SAFETY: Lookup keeps each handler paired with the schemas from its own contract entry.
+			impl as Readonly<Record<string, RuntimeFeed<unknown, Requirements>>>,
+			options,
+			Context.omit(Scope.Scope, Tracer.ParentSpan)(context)
+		)
+	);
 }
 
 export function serveEffectScoped<
