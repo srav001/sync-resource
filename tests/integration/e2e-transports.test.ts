@@ -2669,28 +2669,22 @@ describe('client transport and follower relay regressions', () => {
 	it('httpSseTransport sendControl classifies 502 HTML proxy errors as Transport SyncError instead of SyntaxError', async () => {
 		const db = database();
 		using server = db.server();
-		let failControl = false;
-		let returnHtmlOk = false;
+		let mode: 'pass' | 'gateway502' | 'html200' = 'pass';
 		const transport = httpSseTransport(base, {
 			fetch(input, init) {
 				const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-				if (url.includes('/control?')) {
-					if (failControl) {
-						return Promise.resolve(
-							new Response('<html><body>502 Bad Gateway</body></html>', {
-								status: 502,
-								headers: { 'content-type': 'text/html' }
-							})
-						);
-					}
-					if (returnHtmlOk) {
-						return Promise.resolve(
-							new Response('<html>unexpected</html>', {
-								status: 200,
-								headers: { 'content-type': 'text/html' }
-							})
-						);
-					}
+				if (url.includes('/control?') && mode !== 'pass') {
+					return Promise.resolve(
+						mode === 'gateway502'
+							? new Response('<html><body>502 Bad Gateway</body></html>', {
+									status: 502,
+									headers: { 'content-type': 'text/html' }
+								})
+							: new Response('<html>unexpected</html>', {
+									status: 200,
+									headers: { 'content-type': 'text/html' }
+								})
+					);
 				}
 				return server.fetch(new Request(input, init));
 			}
@@ -2718,13 +2712,12 @@ describe('client transport and follower relay regressions', () => {
 		);
 		try {
 			await expect.poll(() => welcomed).toBe(true);
-			failControl = true;
+			mode = 'gateway502';
 			await expect(connection.sendControl([{ t: 'ping', ts: 1 }])).rejects.toMatchObject({
 				_tag: 'Transport',
 				message: 'Sync control request failed (HTTP 502).'
 			});
-			failControl = false;
-			returnHtmlOk = true;
+			mode = 'html200';
 			await expect(connection.sendControl([{ t: 'ping', ts: 2 }])).rejects.toMatchObject({
 				_tag: 'Transport',
 				message: 'Sync control request failed (HTTP 200).'
@@ -2735,23 +2728,71 @@ describe('client transport and follower relay regressions', () => {
 	});
 
 	it('follower relayed WebSocket snapshots preserve full rows, metadata, and attached records', async () => {
-		const db = database([row('a', 'Alpha'), row('b', 'Beta')]);
-		using server = db.server();
+		const metaNotes = collection('notes', {
+			params: paramsSchema,
+			item: note,
+			key: (item) => item.id,
+			sort: (item) => [item.id],
+			meta: Schema.Struct({ total: Schema.Number }),
+			attached: { head }
+		});
+		const metaContract = contract({ notes: metaNotes }, { version: 'v1-meta' });
+		const log = txLog();
+		const initial = [row('a', 'Alpha'), row('b', 'Beta')];
+		using server = serve(
+			metaContract,
+			{
+				notes: {
+					check: () => {},
+					snapshot: () => ({
+						at: log.head(principal.tenantId),
+						epoch: log.epoch,
+						items: initial,
+						meta: { total: initial.length },
+						attached: { head: initial.map((item) => row('head-' + item.id, item.title)) },
+						next: 'end',
+						range: {}
+					})
+				}
+			},
+			{ log, authenticate: () => principal, codecs: effectCodecAdapter }
+		);
 		const wire = network('ws', server);
-		using group = tabs(wire);
-		await expect.poll(() => group.apps.some((app) => app.$client.role() === 'leader')).toBe(true);
-		const leader = group.apps.find((app) => app.$client.role() === 'leader')!;
-		const follower = group.apps.find((app) => app.$client.role() === 'follower')!;
-		await expect.poll(() => leader.$client.isConnected() && follower.$client.isConnected()).toBe(true);
+		const bus = createMemoryMultiTabBus();
+		const apps = ['tab-a', 'tab-b'].map((tabId) =>
+			connect(metaContract, {
+				tabId,
+				transport: wire.transport(),
+				codecs: effectClientCodecAdapter,
+				multiTab: { port: bus.createTabPort(tabId), locks: bus.locks }
+			})
+		);
+		try {
+			await expect.poll(() => apps.some((app) => app.$client.role() === 'leader')).toBe(true);
+			const leader = apps.find((app) => app.$client.role() === 'leader')!;
+			const follower = apps.find((app) => app.$client.role() === 'follower')!;
+			await expect.poll(() => leader.$client.isConnected() && follower.$client.isConnected()).toBe(true);
 
-		using leaderWin = leader.notes(params).window();
-		using followerWin = follower.notes(params).window();
-		await expect.poll(() => [leaderWin.status(), followerWin.status()]).toEqual(['live', 'live']);
-		expect(followerWin.ids()).toEqual(leaderWin.ids());
-		expect(followerWin.row('a')).toEqual({ id: 'a', title: 'Alpha' });
-		expect(followerWin.row('b')).toEqual({ id: 'b', title: 'Beta' });
-		expect(followerWin.attached('head', 'head-a')).toEqual({ id: 'head-a', title: 'Alpha' });
-		expect(followerWin.row('missing')).toBeUndefined();
-		expect(followerWin.attached('head', 'missing')).toBeUndefined();
+			using leaderWin = leader.notes(params).window();
+			using followerWin = follower.notes(params).window();
+			await expect.poll(() => [leaderWin.status(), followerWin.status()]).toEqual(['live', 'live']);
+			expect(followerWin.ids()).toEqual(leaderWin.ids());
+			expect(followerWin.row('a')).toEqual({ id: 'a', title: 'Alpha' });
+			expect(followerWin.row('b')).toEqual({ id: 'b', title: 'Beta' });
+			expect(followerWin.meta()).toEqual({ total: 2 });
+			expect(followerWin.meta()).toEqual(leaderWin.meta());
+			expect(await Promise.all([followerWin.refresh(), Promise.resolve('extra')]).then(followerWin.meta)).toEqual(
+				{
+					total: 2
+				}
+			);
+			expect(followerWin.attached('head', 'head-a')).toEqual({ id: 'head-a', title: 'Alpha' });
+			expect(followerWin.row('missing')).toBeUndefined();
+			expect(followerWin.attached('head', 'missing')).toBeUndefined();
+		} finally {
+			for (const app of apps) {
+				app.$client.dispose();
+			}
+		}
 	});
 });

@@ -1,5 +1,4 @@
-import type { AnyLensContract } from '../contract/index.ts';
-import type { AnyFeed } from '../contract/index.ts';
+import type { AnyFeed, AnyLensContract } from '../contract/index.ts';
 import { projectPickRow } from '../core/ledger.ts';
 import type { PendingMutation } from '../core/ledger.ts';
 import type { ScopeReplica, WindowState } from '../core/replica.ts';

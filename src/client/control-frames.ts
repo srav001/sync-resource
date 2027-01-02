@@ -10,9 +10,14 @@ const ENVELOPE_BYTES: Readonly<Record<CompoundKind, number>> = {
 	subRemove: byteLengthUtf8(encodeWireFrame({ t: 'sub', remove: [] }))
 };
 
-export interface ControlBudgetCallbacks {
+interface ControlBudgetCallbacks {
 	readonly onOversizedSub: (spec: SubAddSpec) => void;
 	readonly onOversizedFrame: (frame: ClientWireFrame) => void;
+}
+
+function stripSubAdd(item: SubAddSpec): SubAddSpec {
+	const { at: _at, epoch: _epoch, attachedRefs: _attachedRefs, cutGrant: _cutGrant, ...bare } = item;
+	return bare;
 }
 
 type ActiveBatch =
@@ -60,10 +65,17 @@ export function chunkControlFrames(
 			if (byteLengthUtf8(encodeWireFrame(frame)) <= maxFrameBytes) {
 				return [frames];
 			}
-			if (frame.t !== 'sub' || !frame.add) {
-				callbacks.onOversizedFrame(frame);
+			if (frame.t === 'sub' && frame.add) {
+				const rawItem = frame.add[0]!;
+				const stripped: ClientWireFrame = { t: 'sub', add: [stripSubAdd(rawItem)] };
+				if (byteLengthUtf8(encodeWireFrame(stripped)) <= maxFrameBytes) {
+					return [[stripped]];
+				}
+				callbacks.onOversizedSub(rawItem);
 				return [];
 			}
+			callbacks.onOversizedFrame(frame);
+			return [];
 		}
 	}
 
@@ -122,8 +134,7 @@ export function chunkControlFrames(
 			let item = rawItem;
 			let itemBytes = byteLengthUtf8(JSON.stringify(item));
 			if (envelope + itemBytes > maxFrameBytes) {
-				const { at: _at, epoch: _epoch, attachedRefs: _attachedRefs, cutGrant: _cutGrant, ...bare } = item;
-				item = bare;
+				item = stripSubAdd(item);
 				itemBytes = byteLengthUtf8(JSON.stringify(item));
 				if (envelope + itemBytes > maxFrameBytes) {
 					callbacks.onOversizedSub(rawItem);

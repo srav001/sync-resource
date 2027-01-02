@@ -19,12 +19,12 @@ import type { LeaderRole, LockAdapter } from '../core/leader.ts';
 import type { WindowDataState, WindowStatus } from '../core/replica.ts';
 import type { EventFrame, JsonValue, Port, SyncError } from '../shared/index.ts';
 import type { CacheAdapter } from './cache.ts';
-import { connectClient, setHandleBatch, trustedTransport } from './client-connect.ts';
+import { connectClient, DecodedActionError, setHandleBatch, trustedTransport } from './client-connect.ts';
 import { httpSseTransport as createHttpSseTransport, wsTransport as createWsTransport } from './transports.ts';
 import type { HttpSseOptions, SyncTransport, WsOptions } from './transports.ts';
 
 export { memoryCacheAdapter, transactionalCacheAdapter } from './cache.ts';
-export { setHandleBatch };
+export { DecodedActionError, setHandleBatch };
 export { createBroadcastChannelPort, createMemoryMultiTabBus, createWebLockAdapter } from './transports.ts';
 export type {
 	ClientWebSocketLike,
@@ -38,7 +38,9 @@ export type {
 export type {
 	CacheAdapter,
 	CacheEntry,
+	CacheFence,
 	CacheFreshnessTouch,
+	CacheIdentity,
 	CachePermit,
 	CacheStore,
 	CacheTransaction,
@@ -82,7 +84,7 @@ export interface LensWindowHandle<Item> extends EventsHandle {
 
 export interface WindowHandle<Item, Meta, Att extends Attached> extends LensWindowHandle<Item> {
 	attached<Kind extends keyof Att>(kind: Kind, id: string): Val<Att[Kind]['item']> | undefined;
-	meta(): Meta | undefined;
+	meta(this: void): Meta | undefined;
 	subscribeAttached(kind: string, id: string, listener: Listener): () => void;
 }
 

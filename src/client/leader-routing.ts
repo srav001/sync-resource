@@ -2,10 +2,7 @@ import type { AnyFeed } from '../contract/index.ts';
 import type { LeaderRole, ServerLineRoute, TransportLeader } from '../core/leader.ts';
 import { stableJson } from '../shared/index.ts';
 import type { JsonValue, ReqFrame, ServerWireFrame, SubAddSpec, SubFrame } from '../shared/index.ts';
-
-export function scopeKeyFor(feedName: string, params: JsonValue): string {
-	return `${feedName}\0${stableJson(params)}`;
-}
+import * as StableJson from '../shared/stableJson.ts';
 
 export function queryKeyFor(
 	query: JsonValue | undefined,
@@ -19,14 +16,9 @@ export function cacheKeyFor(principal: string, scopeKey: string, queryKey: strin
 	return stableJson([principal, scopeKey, queryKey]);
 }
 
-export function tabOf(subId: string): string {
-	const separator = subId.indexOf('.');
-	return separator < 0 ? subId : subId.slice(0, separator);
-}
-
-export function hasTab(members: ReadonlySet<string>, tab: string): boolean {
+function hasTab(members: ReadonlySet<string>, tab: string): boolean {
 	for (const subId of members) {
-		if (tabOf(subId) === tab) {
+		if (StableJson.tabPrefix(subId) === tab) {
 			return true;
 		}
 	}
@@ -49,10 +41,10 @@ interface TrackedSubscription {
 	live: boolean;
 }
 
-export interface LeaderRoutingDeps {
+interface LeaderRoutingDeps {
 	readonly tabId: string;
 	readonly principal: string;
-	readonly leader?: TransportLeader;
+	readonly leader: TransportLeader;
 	readonly feedKind: (feedName: string) => AnyFeed['_kind'] | undefined;
 	readonly role: () => LeaderRole;
 	readonly localKeyFreshness: (key: string) => number;
@@ -104,9 +96,6 @@ export class LeaderRouting {
 
 	isCacheOwner(key: string): boolean {
 		const role = this.#deps.role();
-		if (role === 'standalone') {
-			return true;
-		}
 		if (role === 'leader') {
 			const published = this.#publishedOwners.get(key);
 			return published === undefined || published === this.#deps.tabId;
@@ -117,23 +106,23 @@ export class LeaderRouting {
 	trackRequest(frame: ReqFrame): void {
 		if (frame.op === 'cancel') {
 			this.#relayedReads.delete(frame.targetReqId);
-		} else if (frame.op !== 'action' && tabOf(frame.reqId) !== this.#deps.tabId) {
+		} else if (frame.op !== 'action' && StableJson.tabPrefix(frame.reqId) !== this.#deps.tabId) {
 			this.#relayedReads.add(frame.reqId);
 		}
 	}
 
 	trackSubFrame(frame: SubFrame): void {
-		const affected: string[] = [];
+		const affected = new Set<string>();
 		for (const { subId, gen } of frame.remove ?? []) {
 			const removed = this.untrackSub(subId, gen);
 			if (removed) {
-				affected.push(removed);
+				affected.add(removed);
 			}
 		}
 		for (const spec of frame.add ?? []) {
 			this.#trackSub(spec, affected);
 		}
-		if (affected.length) {
+		if (affected.size) {
 			this.syncCacheOwners(affected);
 		}
 	}
@@ -155,8 +144,8 @@ export class LeaderRouting {
 	}
 
 	claimPreferredOwner(key: string, tab: string, savedAt: number): void {
-		const leader = this.#deps.leader;
-		if (!leader || this.#deps.role() !== 'leader' || !leader.isCacheTab(tab)) {
+		const { leader } = this.#deps;
+		if (this.#deps.role() !== 'leader' || !leader.isCacheTab(tab)) {
 			return;
 		}
 		const members = this.#keyMembers.get(key);
@@ -167,65 +156,64 @@ export class LeaderRouting {
 		const floor = tab === this.#deps.tabId ? current : Math.max(current, this.#deps.localKeyFreshness(key));
 		if (savedAt >= floor) {
 			this.#preferredOwners.set(key, { tab, savedAt });
-			this.syncCacheOwners([key]);
+			this.#syncKeyOwner(key);
+		}
+	}
+
+	syncTabOwners(tab: string): void {
+		for (const [key, members] of this.#keyMembers) {
+			if (hasTab(members, tab)) {
+				this.#syncKeyOwner(key, tab);
+			}
 		}
 	}
 
 	syncCacheOwners(keys: Iterable<string>, rejoinedTab?: string): void {
-		const leader = this.#deps.leader;
-		if (!leader) {
-			return;
-		}
-		for (const key of new Set(keys)) {
-			const members = this.#keyMembers.get(key);
-			const preferred = this.#preferredOwners.get(key);
-			let nextOwner: string | undefined;
-			if (preferred && leader.isCacheTab(preferred.tab) && members && hasTab(members, preferred.tab)) {
-				nextOwner = preferred.tab;
-			}
-			if (nextOwner === undefined) {
-				if (preferred) {
-					this.#preferredOwners.delete(key);
-				}
-				for (const subId of members ?? []) {
-					const tab = tabOf(subId);
-					if (!leader.isCacheTab(tab)) {
-						continue;
-					}
-					if (tab === this.#deps.tabId) {
-						nextOwner = this.#deps.tabId;
-						break;
-					}
-					if (nextOwner === undefined || tab < nextOwner) {
-						nextOwner = tab;
-					}
-				}
-			}
-			const changed = this.#publishedOwners.get(key) !== nextOwner;
-			if (changed) {
-				if (nextOwner === undefined) {
-					this.#publishedOwners.delete(key);
-				} else {
-					this.#publishedOwners.set(key, nextOwner);
-				}
-			}
-			if (changed || (rejoinedTab !== undefined && nextOwner === rejoinedTab)) {
-				leader.publishCacheOwner(key, nextOwner);
-			}
-			if (changed) {
-				this.#deps.onOwnedChange(key, nextOwner === this.#deps.tabId);
-			}
+		for (const key of keys) {
+			this.#syncKeyOwner(key, rejoinedTab);
 		}
 	}
 
-	keysForTab(tab: string): string[] {
-		const affected: string[] = [];
-		for (const [key, members] of this.#keyMembers) {
-			if (hasTab(members, tab)) {
-				affected.push(key);
+	#syncKeyOwner(key: string, rejoinedTab?: string): void {
+		const { leader } = this.#deps;
+		const members = this.#keyMembers.get(key);
+		const preferred = this.#preferredOwners.get(key);
+		let nextOwner: string | undefined;
+		if (preferred && leader.isCacheTab(preferred.tab) && members && hasTab(members, preferred.tab)) {
+			nextOwner = preferred.tab;
+		}
+		if (nextOwner === undefined) {
+			if (preferred) {
+				this.#preferredOwners.delete(key);
+			}
+			for (const subId of members ?? []) {
+				const tab = StableJson.tabPrefix(subId);
+				if (!leader.isCacheTab(tab)) {
+					continue;
+				}
+				if (tab === this.#deps.tabId) {
+					nextOwner = this.#deps.tabId;
+					break;
+				}
+				if (nextOwner === undefined || tab < nextOwner) {
+					nextOwner = tab;
+				}
 			}
 		}
-		return affected;
+		const changed = this.#publishedOwners.get(key) !== nextOwner;
+		if (changed) {
+			if (nextOwner === undefined) {
+				this.#publishedOwners.delete(key);
+			} else {
+				this.#publishedOwners.set(key, nextOwner);
+			}
+		}
+		if (changed || (rejoinedTab !== undefined && nextOwner === rejoinedTab)) {
+			leader.publishCacheOwner(key, nextOwner);
+		}
+		if (changed) {
+			this.#deps.onOwnedChange(key, nextOwner === this.#deps.tabId);
+		}
 	}
 
 	closeTabTargets(tab: string): {
@@ -234,13 +222,13 @@ export class LeaderRouting {
 	} {
 		const remove: { readonly subId: string; readonly gen: number }[] = [];
 		for (const { spec } of this.#subscriptions.values()) {
-			if (tabOf(spec.subId) === tab) {
+			if (StableJson.tabPrefix(spec.subId) === tab) {
 				remove.push({ subId: spec.subId, gen: spec.gen });
 			}
 		}
 		const cancelReqIds: string[] = [];
 		for (const id of this.#relayedReads) {
-			if (tabOf(id) === tab) {
+			if (StableJson.tabPrefix(id) === tab) {
 				cancelReqIds.push(id);
 			}
 		}
@@ -267,24 +255,24 @@ export class LeaderRouting {
 			}
 			const affected = this.untrackSub(frame.subId, frame.gen);
 			if (affected) {
-				this.syncCacheOwners([affected]);
+				this.#syncKeyOwner(affected);
 			}
-			return { tabs: [tabOf(frame.subId)] };
+			return { tabs: [StableJson.tabPrefix(frame.subId)] };
 		}
 		if (frame.t === 'res') {
 			if (!frame.ok || frame.done !== false) {
 				this.#relayedReads.delete(frame.reqId);
 			}
-			return { tabs: [tabOf(frame.reqId)] };
+			return { tabs: [StableJson.tabPrefix(frame.reqId)] };
 		}
 		if (frame.t === 'event') {
-			const tab = tabOf(frame.subId);
+			const tab = StableJson.tabPrefix(frame.subId);
 			const source = this.#subscriptions.get(frame.subId);
 			const eligible = new Set([tab]);
 			if (source) {
 				for (const entry of this.#subscriptions.values()) {
 					if (entry.live && entry.spec.feed === source.spec.feed && entry.scopeKey === source.scopeKey) {
-						eligible.add(tabOf(entry.spec.subId));
+						eligible.add(StableJson.tabPrefix(entry.spec.subId));
 					}
 				}
 			}
@@ -293,12 +281,12 @@ export class LeaderRouting {
 		return undefined;
 	}
 
-	#trackSub(spec: SubAddSpec, affected: string[]): void {
+	#trackSub(spec: SubAddSpec, affected: Set<string>): void {
 		const prior = this.untrackSub(spec.subId);
 		if (prior) {
-			affected.push(prior);
+			affected.add(prior);
 		}
-		const scopeKey = scopeKeyFor(spec.feed, spec.params);
+		const scopeKey = StableJson.makeScopeKey(spec.feed, spec.params);
 		const kind = this.#deps.feedKind(spec.feed);
 		const cacheKey =
 			kind && kind !== 'events'
@@ -311,7 +299,7 @@ export class LeaderRouting {
 		this.#subscriptions.set(spec.subId, { spec, scopeKey, cacheKey, live: false });
 		if (cacheKey) {
 			setFor(this.#keyMembers, cacheKey).add(spec.subId);
-			affected.push(cacheKey);
+			affected.add(cacheKey);
 		}
 	}
 }

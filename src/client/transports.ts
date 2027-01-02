@@ -26,6 +26,7 @@ import type {
 	SnapshotReqFrame,
 	WelcomeFrame
 } from '../shared/index.ts';
+import { setJsonProp } from '../shared/stableJson.ts';
 import { settled } from './cache.ts';
 
 export { createWebLockAdapter } from '../core/leader.ts';
@@ -114,6 +115,10 @@ async function boundedBody(response: Response, maxBytes: number, signal?: AbortS
 		signal?.removeEventListener('abort', cancel);
 		reader.releaseLock();
 	}
+}
+
+function httpControlError(status: number) {
+	return syncError('Transport', `Sync control request failed (HTTP ${status}).`);
 }
 
 function httpStatusError(status: number, raw: string) {
@@ -320,17 +325,17 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 						const result = await request(`control?${params}`, post(frames, controller.signal));
 						if (!result.ok) {
 							result.body?.cancel().catch(() => {});
-							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
+							throw httpControlError(result.status);
 						}
 						const raw = await boundedBody(result, maxBytes, controller.signal);
 						let body: unknown;
 						try {
 							body = JSON.parse(raw);
 						} catch {
-							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
+							throw httpControlError(result.status);
 						}
 						if (!isJsonObject(body) || body.ok !== true || !Array.isArray(body.frames)) {
-							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
+							throw httpControlError(result.status);
 						}
 						return body.frames.map((frame: JsonValue) => decodeFrame(JSON.stringify(frame)));
 					};
@@ -429,17 +434,7 @@ class ResponseChunks {
 		this.#epoch = frame.epoch;
 		for (const key in frame.data) {
 			if (key !== 'items' && Object.hasOwn(frame.data, key)) {
-				const value = frame.data[key]!;
-				if (key === '__proto__') {
-					Object.defineProperty(this.#data, key, {
-						value,
-						enumerable: true,
-						writable: true,
-						configurable: true
-					});
-				} else {
-					this.#data[key] = value;
-				}
+				setJsonProp(this.#data, key, frame.data[key]!);
 			}
 		}
 		for (const item of frame.data.items) {
