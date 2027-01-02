@@ -1,6 +1,7 @@
 import { isJsonObject, syncError } from '../shared/index.ts';
 import type { JsonValue } from '../shared/index.ts';
 import { canonicalJson } from '../shared/stableJson.ts';
+import type { AnyActionSpec } from './define.ts';
 
 export interface StandardSchemaIssue {
 	readonly message: string;
@@ -166,3 +167,18 @@ export const standardCodecAdapter: CodecAdapter = {
 		);
 	}
 };
+
+export function createCodecCache(
+	adapter: CodecAdapter
+): (schema: AnyActionSpec['input']) => RuntimeCodec<JsonValue, unknown> {
+	const cache = new WeakMap<object, RuntimeCodec<JsonValue, unknown>>();
+	return (schema) => {
+		let codec = cache.get(schema);
+		if (!codec) {
+			// SAFETY: Contract lookups pair every erased value with its own codec.
+			codec = adapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
+			cache.set(schema, codec);
+		}
+		return codec;
+	};
+}

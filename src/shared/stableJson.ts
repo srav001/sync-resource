@@ -191,3 +191,21 @@ export function appendedUtf8Bytes(previous: string, suffix: string): number {
 		(formsSurrogatePair(previous.charCodeAt(previous.length - 1), suffix.charCodeAt(0)) ? 2 : 0)
 	);
 }
+
+export function setJsonProp(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
+	// EDGE_CASE: Keep a "__proto__" key as an own property.
+	if (key === '__proto__') {
+		Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+	} else {
+		target[key] = value;
+	}
+}
+
+export function makeScopeKey(feedName: string, params: JsonValue): string {
+	return `${feedName}\0${stableJson(params)}`;
+}
+
+export function tabPrefix(id: string): string {
+	const separator = id.indexOf('.');
+	return separator < 0 ? id : id.slice(0, separator);
+}
