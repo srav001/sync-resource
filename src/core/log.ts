@@ -233,12 +233,26 @@ class BoundedRecords<T extends MutationReceiptRecord | DurableJobRecord> {
 	readonly entries = new Map<string, StoredRecord<T>>();
 	#bytes = 0;
 
+	get bytes(): number {
+		return this.#bytes;
+	}
+
+	measure(key: string, value: T, reserve = 0): number {
+		return reserve + 64 + key.length * 2 + byteLengthUtf8(JSON.stringify(value)) * 2;
+	}
+
 	put(key: string, value: T, maxCount: number, reserve = 0): boolean {
+		if (!this.entries.has(key) && this.entries.size >= maxCount) {
+			return false;
+		}
+		return this.putMeasured(key, value, this.measure(key, value, reserve), maxCount);
+	}
+
+	putMeasured(key: string, value: T, bytes: number, maxCount: number): boolean {
 		const previous = this.entries.get(key);
 		if (!previous && this.entries.size >= maxCount) {
 			return false;
 		}
-		const bytes = reserve + 64 + key.length * 2 + byteLengthUtf8(JSON.stringify(value)) * 2;
 		const total = this.#bytes + bytes - (previous?.bytes ?? 0);
 		if (total > MAX_RECORD_BYTES) {
 			return false;
@@ -362,8 +376,9 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 	const head = (tenantId: string) => tenants.get(tenantId)?.head ?? reclaimedHead(tenantId);
 	const receipts = new BoundedRecords<MutationReceiptRecord>();
 	const receiptsByNamespace = new Map<string, Set<string>>();
-	const completed = new Map<string, { namespace: string; at: number }>();
+	const completed = new Map<string, { namespace: string; at: number; bytes: number }>();
 	const retired = new Set<string>();
+	let completedBytes = 0;
 	let namesClosed = false;
 	let retiredBytes = 0;
 	let entryCount = 0;
@@ -375,13 +390,47 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 		return namesClosed || retired.has(namespaceKey(tenantId, clientNamespace));
 	}
 
+	function markCompleted(id: string, namespace: string): void {
+		const bytes = receipts.entries.get(id)!.bytes;
+		const previous = completed.get(id);
+		if (previous) {
+			completedBytes -= previous.bytes;
+		}
+		completed.set(id, { namespace, at: clock, bytes });
+		completedBytes += bytes;
+	}
+
 	function dropReceipt(id: string, namespace: string): void {
 		receipts.delete(id);
-		completed.delete(id);
+		const done = completed.get(id);
+		if (done) {
+			completedBytes -= done.bytes;
+			completed.delete(id);
+		}
 		const ids = receiptsByNamespace.get(namespace);
 		if (ids?.delete(id) && !ids.size) {
 			receiptsByNamespace.delete(namespace);
 		}
+	}
+
+	function admitReceipt(id: string, value: MutationReceiptRecord, reserve = 0): boolean {
+		const previous = receipts.entries.get(id);
+		if (!previous && (maxReceipts === 0 || receipts.entries.size - completed.size >= maxReceipts)) {
+			return false;
+		}
+		const bytes = receipts.measure(id, value, reserve);
+		const previousInFlightBytes = previous && !completed.has(id) ? previous.bytes : 0;
+		if (receipts.bytes - completedBytes - previousInFlightBytes + bytes > MAX_RECORD_BYTES) {
+			return false;
+		}
+		while (!receipts.putMeasured(id, value, bytes, maxReceipts)) {
+			const oldest = completed.entries().next().value;
+			if (!oldest) {
+				return false;
+			}
+			dropReceipt(oldest[0], oldest[1].namespace);
+		}
+		return true;
 	}
 
 	function discard(tenant: TenantLog, entry: LogEntry): void {
@@ -648,12 +697,8 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 				return { kind: 'existing', record };
 			}
 			const value: MutationReceiptRecord = { ...identity, ts: now, status: 'in_flight' };
-			while (!receipts.put(id, value, maxReceipts, 512)) {
-				const oldest = completed.entries().next().value;
-				if (!oldest) {
-					return { kind: 'conflict', message: 'Mutation receipt capacity exceeded' };
-				}
-				dropReceipt(oldest[0], oldest[1].namespace);
+			if (!admitReceipt(id, value, 512)) {
+				return { kind: 'conflict', message: 'Mutation receipt capacity exceeded' };
 			}
 			const namespace = namespaceKey(key.tenantId, key.clientNamespace);
 			const ids = receiptsByNamespace.get(namespace);
@@ -678,26 +723,22 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 			const { now, ...fields } = result;
 			expire(now);
 			const finished: MutationReceiptRecord = { ...record, ...fields, ts: now };
-			while (!receipts.put(id, finished, maxReceipts)) {
-				const oldest = completed.entries().next().value;
-				if (!oldest) {
-					const error = syncError('OutcomeUnknown', 'Mutation outcome exceeds receipt capacity');
-					const failed: MutationReceiptRecord = {
-						...record,
-						ts: now,
-						status: 'failed',
-						error: error.toWire()
-					};
-					if (receipts.put(id, failed, maxReceipts)) {
-						completed.set(id, { namespace, at: clock });
-					} else {
-						dropReceipt(id, namespace);
-					}
-					throw error;
+			if (!admitReceipt(id, finished)) {
+				const error = syncError('OutcomeUnknown', 'Mutation outcome exceeds receipt capacity');
+				const failed: MutationReceiptRecord = {
+					...record,
+					ts: now,
+					status: 'failed',
+					error: error.toWire()
+				};
+				if (receipts.put(id, failed, maxReceipts)) {
+					markCompleted(id, namespace);
+				} else {
+					dropReceipt(id, namespace);
 				}
-				dropReceipt(oldest[0], oldest[1].namespace);
+				throw error;
 			}
-			completed.set(id, { namespace, at: clock });
+			markCompleted(id, namespace);
 		},
 		isNamespaceRetired,
 		retireNamespace(tenantId, clientNamespace) {

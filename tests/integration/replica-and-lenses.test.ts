@@ -671,6 +671,9 @@ describe('Effect subscriptions and codecs', () => {
 });
 
 describe('Replica ordering and tombstones', () => {
+	const openReplicaWindow = (replica: ReplicaStore, subId: string, queryKey = '') =>
+		replica.openWindow({ subId, feedName: 'items', scopeKey: 'scope-1', gen: 1, isValue: false, queryKey });
+
 	it('avoids O(N*M) sort recomputation while re-sorting updated rows accurately', () => {
 		let sortCalls = 0;
 		const replica = new ReplicaStore();
@@ -683,14 +686,7 @@ describe('Replica ordering and tombstones', () => {
 				return [row.score, row.id];
 			}
 		};
-		replica.openWindow({
-			subId: 'w1',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'w1');
 		const initial = Array.from({ length: 500 }, (_, i) => ({
 			key: `r${i}`,
 			rev: 1,
@@ -716,14 +712,7 @@ describe('Replica ordering and tombstones', () => {
 
 	it('prunes tombstones safely on deltas and snapshots while protecting lagging siblings and rejecting stale caches', () => {
 		const replica = new ReplicaStore();
-		replica.openWindow({
-			subId: 'w1',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'w1');
 		replica.applySnapshot('w1', 1, { epoch: 'e1', at: 1, items: [], range: {}, next: 'end' });
 
 		let seq = 1;
@@ -746,14 +735,7 @@ describe('Replica ordering and tombstones', () => {
 		expect(scope.tombstones.size).toBe(0);
 		expect(scope.prunedThrough).toBe(seq);
 
-		replica.openWindow({
-			subId: 'w2',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'w2');
 		replica.applySnapshot('w2', 1, { epoch: 'e1', at: seq, items: [], range: {}, next: 'end' });
 		replica.applyDelta('w1', 1, {
 			epoch: 'e1',
@@ -774,14 +756,7 @@ describe('Replica ordering and tombstones', () => {
 		expect(scope.tombstones.has('lag-key')).toBe(false);
 		expect(scope.prunedThrough).toBe(seq);
 
-		replica.openWindow({
-			subId: 'w3',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'w3');
 		expect(
 			replica.hydrate('w3', 1, { epoch: 'e1', at: seq - 5, items: [], range: {}, next: 'end' })
 		).toBeUndefined();
@@ -789,22 +764,8 @@ describe('Replica ordering and tombstones', () => {
 
 	it('avoids quadratic tombstone scans when watermark is stationary and when catching up incrementally', () => {
 		const replica = new ReplicaStore();
-		replica.openWindow({
-			subId: 'live',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
-		replica.openWindow({
-			subId: 'lagging',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'live');
+		openReplicaWindow(replica, 'lagging');
 		replica.applySnapshot('live', 1, { epoch: 'e1', at: 0, items: [], range: {}, next: 'end' });
 		replica.applySnapshot('lagging', 1, { epoch: 'e1', at: 0, items: [], range: {}, next: 'end' });
 
@@ -880,22 +841,8 @@ describe('Replica ordering and tombstones', () => {
 
 	it('tombstone heap stays bounded under both hot-key replacement and mixed pruning workloads', () => {
 		const replica = new ReplicaStore();
-		replica.openWindow({
-			subId: 'live',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
-		replica.openWindow({
-			subId: 'lagging',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: ''
-		});
+		openReplicaWindow(replica, 'live');
+		openReplicaWindow(replica, 'lagging');
 		replica.applySnapshot('live', 1, { epoch: 'e1', at: 1, items: [], range: {}, next: 'end' });
 		replica.applySnapshot('lagging', 1, { epoch: 'e1', at: 1, items: [], range: {}, next: 'end' });
 
@@ -975,22 +922,8 @@ describe('Replica ordering and tombstones', () => {
 				return [row.score, row.id];
 			}
 		};
-		replica.openWindow({
-			subId: 'w1',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: 'q1'
-		});
-		replica.openWindow({
-			subId: 'w2',
-			feedName: 'items',
-			scopeKey: 'scope-1',
-			gen: 1,
-			isValue: false,
-			queryKey: 'q2'
-		});
+		openReplicaWindow(replica, 'w1', 'q1');
+		openReplicaWindow(replica, 'w2', 'q2');
 		const initial = Array.from({ length: 100 }, (_, i) => ({
 			key: `r${i}`,
 			rev: 1,
@@ -1037,23 +970,24 @@ describe('Replica ordering and tombstones', () => {
 });
 
 describe('Memory log receipts and adapter', () => {
-	it('evicts old completed receipts in finishReceipt before failing and never leaves a stuck in_flight receipt', () => {
+	const key = (mutationId: string, tenantId = 't1') => ({
+		tenantId,
+		actorId: 'a1',
+		clientNamespace: 'ns1',
+		mutationId
+	});
+	const meta = (now: number) => ({
+		contractVersion: 'v1',
+		action: 'save',
+		paramsHash: 'p',
+		inputHash: 'i',
+		now
+	});
+
+	it('evicts old completed receipts to admit a fitting outcome while preserving existing receipts on impossible outcomes', () => {
 		const log = memoryLog();
 		const beginReceipt = log.beginReceipt.bind(undefined);
 		const finishReceipt = log.finishReceipt.bind(undefined);
-		const key = (mutationId: string) => ({
-			tenantId: 't1',
-			actorId: 'a1',
-			clientNamespace: 'ns1',
-			mutationId
-		});
-		const meta = (now: number) => ({
-			contractVersion: 'v1',
-			action: 'save',
-			paramsHash: 'p',
-			inputHash: 'i',
-			now
-		});
 
 		expect(beginReceipt(key('m1'), meta(1))).toEqual({ kind: 'started' });
 		finishReceipt(key('m1'), { status: 'committed', output: 'a'.repeat(10_000_000), now: 2 });
@@ -1068,11 +1002,70 @@ describe('Memory log receipts and adapter', () => {
 		expect(() => finishReceipt(key('m3'), { status: 'committed', output: 'c'.repeat(17_000_000), now: 6 })).toThrow(
 			expect.objectContaining({ _tag: 'OutcomeUnknown' })
 		);
-		expect(log.getReceipt(key('m2'))).toBeUndefined();
+		expect(log.getReceipt(key('m2'))?.status).toBe('committed');
 		expect(log.getReceipt(key('m3'))?.status).toBe('failed');
 
 		const adapter = createMemoryTxLogAdapter();
 		expect('_tier' in adapter).toBe(false);
+	});
+
+	it('preserves all 100 completed receipts and serializes once when finishReceipt exceeds MAX_RECORD_BYTES or evicts under pressure', () => {
+		const log = memoryLog();
+		for (let i = 0; i < 100; i++) {
+			const tenant = i < 50 ? 't1' : 't2';
+			expect(log.beginReceipt(key(`c-${i}`, tenant), meta(i * 2 + 1))).toEqual({ kind: 'started' });
+			log.finishReceipt(key(`c-${i}`, tenant), { status: 'committed', output: `ok-${i}`, now: i * 2 + 2 });
+		}
+
+		expect(log.beginReceipt(key('m-huge', 't1'), meta(300))).toEqual({ kind: 'started' });
+		const stringify = vi.spyOn(JSON, 'stringify');
+		try {
+			expect(() =>
+				log.finishReceipt(key('m-huge', 't1'), {
+					status: 'committed',
+					output: 'x'.repeat(17_000_000),
+					now: 301
+				})
+			).toThrow(expect.objectContaining({ _tag: 'OutcomeUnknown' }));
+			const outputSerializations = stringify.mock.calls.filter(
+				([value]) => isJsonObject(value) && 'output' in value
+			);
+			expect(outputSerializations).toHaveLength(1);
+		} finally {
+			stringify.mockRestore();
+		}
+
+		expect(log.getReceipt(key('m-huge', 't1'))?.status).toBe('failed');
+		for (let i = 0; i < 100; i++) {
+			const tenant = i < 50 ? 't1' : 't2';
+			expect(log.getReceipt(key(`c-${i}`, tenant))?.status).toBe('committed');
+		}
+
+		// PERF: evicting multiple completed receipts to admit a valid large output must still serialize that output once.
+		const pressured = memoryLog();
+		const chunk = 'v'.repeat(400_000);
+		for (let i = 0; i < 40; i++) {
+			expect(pressured.beginReceipt(key(`p-${i}`), meta(i * 2 + 1))).toEqual({ kind: 'started' });
+			pressured.finishReceipt(key(`p-${i}`), { status: 'committed', output: chunk, now: i * 2 + 2 });
+		}
+		expect(pressured.beginReceipt(key('m-fit'), meta(200))).toEqual({ kind: 'started' });
+		const pressureSpy = vi.spyOn(JSON, 'stringify');
+		try {
+			pressured.finishReceipt(key('m-fit'), {
+				status: 'committed',
+				output: 'f'.repeat(2_000_000),
+				now: 201
+			});
+			const outputSerializations = pressureSpy.mock.calls.filter(
+				([value]) => isJsonObject(value) && 'output' in value
+			);
+			expect(outputSerializations).toHaveLength(1);
+		} finally {
+			pressureSpy.mockRestore();
+		}
+		expect(pressured.getReceipt(key('m-fit'))?.status).toBe('committed');
+		expect(pressured.getReceipt(key('p-0'))).toBeUndefined();
+		expect(pressured.getReceipt(key('p-39'))?.status).toBe('committed');
 	});
 });
 

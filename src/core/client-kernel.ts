@@ -158,7 +158,10 @@ type EventListener = (payload: JsonValue, event: EventFrame) => void;
 
 const defaultBatch = (run: () => void): void => run();
 
+const IDLE_SUB_LIFECYCLE = { phase: 'idle' } as const;
+
 type SubLifecycle =
+	| typeof IDLE_SUB_LIFECYCLE
 	| { readonly phase: 'held' }
 	| { readonly phase: 'released'; readonly gen: number }
 	| {
@@ -181,7 +184,7 @@ interface Subscription {
 	readonly tabs: 'one' | 'all';
 	readonly events: boolean;
 	remainingCredit: number;
-	lifecycle?: SubLifecycle;
+	lifecycle: SubLifecycle;
 }
 
 interface WindowView {
@@ -198,13 +201,23 @@ interface WindowListeners {
 	view: WindowView;
 }
 
-function mapGet<V>(parent: Map<string, Map<string, V>>, key: string): Map<string, V> {
+function subscribeChild<V>(
+	parent: Map<string, Map<string, V>>,
+	key: string,
+	register: (child: Map<string, V>) => () => void
+): () => void {
 	let child = parent.get(key);
 	if (!child) {
 		child = new Map();
 		parent.set(key, child);
 	}
-	return child;
+	const unsubscribe = register(child);
+	return () => {
+		unsubscribe();
+		if (!child.size && parent.get(key) === child) {
+			parent.delete(key);
+		}
+	};
 }
 
 function subscribe<T>(registry: Map<string, Set<T>>, key: string, listener: T): () => void {
@@ -294,30 +307,30 @@ export class ClientKernel {
 
 	enqueueListeners(listeners: Iterable<Listener>): void {
 		if (this.#transactionDepth > 0) {
-			const target = (this.#pendingListeners ??= new Set());
-			for (const listener of listeners) {
-				target.add(listener);
-			}
-			return;
+			this.#mergePending(listeners);
+		} else {
+			this.#enqueueOwned(new Set(listeners));
 		}
-		this.#enqueueOwned(new Set(listeners));
 	}
 
 	#enqueueOwned(listeners: Set<Listener>): void {
 		if (!listeners.size) {
 			return;
 		}
-		if (this.#transactionDepth > 0) {
-			if (!this.#pendingListeners) {
-				this.#pendingListeners = listeners;
-				return;
-			}
-			for (const listener of listeners) {
-				this.#pendingListeners.add(listener);
-			}
-			return;
+		if (this.#transactionDepth === 0) {
+			this.#flushListeners(listeners);
+		} else if (!this.#pendingListeners) {
+			this.#pendingListeners = listeners;
+		} else {
+			this.#mergePending(listeners);
 		}
-		this.#flushListeners(listeners);
+	}
+
+	#mergePending(listeners: Iterable<Listener>): void {
+		const target = (this.#pendingListeners ??= new Set());
+		for (const listener of listeners) {
+			target.add(listener);
+		}
 	}
 
 	queueCacheSaves(): void {
@@ -376,14 +389,15 @@ export class ClientKernel {
 			params,
 			tabs: spec.tabs ?? 'all',
 			remainingCredit: this.#defaultCredit,
-			events
+			events,
+			lifecycle: IDLE_SUB_LIFECYCLE
 		});
 		return window;
 	}
 
 	registerWindow(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (this.#session !== undefined && sub && sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub && sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', add: [this.#manifestEntry(sub)] });
 		}
 	}
@@ -393,7 +407,7 @@ export class ClientKernel {
 		if (!sub) {
 			return;
 		}
-		if (this.#session !== undefined && sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
+		if (this.#session !== undefined && sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
 			this.#send({ t: 'sub', remove: [{ subId, gen: sub.window.gen }] });
 		}
 		this.#subscriptions.delete(subId);
@@ -411,7 +425,7 @@ export class ClientKernel {
 	manifest(): readonly SubAddSpec[] {
 		const entries: SubAddSpec[] = [];
 		for (const sub of this.#subscriptions.values()) {
-			if (sub.lifecycle?.phase !== 'held' && sub.window.status !== 'revoked') {
+			if (sub.lifecycle.phase !== 'held' && sub.window.status !== 'revoked') {
 				entries.push(this.#manifestEntry(sub));
 			}
 		}
@@ -426,9 +440,9 @@ export class ClientKernel {
 		this.#session = undefined;
 		this.#requests.clear();
 		for (const sub of this.#subscriptions.values()) {
-			const phase = sub.lifecycle?.phase;
+			const { phase } = sub.lifecycle;
 			if (phase === 'snapshot' || phase === 'registering' || (invalidateSubs && phase === 'released')) {
-				sub.lifecycle = undefined;
+				this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 			}
 			if (invalidateSubs && sub.window.status !== 'revoked') {
 				sub.window.gen++;
@@ -487,7 +501,7 @@ export class ClientKernel {
 		const sub = this.#subscriptions.get(subId);
 		if (
 			!sub ||
-			sub.lifecycle?.phase === 'held' ||
+			sub.lifecycle.phase === 'held' ||
 			sub.window.status === 'revoked' ||
 			sub.window.status === 'repairing'
 		) {
@@ -501,7 +515,7 @@ export class ClientKernel {
 	}
 
 	isHeld(subId: string): boolean {
-		return this.#subscriptions.get(subId)?.lifecycle?.phase === 'held';
+		return this.#subscriptions.get(subId)?.lifecycle.phase === 'held';
 	}
 
 	holdRepair(subId: string): void {
@@ -509,8 +523,8 @@ export class ClientKernel {
 		if (!sub || sub.events || sub.window.status === 'revoked') {
 			return;
 		}
-		const wasHeld = sub.lifecycle?.phase === 'held';
-		sub.lifecycle = { phase: 'held' };
+		const wasHeld = sub.lifecycle.phase === 'held';
+		this.#setLifecycle(sub, { phase: 'held' });
 		const { window } = sub;
 		if (!wasHeld && this.#session !== undefined) {
 			this.#send({ t: 'sub', remove: [{ subId, gen: window.gen }] });
@@ -524,8 +538,8 @@ export class ClientKernel {
 
 	releaseRepair(subId: string): void {
 		const sub = this.#subscriptions.get(subId);
-		if (sub?.lifecycle?.phase === 'held') {
-			sub.lifecycle = { phase: 'released', gen: sub.window.gen };
+		if (sub?.lifecycle.phase === 'held') {
+			this.#setLifecycle(sub, { phase: 'released', gen: sub.window.gen });
 			sub.remainingCredit = this.#defaultCredit;
 			this.registerWindow(subId);
 		}
@@ -537,7 +551,7 @@ export class ClientKernel {
 			return;
 		}
 		const { window } = sub;
-		sub.lifecycle = undefined;
+		this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 		if (sub.events) {
 			window.status = 'loading';
 		} else {
@@ -570,29 +584,13 @@ export class ClientKernel {
 	}
 
 	subscribeRow(scopeKey: string, rowKey: string, listener: Listener): () => void {
-		const byRow = mapGet(this.#rowListeners, scopeKey);
-		const unsubscribe = subscribe(byRow, rowKey, listener);
-		return () => {
-			unsubscribe();
-			if (!byRow.size && this.#rowListeners.get(scopeKey) === byRow) {
-				this.#rowListeners.delete(scopeKey);
-			}
-		};
+		return subscribeChild(this.#rowListeners, scopeKey, (byRow) => subscribe(byRow, rowKey, listener));
 	}
 
 	subscribeAttached(scopeKey: string, kind: string, rowKey: string, listener: Listener): () => void {
-		const byKind = mapGet(this.#attachedListeners, scopeKey);
-		const byRow = mapGet(byKind, kind);
-		const unsubscribe = subscribe(byRow, rowKey, listener);
-		return () => {
-			unsubscribe();
-			if (!byRow.size && byKind.get(kind) === byRow) {
-				byKind.delete(kind);
-				if (!byKind.size && this.#attachedListeners.get(scopeKey) === byKind) {
-					this.#attachedListeners.delete(scopeKey);
-				}
-			}
-		};
+		return subscribeChild(this.#attachedListeners, scopeKey, (byKind) =>
+			subscribeChild(byKind, kind, (byRow) => subscribe(byRow, rowKey, listener))
+		);
 	}
 
 	subscribeEvents(subId: string, listener: EventListener): () => void {
@@ -707,7 +705,7 @@ export class ClientKernel {
 					) {
 						this.#needSnapshot(sub, entry);
 					} else {
-						sub.lifecycle = undefined;
+						this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 						if (window.status !== 'live') {
 							markLive(window);
 							this.#transition(window);
@@ -1079,14 +1077,18 @@ export class ClientKernel {
 			window: window.isValue || events ? undefined : { limit: window.limit, after: window.after },
 			at: usable ? window.at : undefined,
 			epoch: usable ? window.epoch : undefined,
-			cutGrant: usable && lifecycle?.phase === 'registering' ? lifecycle.cutGrant : undefined,
+			cutGrant: usable && lifecycle.phase === 'registering' ? lifecycle.cutGrant : undefined,
 			attachedRefs
 		};
 	}
 
+	#setLifecycle(sub: Subscription, next: SubLifecycle): void {
+		sub.lifecycle = next;
+	}
+
 	#active(subId: string, gen: number): Subscription | undefined {
 		const sub = this.#subscriptions.get(subId);
-		return sub && sub.lifecycle?.phase !== 'held' && sub.window.gen === gen && sub.window.status !== 'revoked'
+		return sub && sub.lifecycle.phase !== 'held' && sub.window.gen === gen && sub.window.status !== 'revoked'
 			? sub
 			: undefined;
 	}
@@ -1126,7 +1128,7 @@ export class ClientKernel {
 	#needSnapshot(sub: Subscription, registration?: SubResultEntry): void {
 		const { window } = sub;
 		if (sub.events) {
-			sub.lifecycle = undefined;
+			this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 			window.gen++;
 			window.status = 'loading';
 			this.registerWindow(window.subId);
@@ -1137,7 +1139,7 @@ export class ClientKernel {
 		if (
 			snapshotRequired &&
 			registration.epoch !== undefined &&
-			sub.lifecycle?.phase === 'registering' &&
+			sub.lifecycle.phase === 'registering' &&
 			sub.lifecycle.unconfirmedCount >= 2 &&
 			sub.lifecycle.unconfirmedEpoch === registration.epoch
 		) {
@@ -1149,7 +1151,7 @@ export class ClientKernel {
 		// EDGE_CASE: An explicit refresh may start after permit release but before the registration reply.
 		const adoptRepairGen =
 			snapshotRequired &&
-			((sub.lifecycle?.phase === 'released' && sub.lifecycle.gen === window.gen) ||
+			((sub.lifecycle.phase === 'released' && sub.lifecycle.gen === window.gen) ||
 				(window.status === 'loading' && window.repairGen === 0))
 				? window.repairGen
 				: undefined;
@@ -1163,14 +1165,14 @@ export class ClientKernel {
 	#startRepair(sub: Subscription, confirmSession?: string, adoptRepairGen?: number, expectedEpoch?: string): void {
 		const { subId, gen, repairGen } = sub.window;
 		const previous = sub.lifecycle;
-		const tracking = previous?.phase === 'snapshot' || previous?.phase === 'registering' ? previous : undefined;
-		sub.lifecycle = {
+		const tracking = previous.phase === 'snapshot' || previous.phase === 'registering' ? previous : undefined;
+		this.#setLifecycle(sub, {
 			phase: 'snapshot',
 			repairGen,
 			confirmSession,
 			unconfirmedCount: tracking?.unconfirmedCount ?? 0,
 			unconfirmedEpoch: tracking?.unconfirmedEpoch
-		};
+		});
 		const command = { type: 'needSnapshot', subId, gen, repairGen } as const;
 		this.#commands.push(adoptRepairGen === undefined ? command : { ...command, adoptRepairGen, expectedEpoch });
 	}
@@ -1213,8 +1215,8 @@ export class ClientKernel {
 			if (window.scopeKey !== scopeKey || window.status === 'revoked') {
 				continue;
 			}
-			const wasHeld = sub.lifecycle?.phase === 'held';
-			sub.lifecycle = undefined;
+			const wasHeld = sub.lifecycle.phase === 'held';
+			this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 			const error = denials?.get(window) ?? fallback;
 			if (events) {
 				window.status = 'revoked';
@@ -1258,8 +1260,8 @@ export class ClientKernel {
 		sub.remainingCredit--;
 		if (update?.needsRepair) {
 			this.#startRepair(sub);
-		} else if (update && (sub.lifecycle?.phase === 'snapshot' || sub.lifecycle?.phase === 'registering')) {
-			sub.lifecycle = undefined;
+		} else if (update && (sub.lifecycle.phase === 'snapshot' || sub.lifecycle.phase === 'registering')) {
+			this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 		}
 		if (sub.remainingCredit * 2 < this.#defaultCredit) {
 			if (window.status !== 'repairing') {
@@ -1298,20 +1300,25 @@ export class ClientKernel {
 			const active = sub.lifecycle;
 			const confirm =
 				cutOffered &&
-				active?.phase === 'snapshot' &&
+				active.phase === 'snapshot' &&
 				active.repairGen === window.repairGen &&
 				active.confirmSession === this.#session;
 			if (confirm) {
-				sub.lifecycle = undefined;
+				this.#setLifecycle(sub, IDLE_SUB_LIFECYCLE);
 				this.#send({ t: 'ack', items: [{ subId, gen, seq: page.at }] });
 			} else {
 				// EDGE_CASE: Reset or unoffered cut unlinks the server slot; restart replay at the installed cut.
 				const unconfirmedCount = fromRepair
-					? active?.phase === 'snapshot' && active.unconfirmedEpoch === page.epoch
+					? active.phase === 'snapshot' && active.unconfirmedEpoch === page.epoch
 						? active.unconfirmedCount + 1
 						: 1
 					: 0;
-				sub.lifecycle = { phase: 'registering', unconfirmedCount, unconfirmedEpoch: page.epoch, cutGrant };
+				this.#setLifecycle(sub, {
+					phase: 'registering',
+					unconfirmedCount,
+					unconfirmedEpoch: page.epoch,
+					cutGrant
+				});
 				window.gen++;
 				sub.remainingCredit = this.#defaultCredit;
 				this.registerWindow(subId);
@@ -1322,7 +1329,7 @@ export class ClientKernel {
 			if (
 				sibling &&
 				sibling !== sub &&
-				sibling.lifecycle?.phase !== 'held' &&
+				sibling.lifecycle.phase !== 'held' &&
 				sibling.window.status === 'repairing'
 			) {
 				this.#startRepair(sibling);
