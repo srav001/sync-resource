@@ -63,6 +63,7 @@ import {
 	encodeMutation,
 	finishFailedMutation,
 	jobStatusRequestPlan,
+	MAX_ASYNC_ENCODE_CONCURRENCY,
 	pendingWriteLimiter,
 	persistCommit,
 	prepareCommit,
@@ -79,7 +80,7 @@ import {
 	validateMutation,
 	wireJson
 } from './shared.ts';
-import type { ActionHandlers, EmissionPlan, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
+import type { ActionHandlers, EmissionPlan, EncodePlan, EncodeStep, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
 type ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string, AnyFeed>> = Kernel.ServerKernel<Feeds>;
 
@@ -421,36 +422,62 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		return step.value;
 	}
 
+	async function finishEncodeBatch<T>(
+		steps: readonly EncodeStep[],
+		encoded: JsonValue[],
+		startIndex: number,
+		firstWire: Promise<JsonValue>,
+		finish: (encoded: readonly JsonValue[]) => T
+	): Promise<T> {
+		let nextIndex = startIndex + 1;
+		let failed = false;
+		let firstError: unknown;
+		const recordError = (cause: unknown) => {
+			if (!failed) {
+				failed = true;
+				firstError = cause;
+			}
+		};
+		async function runWorker(initial?: Promise<JsonValue>): Promise<void> {
+			if (initial !== undefined) {
+				try {
+					encoded[startIndex] = await initial;
+				} catch (cause) {
+					recordError(cause);
+					return;
+				}
+			}
+			while (!failed && nextIndex < steps.length) {
+				const index = nextIndex++;
+				const step = steps[index]!;
+				try {
+					const wire = encode(step.schema, step.value);
+					encoded[index] = wire instanceof Promise ? await wire : wire;
+				} catch (cause) {
+					recordError(cause);
+					return;
+				}
+			}
+		}
+		const workerCount = Math.min(MAX_ASYNC_ENCODE_CONCURRENCY, steps.length - startIndex);
+		const workers: Promise<void>[] = [runWorker(firstWire)];
+		for (let w = 1; w < workerCount && !failed && nextIndex < steps.length; w++) {
+			workers.push(runWorker());
+		}
+		await Promise.all(workers);
+		if (failed) {
+			throw firstError;
+		}
+		return finish(encoded);
+	}
+
 	function encodeBatch<T>({ steps, finish }: EmissionPlan<T>): Awaitable<T> {
 		const encoded = new Array<JsonValue>(steps.length);
 		for (let i = 0; i < steps.length; i++) {
 			const step = steps[i]!;
 			const wire = encode(step.schema, step.value);
 			if (wire instanceof Promise) {
-				const pending: Promise<void>[] = [
-					wire.then((value) => {
-						encoded[i] = value;
-					})
-				];
-				for (let j = i + 1; j < steps.length; j++) {
-					try {
-						const next = encode(steps[j]!.schema, steps[j]!.value);
-						if (next instanceof Promise) {
-							pending.push(
-								next.then((value) => {
-									encoded[j] = value;
-								})
-							);
-						} else {
-							encoded[j] = next;
-						}
-					} catch (cause) {
-						return Promise.allSettled(pending).then(() => {
-							throw cause;
-						});
-					}
-				}
-				return Promise.all(pending).then(() => finish(encoded));
+				return finishEncodeBatch(steps, encoded, i, wire, finish);
 			}
 			encoded[i] = wire;
 		}
@@ -601,8 +628,8 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				committed = true;
 				changes.close();
 				const planned = encodeBatch(encodeMutation(changes, spec, value));
-				const { output, jobId, drafts, events } = planned instanceof Promise ? await planned : planned;
-				return persistCommit(mutations, prep.key, frame, principal, sourceScope, drafts, events, output, jobId);
+				const { output, jobId, ops, events } = planned instanceof Promise ? await planned : planned;
+				return persistCommit(mutations, prep.key, frame, principal, sourceScope, ops, events, output, jobId);
 			} catch (cause) {
 				changes.close();
 				const response = committed

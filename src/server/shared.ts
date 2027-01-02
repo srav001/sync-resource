@@ -56,9 +56,8 @@ import type { AppendChange, CommitTarget, FeedEmitter, JobStatus, LensSnapshot, 
 type StateFeed = Extract<AnyFeed, { readonly _kind: 'collection' | 'value' }>;
 type SnapshotFeed = Exclude<AnyFeed, { readonly _kind: 'events' }>;
 type RowOp = Exclude<DeltaOp, { readonly op: 'advance' }>;
-type DraftOp = {
-	[K in RowOp['op']]: Omit<Extract<RowOp, { readonly op: K }>, 'rev'> & { readonly rev?: number };
-}[RowOp['op']];
+
+export const MAX_ASYNC_ENCODE_CONCURRENCY = 16;
 
 export type ActionHandlers<Actions> = keyof Actions extends never
 	? { readonly actions?: Readonly<Record<string, never>> }
@@ -579,7 +578,7 @@ export function collectEmission(
 	sourceScope: string,
 	eventFeed: (name: string) => Extract<AnyFeed, { readonly _kind: 'events' }>
 ) {
-	const ops: (PendingEncode<DraftOp> | DraftOp)[] = [];
+	const ops: (PendingEncode<RowOp> | RowOp)[] = [];
 	const events: (PendingEncode<CommitEvent> | CommitEvent)[] = [];
 	let open = true;
 	function requireOpen() {
@@ -587,11 +586,11 @@ export function collectEmission(
 			throw protocol('Mutation emitter is closed');
 		}
 	}
-	function add(op: PendingEncode<DraftOp> | DraftOp) {
+	function add(op: PendingEncode<RowOp> | RowOp) {
 		requireOpen();
 		ops.push(op);
 	}
-	const upsert = <T>(value: T, rev?: number) =>
+	const upsert = <T>(value: T, rev = 0) =>
 		add({
 			schema: feed.item,
 			value,
@@ -609,9 +608,10 @@ export function collectEmission(
 		emit: {
 			set: upsert,
 			upsert,
-			remove: (key: string, rev?: number) => add({ op: 'remove', key, rev }),
-			append: (change: AppendChange<Record<string, JsonValue>>) => add({ ...change, op: 'append' }),
-			attachUpsert: <T>(kind: string, value: T, rev?: number) => {
+			remove: (key: string, rev = 0) => add({ op: 'remove', key, rev }),
+			append: (change: AppendChange<Record<string, JsonValue>>) =>
+				add({ ...change, op: 'append', rev: change.rev ?? 0 }),
+			attachUpsert: <T>(kind: string, value: T, rev = 0) => {
 				const target = attachment(feed, kind);
 				add({
 					schema: target.item,
@@ -619,7 +619,7 @@ export function collectEmission(
 					finish: (wire) => ({ op: 'attachUpsert', kind, ...collectionRow(target, value, wire), rev })
 				});
 			},
-			attachRemove(kind: string, key: string, rev?: number) {
+			attachRemove(kind: string, key: string, rev = 0) {
 				attachment(feed, kind);
 				add({ op: 'attachRemove', kind, key, rev });
 			},
@@ -663,7 +663,7 @@ function emissionPlan(
 	outputStep?: EncodeStep
 ): EmissionPlan<{
 	readonly output: JsonValue | undefined;
-	readonly drafts: readonly DraftOp[];
+	readonly ops: readonly RowOp[];
 	readonly events: readonly CommitEvent[];
 }> {
 	const steps: EncodeStep[] = outputStep ? [outputStep] : [];
@@ -682,9 +682,9 @@ function emissionPlan(
 		finish(encoded) {
 			let index = 0;
 			const output = outputStep ? encoded[index++] : undefined;
-			const drafts = changes.ops.map((op) => ('finish' in op ? op.finish(encoded[index++]!) : op));
+			const ops = changes.ops.map((op) => ('finish' in op ? op.finish(encoded[index++]!) : op));
 			const events = changes.events.map((event) => ('finish' in event ? event.finish(encoded[index++]!) : event));
-			return { output, drafts, events };
+			return { output, ops, events };
 		}
 	};
 }
@@ -696,7 +696,7 @@ export function encodeMutation<T>(
 ): EmissionPlan<{
 	readonly output: JsonValue | undefined;
 	readonly jobId: string | undefined;
-	readonly drafts: readonly DraftOp[];
+	readonly ops: readonly RowOp[];
 	readonly events: readonly CommitEvent[];
 }> {
 	const job = commitValue(spec.outcome !== undefined, rawResult);
@@ -772,16 +772,24 @@ function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknow
 		case 'done':
 			return { status: 'done', outcome: yield { schema, value: status.outcome } };
 		case 'failed': {
-			const { details, ...base } = isSyncError(status.error) ? status.error.toWire() : status.error;
-			return { status: 'failed', error: details === undefined ? base : { ...base, details } };
+			const {
+				_tag,
+				message,
+				status: code,
+				retryable,
+				details
+			} = isSyncError(status.error) ? status.error.toWire() : status.error;
+			return {
+				status: 'failed',
+				error:
+					details === undefined
+						? { _tag, message, status: code, retryable }
+						: { _tag, message, status: code, retryable, details }
+			};
 		}
 		case 'pending':
 			return { status: 'pending' };
 	}
-}
-
-function revisionedOp(draft: DraftOp): RowOp {
-	return { ...draft, rev: draft.rev === undefined ? 0 : draft.rev };
 }
 
 export function transactionRunner(log: SyncLog): TxLogStorageAdapter['withTransaction'] {
@@ -798,7 +806,7 @@ export function persistCommit(
 	frame: ActionReqFrame,
 	principal: PrincipalContext,
 	sourceScope: string,
-	drafts: readonly DraftOp[],
+	ops: readonly RowOp[],
 	emitted: readonly CommitEvent[],
 	output: JsonValue | undefined,
 	jobId: string | undefined
@@ -808,7 +816,7 @@ export function persistCommit(
 		feedName: frame.feed,
 		scopeKey: Kernel.makeScopeKey(frame.feed, frame.params),
 		sourceScope,
-		ops: drafts.map(revisionedOp),
+		ops,
 		events: emitted,
 		writerActorId: principal.actorId,
 		writerNamespace: frame.clientNamespace,
@@ -974,9 +982,8 @@ export function prepareCommit<Feeds extends Record<string, AnyFeed>, K extends S
 			return {
 				steps: emission.steps,
 				finish(encoded) {
-					const { drafts, events } = emission.finish(encoded);
+					const { ops, events } = emission.finish(encoded);
 					ensureOpen();
-					const ops = drafts.map(revisionedOp);
 					let seq: number | undefined;
 					if (ops.length > 0) {
 						const { scopeKey, targets } = commitTargets(router, feed.name, params, {

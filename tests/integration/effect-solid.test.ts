@@ -1497,166 +1497,187 @@ describe('Solid reactive ownership', () => {
 		expect(overflowRes.status).toBe(400);
 	});
 
-	it('encodes async Promise action and commit emissions concurrently in order without partial commits on failure', async () => {
-		type Row = { readonly id: string; readonly order: number };
-		let inFlight = 0;
-		let peakConcurrency = 0;
-		let failId: string | undefined;
-		const asyncRow = defineCodec<Row, Row>({
-			decode: (wire) => wire,
-			async encode(row) {
-				inFlight++;
-				peakConcurrency = Math.max(peakConcurrency, inFlight);
-				await new Promise((resolve) => setTimeout(resolve, 15));
-				inFlight--;
-				if (row.id === failId) {
-					throw new Error(`encode failed for ${row.id}`);
-				}
-				return row;
-			}
-		});
-		const plainParams = defineCodec<{ readonly board: string }>({
-			decode: (wire) => wire,
-			encode: (value) => value
-		});
-		const countInput = defineCodec<number>({ decode: (wire) => wire, encode: (value) => value });
-		const batch = collection('batch', {
-			params: plainParams,
-			item: asyncRow,
-			key: (row) => row.id,
-			actions: (action) => ({
-				bulk: action({ input: countInput })
-			})
-		});
-		const log = memoryLog();
-		using server = serve(
-			contract({ batch }),
-			{
-				batch: {
-					check: () => {},
-					snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
-					actions: {
-						bulk: {
-							commit({ input, emit }) {
-								for (let i = 0; i < input; i++) {
-									emit.upsert({ id: `row-${i}`, order: i });
+	it.each(['promise', 'effect'] as const)(
+		'bounds async %s batch encoding concurrency to 16 in order with zero partial commits on failure',
+		async (driver) => {
+			type Row = { readonly id: string; readonly order: number };
+			const count = 40;
+			const limit = 16;
+			let inFlight = 0;
+			let peak = 0;
+			let started = 0;
+			let failId: string | undefined;
+			let syncThrowId: string | undefined;
+			let syncTail = false;
+			const pending: { readonly id: string; readonly release: (reject?: boolean) => void }[] = [];
+			const asyncRow = defineCodec<Row, Row>({
+				decode: (wire) => wire,
+				encode(row) {
+					started++;
+					if (row.id === syncThrowId) {
+						throw new Error(`sync encode failed for ${row.id}`);
+					}
+					if (syncTail && row.order > 0) {
+						return row;
+					}
+					inFlight++;
+					peak = Math.max(peak, inFlight);
+					return new Promise<Row>((resolve, reject) => {
+						pending.push({
+							id: row.id,
+							release(forceReject = false) {
+								inFlight--;
+								if (forceReject || row.id === failId) {
+									reject(new Error(`encode failed for ${row.id}`));
+								} else {
+									resolve(row);
 								}
 							}
-						}
-					}
+						});
+					});
 				}
-			},
-			{ log, authenticate: () => principal }
-		);
-		const count = 12;
-		const start = performance.now();
-		const res = await server.fetch(
-			new Request(`${base}/batch/actions/bulk`, {
-				method: 'POST',
-				body: JSON.stringify({
-					params,
-					input: count,
-					mutationId: 'm-concurrent',
-					attempt: 1,
-					clientNamespace: 'ns-1'
-				})
-			})
-		);
-		const elapsed = performance.now() - start;
-		expect(res.status).toBe(200);
-		expect(peakConcurrency).toBe(count);
-		expect(elapsed).toBeLessThan(count * 10);
-		const replayed = log.replay(
-			principal.tenantId,
-			batch.name,
-			makeScopeKey(batch.name, params),
-			log.epoch,
-			0,
-			Date.now()
-		);
-		expect(replayed.ok && replayed.entries[0]?.ops.map((op) => ('key' in op ? op.key : ''))).toEqual(
-			Array.from({ length: count }, (_, i) => `row-${i}`)
-		);
-
-		peakConcurrency = 0;
-		await server.commit('batch', { tenantId: principal.tenantId, params }, (emit) => {
-			for (let i = 0; i < count; i++) {
-				emit.upsert({ id: `commit-${i}`, order: i });
-			}
-		});
-		expect(peakConcurrency).toBe(count);
-		expect(log.head(principal.tenantId)).toBe(2);
-
-		failId = 'row-5';
-		const failedRes = await server.fetch(
-			new Request(`${base}/batch/actions/bulk`, {
-				method: 'POST',
-				body: JSON.stringify({
-					params,
-					input: count,
-					mutationId: 'm-fail',
-					attempt: 1,
-					clientNamespace: 'ns-1'
-				})
-			})
-		);
-		expect(await failedRes.json()).toMatchObject({ ok: false, error: { _tag: 'OutcomeUnknown' } });
-		expect(log.head(principal.tenantId)).toBe(2);
-		await expect.poll(() => inFlight).toBe(0);
-
-		failId = undefined;
-		peakConcurrency = 0;
-		const effectLog = memoryLog();
-		const effectServer = Effect.runSync(
-			serveEffect(
-				contract({ batch }),
-				{
-					batch: {
-						check: () => Effect.void,
-						snapshot: () => Effect.succeed({ at: 0, items: [], range: {}, next: 'end' }),
-						actions: {
-							bulk: {
-								commit({ input, emit }) {
-									for (let i = 0; i < input; i++) {
-										emit.upsert({ id: `eff-${i}`, order: i });
+			});
+			const plainParams = defineCodec<{ readonly board: string }>({ decode: (w) => w, encode: (v) => v });
+			const countInput = defineCodec<number>({ decode: (w) => w, encode: (v) => v });
+			const batch = collection('batch', {
+				params: plainParams,
+				item: asyncRow,
+				key: (row) => row.id,
+				actions: (action) => ({ bulk: action({ input: countInput }) })
+			});
+			const log = memoryLog();
+			const emitRows = (emit: { upsert(row: Row): void }, prefix: string, total: number) => {
+				for (let i = 0; i < total; i++) {
+					emit.upsert({ id: `${prefix}-${i}`, order: i });
+				}
+			};
+			const createDriver = () => {
+				if (driver === 'promise') {
+					const s = serve(
+						contract({ batch }),
+						{
+							batch: {
+								check: () => {},
+								snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
+								actions: { bulk: { commit: ({ input, emit }) => emitRows(emit, 'row', input) } }
+							}
+						},
+						{ log, authenticate: () => principal }
+					);
+					return {
+						fetch: s.fetch,
+						commit: () =>
+							s.commit('batch', { tenantId: principal.tenantId, params }, (emit) =>
+								emitRows(emit, 'commit', count)
+							),
+						dispose: s.dispose
+					};
+				}
+				const s = Effect.runSync(
+					serveEffect(
+						contract({ batch }),
+						{
+							batch: {
+								check: () => Effect.void,
+								snapshot: () => Effect.succeed({ at: 0, items: [], range: {}, next: 'end' }),
+								actions: {
+									bulk: {
+										commit: ({ input, emit }) => Effect.sync(() => emitRows(emit, 'row', input))
 									}
-									return Effect.void;
 								}
 							}
-						}
+						},
+						{ log, authenticate: () => Effect.succeed(principal) }
+					)
+				);
+				return {
+					fetch: s.fetch,
+					commit: () =>
+						Effect.runPromise(
+							s.commit('batch', { tenantId: principal.tenantId, params }, (emit) =>
+								emitRows(emit, 'commit', count)
+							)
+						),
+					dispose: () => Effect.runSync(s.dispose())
+				};
+			};
+			const target = createDriver();
+			const postBulk = (mutationId: string) =>
+				target.fetch(
+					post('/batch/actions/bulk', { params, input: count, mutationId, attempt: 1, clientNamespace: 'ns' })
+				);
+			const replayKeys = (from: number) => {
+				const r = log.replay(
+					principal.tenantId,
+					batch.name,
+					makeScopeKey(batch.name, params),
+					log.epoch,
+					from,
+					Date.now()
+				);
+				return r.ok ? r.entries[0]?.ops.map((op) => ('key' in op ? op.key : '')) : undefined;
+			};
+			const reset = () => {
+				peak = started = 0;
+				failId = syncThrowId = undefined;
+				syncTail = false;
+			};
+			const runBounded = async <T>(work: Promise<T>): Promise<T> => {
+				await expect.poll(() => pending.length).toBe(limit);
+				expect([peak, started]).toEqual([limit, limit]);
+				for (const item of pending.splice(0, 8)) {
+					item.release();
+				}
+				await expect.poll(() => pending.length).toBe(limit);
+				while (started < count || pending.length > 0) {
+					for (const item of pending.splice(0)) {
+						item.release();
 					}
-				},
-				{ log: effectLog, authenticate: () => Effect.succeed(principal) }
-			)
-		);
-		try {
-			const effRes = await effectServer.fetch(
-				new Request(`${base}/batch/actions/bulk`, {
-					method: 'POST',
-					body: JSON.stringify({
-						params,
-						input: count,
-						mutationId: 'm-eff-concurrent',
-						attempt: 1,
-						clientNamespace: 'ns-1'
-					})
-				})
-			);
-			expect(effRes.status).toBe(200);
-			expect(peakConcurrency).toBe(count);
-			const effReplay = effectLog.replay(
-				principal.tenantId,
-				batch.name,
-				makeScopeKey(batch.name, params),
-				effectLog.epoch,
-				0,
-				Date.now()
-			);
-			expect(effReplay.ok && effReplay.entries[0]?.ops.map((op) => ('key' in op ? op.key : ''))).toEqual(
-				Array.from({ length: count }, (_, i) => `eff-${i}`)
-			);
-		} finally {
-			Effect.runSync(effectServer.dispose());
+					await Promise.resolve();
+				}
+				return work;
+			};
+			try {
+				expect((await runBounded(postBulk('m-concurrent'))).status).toBe(200);
+				expect([peak, inFlight]).toEqual([limit, 0]);
+				expect(replayKeys(0)).toEqual(Array.from({ length: count }, (_, i) => `row-${i}`));
+
+				reset();
+				await runBounded(target.commit());
+				expect([peak, log.head(principal.tenantId)]).toEqual([limit, 2]);
+				expect(replayKeys(1)).toEqual(Array.from({ length: count }, (_, i) => `commit-${i}`));
+
+				reset();
+				failId = 'row-5';
+				const failed = postBulk('m-fail');
+				await expect.poll(() => pending.length).toBe(limit);
+				pending
+					.splice(
+						pending.findIndex((item) => item.id === failId),
+						1
+					)[0]!
+					.release();
+				await Promise.resolve();
+				for (const item of pending.splice(0)) {
+					item.release();
+				}
+				expect(await (await failed).json()).toMatchObject({ ok: false, error: { _tag: 'OutcomeUnknown' } });
+				expect([started, inFlight, log.head(principal.tenantId)]).toEqual([limit, 0, 2]);
+
+				reset();
+				syncTail = true;
+				syncThrowId = 'row-5';
+				const syncFailed = postBulk('m-sync-fail');
+				await expect.poll(() => pending.length).toBe(1);
+				pending.splice(0)[0]!.release(true);
+				expect(await (await syncFailed).json()).toMatchObject({ ok: false, error: { _tag: 'OutcomeUnknown' } });
+				expect([inFlight, log.head(principal.tenantId)]).toEqual([0, 2]);
+			} finally {
+				for (const item of pending.splice(0)) {
+					item.release();
+				}
+				target.dispose();
+			}
 		}
-	});
+	);
 });
