@@ -1,14 +1,7 @@
 import { byteLengthUtf8, encodeWireFrame } from '../shared/index.ts';
 import type { AckItem, ClientWireFrame, CreditItem, SubAddSpec, SubRemoveSpec } from '../shared/index.ts';
 
-type CompoundKind = 'ack' | 'credit' | 'subAdd' | 'subRemove';
-
-const ENVELOPE_BYTES: Readonly<Record<CompoundKind, number>> = {
-	ack: byteLengthUtf8(encodeWireFrame({ t: 'ack', items: [] })),
-	credit: byteLengthUtf8(encodeWireFrame({ t: 'credit', items: [] })),
-	subAdd: byteLengthUtf8(encodeWireFrame({ t: 'sub', add: [] })),
-	subRemove: byteLengthUtf8(encodeWireFrame({ t: 'sub', remove: [] }))
-};
+const ENVELOPE_BYTES = { ack: 22, credit: 25, subAdd: 20, subRemove: 23 } as const;
 
 interface ControlBudgetCallbacks {
 	readonly onOversizedSub: (spec: SubAddSpec) => void;
@@ -26,17 +19,16 @@ type ActiveBatch =
 	| { readonly kind: 'subRemove'; readonly items: SubRemoveSpec[]; bytes: number }
 	| { readonly kind: 'subAdd'; readonly items: SubAddSpec[]; bytes: number; readonly subIds: Set<string> };
 
+type BatchItem<K extends ActiveBatch['kind']> = Extract<ActiveBatch, { readonly kind: K }>['items'][number];
+
 function batchToFrame(batch: ActiveBatch): ClientWireFrame {
-	switch (batch.kind) {
-		case 'ack':
-			return { t: 'ack', items: batch.items };
-		case 'credit':
-			return { t: 'credit', items: batch.items };
-		case 'subRemove':
-			return { t: 'sub', remove: batch.items };
-		case 'subAdd':
-			return { t: 'sub', add: batch.items };
-	}
+	return batch.kind === 'ack'
+		? { t: 'ack', items: batch.items }
+		: batch.kind === 'credit'
+			? { t: 'credit', items: batch.items }
+			: batch.kind === 'subRemove'
+				? { t: 'sub', remove: batch.items }
+				: { t: 'sub', add: batch.items };
 }
 
 export function chunkControlFrames(
@@ -56,8 +48,7 @@ export function chunkControlFrames(
 		const frame = frames[0]!;
 		const single =
 			frame.t === 'sub'
-				? (frame.add === undefined && frame.remove?.length === 1) ||
-					(frame.remove === undefined && frame.add?.length === 1)
+				? (!frame.add && frame.remove?.length === 1) || (!frame.remove && frame.add?.length === 1)
 				: frame.t === 'ack' || frame.t === 'credit'
 					? frame.items.length === 1
 					: true;
@@ -66,12 +57,11 @@ export function chunkControlFrames(
 				return [frames];
 			}
 			if (frame.t === 'sub' && frame.add) {
-				const rawItem = frame.add[0]!;
-				const stripped: ClientWireFrame = { t: 'sub', add: [stripSubAdd(rawItem)] };
+				const stripped: ClientWireFrame = { t: 'sub', add: [stripSubAdd(frame.add[0]!)] };
 				if (byteLengthUtf8(encodeWireFrame(stripped)) <= maxFrameBytes) {
 					return [[stripped]];
 				}
-				callbacks.onOversizedSub(rawItem);
+				callbacks.onOversizedSub(frame.add[0]!);
 				return [];
 			}
 			callbacks.onOversizedFrame(frame);
@@ -103,10 +93,36 @@ export function chunkControlFrames(
 		}
 	}
 
-	function appendCompound<K extends 'ack' | 'credit' | 'subRemove'>(
+	function pushItem<K extends ActiveBatch['kind']>(
 		kind: K,
-		items: readonly Extract<ActiveBatch, { readonly kind: K }>['items'][number][]
+		item: BatchItem<K>,
+		itemBytes: number,
+		singleBytes: number,
+		subId?: string
 	): void {
+		if (
+			active?.kind === kind &&
+			active.bytes + 1 + itemBytes <= maxFrameBytes &&
+			(subId === undefined || (active.kind === 'subAdd' && !active.subIds.has(subId)))
+		) {
+			// SAFETY: active.kind === kind narrows active.items to the matching array type for item.
+			(active.items as BatchItem<K>[]).push(item);
+			active.bytes += 1 + itemBytes;
+			if (active.kind === 'subAdd' && subId !== undefined) {
+				active.subIds.add(subId);
+			}
+		} else {
+			seal();
+			// SAFETY: kind and item belong to the same discriminated ActiveBatch branch.
+			active = (
+				kind === 'subAdd'
+					? { kind, items: [item], bytes: singleBytes, subIds: new Set([subId!]) }
+					: { kind, items: [item], bytes: singleBytes }
+			) as ActiveBatch;
+		}
+	}
+
+	function appendCompound<K extends 'ack' | 'credit' | 'subRemove'>(kind: K, items: readonly BatchItem<K>[]): void {
 		const envelope = ENVELOPE_BYTES[kind];
 		for (const item of items) {
 			const itemBytes = byteLengthUtf8(JSON.stringify(item));
@@ -114,73 +130,46 @@ export function chunkControlFrames(
 			if (singleBytes > maxFrameBytes) {
 				// SAFETY: kind and item belong to the same discriminated ActiveBatch branch.
 				callbacks.onOversizedFrame(batchToFrame({ kind, items: [item], bytes: singleBytes } as ActiveBatch));
-				continue;
-			}
-			if (active && active.kind === kind && active.bytes + 1 + itemBytes <= maxFrameBytes) {
-				// SAFETY: active.kind === kind narrows active.items to the matching array type for item.
-				(active.items as (typeof item)[]).push(item);
-				active.bytes += 1 + itemBytes;
 			} else {
-				seal();
-				// SAFETY: kind and item belong to the same discriminated ActiveBatch branch.
-				active = { kind, items: [item], bytes: singleBytes } as ActiveBatch;
-			}
-		}
-	}
-
-	function appendSubAdd(items: readonly SubAddSpec[]): void {
-		const envelope = ENVELOPE_BYTES.subAdd;
-		for (const rawItem of items) {
-			let item = rawItem;
-			let itemBytes = byteLengthUtf8(JSON.stringify(item));
-			if (envelope + itemBytes > maxFrameBytes) {
-				item = stripSubAdd(item);
-				itemBytes = byteLengthUtf8(JSON.stringify(item));
-				if (envelope + itemBytes > maxFrameBytes) {
-					callbacks.onOversizedSub(rawItem);
-					continue;
-				}
-			}
-			const singleBytes = envelope + itemBytes;
-			if (
-				active?.kind === 'subAdd' &&
-				!active.subIds.has(item.subId) &&
-				active.bytes + 1 + itemBytes <= maxFrameBytes
-			) {
-				active.items.push(item);
-				active.bytes += 1 + itemBytes;
-				active.subIds.add(item.subId);
-			} else {
-				seal();
-				active = { kind: 'subAdd', items: [item], bytes: singleBytes, subIds: new Set([item.subId]) };
+				pushItem(kind, item, itemBytes, singleBytes);
 			}
 		}
 	}
 
 	for (const frame of frames) {
-		if (frame.t === 'ack') {
-			appendCompound('ack', frame.items);
-		} else if (frame.t === 'credit') {
-			appendCompound('credit', frame.items);
+		if (frame.t === 'ack' || frame.t === 'credit') {
+			appendCompound(frame.t, frame.items);
 		} else if (frame.t === 'sub') {
 			if (frame.remove) {
 				appendCompound('subRemove', frame.remove);
 			}
 			if (frame.add) {
-				appendSubAdd(frame.add);
+				for (const rawItem of frame.add) {
+					let item = rawItem;
+					let itemBytes = byteLengthUtf8(JSON.stringify(item));
+					if (ENVELOPE_BYTES.subAdd + itemBytes > maxFrameBytes) {
+						item = stripSubAdd(item);
+						itemBytes = byteLengthUtf8(JSON.stringify(item));
+						if (ENVELOPE_BYTES.subAdd + itemBytes > maxFrameBytes) {
+							callbacks.onOversizedSub(rawItem);
+							continue;
+						}
+					}
+					pushItem('subAdd', item, itemBytes, ENVELOPE_BYTES.subAdd + itemBytes, item.subId);
+				}
 			}
 		} else {
 			seal();
 			const bytes = byteLengthUtf8(encodeWireFrame(frame));
 			if (bytes > maxFrameBytes) {
 				callbacks.onOversizedFrame(frame);
-				continue;
+			} else {
+				emitFrame(frame, bytes);
 			}
-			emitFrame(frame, bytes);
 		}
 	}
 	seal();
-	if (currentChunk.length > 0) {
+	if (currentChunk.length) {
 		chunks.push(currentChunk);
 	}
 	return chunks;

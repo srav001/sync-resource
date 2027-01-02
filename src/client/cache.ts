@@ -85,12 +85,14 @@ function sameIdentity(a: CacheIdentity, b: CacheIdentity): boolean {
 	return a.contractVersion === b.contractVersion && a.principalKey === b.principalKey && a.scopeKey === b.scopeKey;
 }
 
-function tokenOf(entry?: CacheEntry): string | undefined {
-	return isJsonObject(entry) && 'fenced' in entry && isString(entry.token) ? entry.token : undefined;
+function fencedToken(entry: CacheEntry | undefined, field: 'token' | 'epochToken'): string | undefined {
+	return isJsonObject(entry) && 'fenced' in entry && isString(entry[field]) ? entry[field] : undefined;
 }
 
-function epochTokenOf(entry?: CacheEntry): string | undefined {
-	return isJsonObject(entry) && 'fenced' in entry && isString(entry.epochToken) ? entry.epochToken : undefined;
+function scopeAllowed(scope: CacheEntry | undefined, permit?: CachePermit): boolean {
+	return (
+		fencedToken(scope, 'token') === permit?.scopeToken && fencedToken(scope, 'epochToken') === permit?.epochToken
+	);
 }
 
 function canSave(
@@ -155,6 +157,17 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 		transaction<void>('readwrite', (store) => {
 			store.get(key, (entry) => store.put(key, tombstone(entry, info)));
 		});
+	const withScope = <T>(
+		mode: CacheTransactionMode,
+		key: string,
+		identity: CacheIdentity,
+		use: (store: CacheStore, scope: CacheEntry | undefined, entry: CacheEntry | undefined) => T
+	) =>
+		transaction<T>(mode, (store, set) => {
+			store.get(scopeKey(identity), (scope) => {
+				store.get(key, (entry) => set(use(store, scope, entry)));
+			});
+		});
 	const evictScope = (identity: CacheIdentity, info?: CacheFence) =>
 		transaction<void>('readwrite', (store) => {
 			const key = scopeKey(identity);
@@ -167,7 +180,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						principalKey: epochFence.principalKey,
 						accessGen: Math.max(epochFence.accessGen, existing?.accessGen ?? 0),
 						revokedAt: Date.now(),
-						token: tokenOf(existing),
+						token: fencedToken(existing, 'token'),
 						epochToken: crypto.randomUUID()
 					})
 				);
@@ -194,66 +207,44 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 				store.get(key, (entry) => set(recordOf(entry)))
 			),
 		readForOpen: (key, identity) =>
-			transaction<CacheOpen>('readonly', (store, set) => {
-				store.get(scopeKey(identity), (scope) => {
-					store.get(key, (entry) => {
-						const minimumAccessGen =
-							entry && ('fenced' in entry || sameIdentity(entry, identity)) ? entry.accessGen : undefined;
-						set({
-							record: recordOf(entry),
-							permit: {
-								keyToken: tokenOf(entry),
-								scopeToken: tokenOf(scope),
-								epochToken: epochTokenOf(scope),
-								minimumAccessGen
-							}
-						});
-					});
-				});
-			}),
+			withScope('readonly', key, identity, (_store, scope, entry) => ({
+				record: recordOf(entry),
+				permit: {
+					keyToken: fencedToken(entry, 'token'),
+					scopeToken: fencedToken(scope, 'token'),
+					epochToken: fencedToken(scope, 'epochToken'),
+					minimumAccessGen:
+						entry && ('fenced' in entry || sameIdentity(entry, identity)) ? entry.accessGen : undefined
+				}
+			})),
 		saveAtomic: (key, record, expected, permit) =>
-			transaction<boolean>('readwrite', (store, set) => {
-				store.get(scopeKey(record), (scope) => {
-					store.get(key, (entry) => {
-						const positioned =
-							permit?.minimumAccessGen === undefined
-								? record
-								: {
-										...record,
-										accessGen: Math.max(permit.minimumAccessGen, record.accessGen ?? 0)
-									};
-						const accepted =
-							tokenOf(scope) === permit?.scopeToken &&
-							epochTokenOf(scope) === permit?.epochToken &&
-							canSave(entry, positioned, expected, permit?.keyToken);
-						if (accepted) {
-							store.put(key, positioned);
-						}
-						set(accepted);
-					});
-				});
+			withScope('readwrite', key, record, (store, scope, entry) => {
+				const positioned =
+					permit?.minimumAccessGen === undefined
+						? record
+						: { ...record, accessGen: Math.max(permit.minimumAccessGen, record.accessGen ?? 0) };
+				const accepted = scopeAllowed(scope, permit) && canSave(entry, positioned, expected, permit?.keyToken);
+				if (accepted) {
+					store.put(key, positioned);
+				}
+				return accepted;
 			}),
 		touchSavedAt: (key, touch, permit) =>
-			transaction<boolean>('readwrite', (store, set) => {
-				store.get(scopeKey(touch), (scope) => {
-					store.get(key, (entry) => {
-						const record = recordOf(entry);
-						const accepted =
-							tokenOf(scope) === permit?.scopeToken &&
-							epochTokenOf(scope) === permit?.epochToken &&
-							record !== undefined &&
-							sameIdentity(record, touch) &&
-							record.epoch === touch.epoch &&
-							(record.accessGen ?? 0) === touch.accessGen &&
-							record.checkpoint === touch.checkpoint &&
-							(record.savedAt ?? 0) === touch.fromSavedAt &&
-							touch.savedAt > touch.fromSavedAt;
-						if (accepted) {
-							store.put(key, { ...record, savedAt: touch.savedAt });
-						}
-						set(accepted);
-					});
-				});
+			withScope('readwrite', key, touch, (store, scope, entry) => {
+				const record = recordOf(entry);
+				const accepted =
+					scopeAllowed(scope, permit) &&
+					record !== undefined &&
+					sameIdentity(record, touch) &&
+					record.epoch === touch.epoch &&
+					(record.accessGen ?? 0) === touch.accessGen &&
+					record.checkpoint === touch.checkpoint &&
+					(record.savedAt ?? 0) === touch.fromSavedAt &&
+					touch.savedAt > touch.fromSavedAt;
+				if (accepted) {
+					store.put(key, { ...record, savedAt: touch.savedAt });
+				}
+				return accepted;
 			}),
 		fence,
 		fenceScope: (info) => evictScope(info, info),
@@ -307,9 +298,7 @@ export class CacheWorkQueue {
 
 	read<T>(key: string, work: () => Promise<T>): Promise<T> {
 		const result = this.#after(key, work);
-		const done = settled(result, () => {
-			this.#reads.delete(done);
-		});
+		const done = settled(result, () => this.#reads.delete(done));
 		this.#reads.add(done);
 		return result;
 	}

@@ -1,6 +1,6 @@
-import type { CacheAdvanceResult, CachedWindowRecord, ClientCommand } from '../core/client-kernel.ts';
+import type { CachedWindowRecord, ClientCommand, ClientKernel } from '../core/client-kernel.ts';
 import type { LockAdapter } from '../core/leader.ts';
-import { isBoolean, isFiniteNumber, isJsonObject, isJsonValue, isString } from '../shared/index.ts';
+import { isBoolean, isFiniteNumber, isJsonObject, isJsonValue, isString, stableJson } from '../shared/index.ts';
 import type { JsonArray, JsonObject, JsonValue, SortKey } from '../shared/index.ts';
 import type { CacheAdapter, CachePermit, CacheWorkQueue } from './cache.ts';
 
@@ -8,349 +8,155 @@ type SaveCommand = Extract<ClientCommand, { type: 'saveCache' }>;
 export type SaveSource = 'delta' | 'open' | 'refresh';
 type ScheduledSaveCommand = SaveCommand & { readonly source: SaveSource };
 
-const MAX_JSON_DEPTH = 128;
+export interface WindowCacheMeta {
+	readonly permit?: CachePermit;
+	readonly freshness?: number;
+}
+
 const INVALID = Symbol('invalid');
+const REQUIRED_RECORD_STRINGS = [
+	'contractVersion',
+	'principalKey',
+	'feedName',
+	'scopeKey',
+	'queryKey',
+	'epoch',
+	'next'
+] as const;
+const OPTIONAL_RECORD_NUMBERS = ['accessGen', 'savedAt', 'snapshotSeq'] as const;
 
-function isCallable(value: unknown): value is (...args: never[]) => unknown {
-	return typeof value === 'function';
-}
+type ValueGuard<T> = (value: unknown) => value is T;
 
-function ownProp(target: JsonObject | JsonArray, key: string | number): unknown {
+function own(target: JsonObject | JsonArray, key: string | number): unknown {
 	const desc = Object.getOwnPropertyDescriptor(target, key);
-	if (!desc) {
-		return undefined;
-	}
-	return Object.hasOwn(desc, 'value') ? desc.value : INVALID;
+	return !desc ? undefined : Object.hasOwn(desc, 'value') ? desc.value : INVALID;
 }
 
-function hasInvalidToJson(value: JsonObject | JsonArray): boolean {
-	if (!Object.hasOwn(value, 'toJSON')) {
-		return false;
-	}
-	const desc = Object.getOwnPropertyDescriptor(value, 'toJSON');
-	return Boolean(desc && (!Object.hasOwn(desc, 'value') || isCallable(desc.value)));
+function opt<T>(value: unknown, check: ValueGuard<T>): value is T | undefined {
+	return value === undefined || check(value);
 }
 
-function isPlainObject(value: unknown): value is JsonObject {
+function plainObj(value: unknown): value is JsonObject {
 	if (!isJsonObject(value)) {
 		return false;
 	}
 	const proto: unknown = Object.getPrototypeOf(value);
-	return (proto === Object.prototype || proto === null) && !hasInvalidToJson(value);
+	return proto === Object.prototype || proto === null;
 }
 
-function isPlainArray(value: unknown): value is JsonArray {
-	return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype && !hasInvalidToJson(value);
+function everyOwn<T>(value: unknown, check: ValueGuard<T>): value is JsonObject {
+	return plainObj(value) && Object.keys(value).every((key) => check(own(value, key)));
 }
 
-function isValidSortKey(value: unknown): value is SortKey {
-	if (!isPlainArray(value)) {
+function everyIndex<T>(value: unknown, check: ValueGuard<T>): value is JsonArray {
+	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Object.hasOwn(value, 'toJSON')) {
 		return false;
 	}
 	for (let i = 0; i < value.length; i++) {
-		const item = ownProp(value, i);
-		if (!isString(item) && !isFiniteNumber(item)) {
+		if (!check(own(value, i))) {
 			return false;
 		}
 	}
 	return true;
 }
 
-function isValidCachedRow(value: unknown): value is CachedWindowRecord['rows'][string] {
-	if (!isPlainObject(value)) {
-		return false;
-	}
-	const row = ownProp(value, 'row');
-	const rev = ownProp(value, 'rev');
-	const sortKey = ownProp(value, 'sortKey');
-	const sourceScope = ownProp(value, 'sourceScope');
-	const textGenerations = ownProp(value, 'textGenerations');
-	if (
-		row === INVALID ||
-		!isJsonValue(row) ||
-		!isFiniteNumber(rev) ||
-		(sortKey !== undefined && !isValidSortKey(sortKey)) ||
-		(sourceScope !== undefined && !isString(sourceScope))
-	) {
-		return false;
-	}
-	if (textGenerations !== undefined) {
-		if (!isPlainObject(textGenerations)) {
-			return false;
-		}
-		for (const key of Object.keys(textGenerations)) {
-			if (!isFiniteNumber(ownProp(textGenerations, key))) {
-				return false;
-			}
-		}
-	}
-	return true;
+function isValidSortKey(value: unknown): value is SortKey {
+	return everyIndex(value, (item): item is string | number => isString(item) || isFiniteNumber(item));
 }
 
-function isValidCachedRows(value: unknown): value is CachedWindowRecord['rows'] {
-	if (!isPlainObject(value)) {
-		return false;
-	}
-	for (const key of Object.keys(value)) {
-		if (!isValidCachedRow(ownProp(value, key))) {
-			return false;
-		}
-	}
-	return true;
+function isValidCachedRows(value: unknown): value is JsonObject {
+	return everyOwn(
+		value,
+		(item): item is JsonObject =>
+			plainObj(item) &&
+			isJsonValue(own(item, 'row')) &&
+			isFiniteNumber(own(item, 'rev')) &&
+			opt(own(item, 'sortKey'), isValidSortKey) &&
+			opt(own(item, 'sourceScope'), isString) &&
+			opt(own(item, 'textGenerations'), (textGen): textGen is JsonObject => everyOwn(textGen, isFiniteNumber))
+	);
 }
 
 export function isValidCachedWindowRecord(value: unknown): value is CachedWindowRecord {
-	if (!isPlainObject(value)) {
-		return false;
-	}
 	if (
-		!isString(ownProp(value, 'contractVersion')) ||
-		!isString(ownProp(value, 'principalKey')) ||
-		!isString(ownProp(value, 'feedName')) ||
-		!isString(ownProp(value, 'scopeKey')) ||
-		!isString(ownProp(value, 'queryKey')) ||
-		!isString(ownProp(value, 'epoch')) ||
-		!isFiniteNumber(ownProp(value, 'checkpoint')) ||
-		!isString(ownProp(value, 'next'))
+		!plainObj(value) ||
+		!isFiniteNumber(own(value, 'checkpoint')) ||
+		!REQUIRED_RECORD_STRINGS.every((key) => isString(own(value, key))) ||
+		!OPTIONAL_RECORD_NUMBERS.every((key) => opt(own(value, key), isFiniteNumber))
 	) {
 		return false;
 	}
-	const accessGen = ownProp(value, 'accessGen');
-	const savedAt = ownProp(value, 'savedAt');
-	const snapshotSeq = ownProp(value, 'snapshotSeq');
-	if (
-		(accessGen !== undefined && !isFiniteNumber(accessGen)) ||
-		(savedAt !== undefined && !isFiniteNumber(savedAt)) ||
-		(snapshotSeq !== undefined && !isFiniteNumber(snapshotSeq))
-	) {
-		return false;
-	}
-	const ids = ownProp(value, 'ids');
-	if (!isPlainArray(ids)) {
-		return false;
-	}
-	const rows = ownProp(value, 'rows');
-	if (!isPlainObject(rows) || !isValidCachedRows(rows)) {
-		return false;
-	}
-	for (let i = 0; i < ids.length; i++) {
-		const id = ownProp(ids, i);
-		if (!isString(id) || (Object.hasOwn(rows, id) && ownProp(rows, id) === INVALID)) {
-			return false;
-		}
-	}
-	const range = ownProp(value, 'range');
-	if (!isPlainObject(range)) {
-		return false;
-	}
-	const from = ownProp(range, 'from');
-	const to = ownProp(range, 'to');
-	const fromInclusive = ownProp(range, 'fromInclusive');
-	const toInclusive = ownProp(range, 'toInclusive');
-	if (
-		(from !== undefined && !isValidSortKey(from)) ||
-		(to !== undefined && !isValidSortKey(to)) ||
-		(fromInclusive !== undefined && !isBoolean(fromInclusive)) ||
-		(toInclusive !== undefined && !isBoolean(toInclusive))
-	) {
-		return false;
-	}
-	const bound = ownProp(value, 'bound');
-	if (bound !== undefined && !isValidSortKey(bound)) {
-		return false;
-	}
-	const meta = ownProp(value, 'meta');
-	if (meta !== undefined && (meta === INVALID || !isJsonValue(meta))) {
-		return false;
-	}
-	const attached = ownProp(value, 'attached');
-	if (attached !== undefined) {
-		if (!isPlainObject(attached)) {
-			return false;
-		}
-		for (const kind of Object.keys(attached)) {
-			if (!isValidCachedRows(ownProp(attached, kind))) {
-				return false;
-			}
-		}
-	}
-	return true;
+	const rows = own(value, 'rows');
+	const range = own(value, 'range');
+	return (
+		isValidCachedRows(rows) &&
+		everyIndex(own(value, 'ids'), (id): id is string => isString(id) && own(rows, id) !== INVALID) &&
+		plainObj(range) &&
+		opt(own(range, 'from'), isValidSortKey) &&
+		opt(own(range, 'to'), isValidSortKey) &&
+		opt(own(range, 'fromInclusive'), isBoolean) &&
+		opt(own(range, 'toInclusive'), isBoolean) &&
+		opt(own(value, 'bound'), isValidSortKey) &&
+		opt(own(value, 'meta'), isJsonValue) &&
+		opt(own(value, 'attached'), (attached): attached is JsonObject => everyOwn(attached, isValidCachedRows))
+	);
 }
 
-function sortedKeys<T>(obj: Readonly<Record<string, T>>): string[] {
-	const keys = Object.keys(obj);
-	if (keys.length > 1) {
-		keys.sort();
-	}
-	return keys;
+function optJson(value: JsonValue | undefined): JsonValue {
+	return value === undefined ? 0 : [1, value];
 }
 
-// PERF: Local-register dual 32-bit Math.imul streaming hasher avoids BigInt heap allocations and intermediate JSON strings.
+function sortedEntries<T>(obj: Readonly<Record<string, T>>): [string, T][] {
+	return Object.entries(obj).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function cachedRowsJson(rows: CachedWindowRecord['rows']): JsonValue {
+	return sortedEntries(rows).map(([key, item]) => [
+		key,
+		stableJson(item.row),
+		item.rev,
+		optJson(item.sortKey),
+		optJson(item.sourceScope),
+		optJson(item.textGenerations)
+	]);
+}
+
 export function recordFingerprint(record: CachedWindowRecord): string {
-	let h1 = 0x811c9dc5;
-	let h2 = 0x9e3779b9;
-	let len = 0;
-	const ancestors = new Set<object>();
-
-	function mix(value: number): void {
-		len++;
-		h1 = Math.imul(h1 ^ value, 0x01000193);
-		const m = Math.imul(h2 ^ value, 0x85ebca6b);
-		h2 = (m << 13) | (m >>> 19);
-	}
-
-	function str(value: string): void {
-		if (!isString(value)) {
-			throw new TypeError('Expected a JSON string.');
-		}
-		mix(0x53);
-		mix(value.length);
-		for (let i = 0; i < value.length; i++) {
-			mix(value.charCodeAt(i));
-		}
-	}
-
-	function num(value: number): void {
-		if (!isFiniteNumber(value)) {
-			throw new TypeError('Expected a finite JSON number.');
-		}
-		mix(0x4e);
-		// EDGE_CASE: JSON canonicalizes -0 to 0.
-		const n = value === 0 ? 0 : value;
-		if (Number.isInteger(n) && n >= -0x80000000 && n <= 0x7fffffff) {
-			mix(0x49);
-			mix(n | 0);
-		} else {
-			str(String(n));
-		}
-	}
-
-	function json(value: JsonValue): void {
-		if (ancestors.size > MAX_JSON_DEPTH) {
-			throw new TypeError('Expected a plain JSON value.');
-		}
-		if (value === null) {
-			mix(0x4c);
-		} else if (isString(value)) {
-			str(value);
-		} else if (isBoolean(value)) {
-			mix(value ? 0x54 : 0x46);
-		} else if (isFiniteNumber(value)) {
-			num(value);
-		} else {
-			const array = Array.isArray(value);
-			if ((!array && !isJsonObject(value)) || ancestors.has(value)) {
-				throw new TypeError('Expected a plain JSON value.');
-			}
-			const proto: unknown = Object.getPrototypeOf(value);
-			if (
-				(array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) ||
-				hasInvalidToJson(value)
-			) {
-				throw new TypeError('Expected a plain JSON value.');
-			}
-			ancestors.add(value);
-			if (array) {
-				mix(0x5b);
-				mix(value.length);
-				for (let i = 0; i < value.length; i++) {
-					if (!Object.hasOwn(value, i)) {
-						throw new TypeError('Expected a plain JSON array.');
-					}
-					json(value[i]!);
-				}
-				mix(0x5d);
-			} else {
-				const keys = sortedKeys(value);
-				mix(0x7b);
-				mix(keys.length);
-				for (let i = 0; i < keys.length; i++) {
-					const key = keys[i]!;
-					str(key);
-					json(value[key]!);
-				}
-				mix(0x7d);
-			}
-			ancestors.delete(value);
-		}
-	}
-
-	function opt(value: JsonValue | undefined): void {
-		if (value === undefined) {
-			mix(0x55);
-		} else {
-			mix(0x50);
-			json(value);
-		}
-	}
-
-	function rows(map: Readonly<Record<string, CachedWindowRecord['rows'][string]>>): void {
-		if (!isJsonObject(map)) {
-			throw new TypeError('Expected cached rows object.');
-		}
-		const keys = sortedKeys(map);
-		mix(0x52);
-		mix(keys.length);
-		for (let i = 0; i < keys.length; i++) {
-			const key = keys[i]!;
-			const item = map[key];
-			if (!isJsonObject(item)) {
-				throw new TypeError('Expected cached row object.');
-			}
-			str(key);
-			json(item.row);
-			num(item.rev);
-			opt(item.sortKey);
-			opt(item.sourceScope);
-			opt(item.textGenerations);
-		}
-	}
-
 	if (record.savedAt !== undefined && !isFiniteNumber(record.savedAt)) {
 		throw new TypeError('Expected finite cached savedAt.');
 	}
 	const accessGen = record.accessGen ?? 0;
-	str(record.contractVersion);
-	str(record.principalKey);
-	str(record.feedName);
-	str(record.scopeKey);
-	str(record.queryKey);
-	str(record.epoch);
-	num(record.checkpoint);
-	num(accessGen);
-	if (!Array.isArray(record.ids)) {
-		throw new TypeError('Expected cached ids array.');
+	const json = stableJson([
+		record.contractVersion,
+		record.principalKey,
+		record.feedName,
+		record.scopeKey,
+		record.queryKey,
+		record.epoch,
+		record.checkpoint,
+		accessGen,
+		record.ids,
+		cachedRowsJson(record.rows),
+		[
+			optJson(record.range.from),
+			optJson(record.range.to),
+			optJson(record.range.fromInclusive),
+			optJson(record.range.toInclusive)
+		],
+		optJson(record.bound),
+		record.next,
+		record.meta === undefined ? 0 : [1, stableJson(record.meta)],
+		record.attached ? sortedEntries(record.attached).map(([kind, rows]) => [kind, cachedRowsJson(rows)]) : 0
+	]);
+	let h1 = 0x811c9dc5;
+	let h2 = 0x9e3779b9;
+	for (let i = 0; i < json.length; i++) {
+		const c = json.charCodeAt(i);
+		h1 = Math.imul(h1 ^ c, 0x01000193);
+		const m = Math.imul(h2 ^ c, 0x85ebca6b);
+		h2 = (m << 13) | (m >>> 19);
 	}
-	num(record.ids.length);
-	for (let i = 0; i < record.ids.length; i++) {
-		str(record.ids[i]!);
-	}
-	rows(record.rows);
-	if (!isJsonObject(record.range)) {
-		throw new TypeError('Expected cached range object.');
-	}
-	opt(record.range.from);
-	opt(record.range.to);
-	opt(record.range.fromInclusive);
-	opt(record.range.toInclusive);
-	opt(record.bound);
-	str(record.next);
-	opt(record.meta);
-	if (record.attached === undefined) {
-		mix(0x55);
-	} else {
-		if (!isJsonObject(record.attached)) {
-			throw new TypeError('Expected cached attached object.');
-		}
-		const kinds = sortedKeys(record.attached);
-		num(kinds.length);
-		for (let i = 0; i < kinds.length; i++) {
-			const kind = kinds[i]!;
-			str(kind);
-			rows(record.attached[kind]!);
-		}
-	}
-	return `${record.epoch}\0${record.checkpoint}\0${accessGen}\0${len}\0${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+	return `${record.epoch}\0${record.checkpoint}\0${accessGen}\0${json.length}\0${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
 let pendingFlush: Promise<void> | undefined;
@@ -382,15 +188,6 @@ export function flushMessages(): Promise<void> {
 	return pendingFlush;
 }
 
-function safeRecordFingerprint(record: CachedWindowRecord, onError: (cause: unknown) => void): string | undefined {
-	try {
-		return recordFingerprint(record);
-	} catch (cause) {
-		onError(cause);
-		return undefined;
-	}
-}
-
 interface CachePosition {
 	readonly accessGen: number;
 	readonly epoch: string;
@@ -410,20 +207,12 @@ function recordPosition(record: CachedWindowRecord): CachePosition {
 }
 
 // EDGE_CASE: > 0 keeps existing, < 0 lets incoming win, 0 if equal; at the same accessGen, a different epoch lets incoming win.
-function compareCachePosition(existing: CachePosition, incoming: CachePosition): number {
-	if (existing.accessGen !== incoming.accessGen) {
-		return existing.accessGen - incoming.accessGen;
-	}
-	if (existing.epoch !== incoming.epoch) {
-		return -1;
-	}
-	if (existing.savedAt !== incoming.savedAt) {
-		return existing.savedAt - incoming.savedAt;
-	}
-	if (existing.checkpoint !== incoming.checkpoint) {
-		return existing.checkpoint - incoming.checkpoint;
-	}
-	return existing.rowCount - incoming.rowCount;
+function compareCachePosition(a: CachePosition, b: CachePosition): number {
+	return a.accessGen !== b.accessGen
+		? a.accessGen - b.accessGen
+		: a.epoch !== b.epoch
+			? -1
+			: a.savedAt - b.savedAt || a.checkpoint - b.checkpoint || a.rowCount - b.rowCount;
 }
 
 function isNewerHydration(pos: CachePosition | undefined, loadedPos: CachePosition): boolean {
@@ -433,33 +222,7 @@ function isNewerHydration(pos: CachePosition | undefined, loadedPos: CachePositi
 	);
 }
 
-function canAdvanceDelta(existingPos: CachePosition, incomingPos: CachePosition, source: SaveSource): boolean {
-	return (
-		source === 'delta' &&
-		existingPos.accessGen === incomingPos.accessGen &&
-		existingPos.epoch === incomingPos.epoch &&
-		incomingPos.checkpoint > existingPos.checkpoint
-	);
-}
-
-function shouldSkipPersist(
-	existingPos: CachePosition,
-	existingFp: string | undefined,
-	incomingPos: CachePosition,
-	incomingFp: string,
-	allowSameContentAdvance: boolean
-): boolean {
-	const cmp = compareCachePosition(existingPos, incomingPos);
-	if (cmp > 0) {
-		return true;
-	}
-	if (existingFp === incomingFp) {
-		return !allowSameContentAdvance || existingPos.savedAt >= incomingPos.savedAt;
-	}
-	return cmp >= 0;
-}
-
-type CacheRecordAdvancer = (base: CachedWindowRecord) => CacheAdvanceResult;
+type CacheRecordAdvancer = NonNullable<ReturnType<ClientKernel['captureCacheAdvancer']>>;
 
 interface CapturedSave {
 	readonly record: CachedWindowRecord;
@@ -516,32 +279,19 @@ interface CacheKeySlot {
 	persisted?: PersistedCacheState;
 }
 
-export function effectiveAccessGen(accessGen: number | undefined, permit?: CachePermit): number {
-	const current = accessGen ?? 0;
-	return permit?.minimumAccessGen !== undefined && current < permit.minimumAccessGen
-		? permit.minimumAccessGen
-		: current;
+function effectiveAccessGen(accessGen = 0, permit?: CachePermit): number {
+	return Math.max(accessGen, permit?.minimumAccessGen ?? 0);
 }
 
-export function positionCacheRecord(
-	record: CachedWindowRecord,
-	permit?: CachePermit,
-	savedAt?: number
-): CachedWindowRecord {
+function positionCacheRecord(record: CachedWindowRecord, permit?: CachePermit, savedAt?: number): CachedWindowRecord {
 	const accessGen = effectiveAccessGen(record.accessGen, permit);
-	const needsAccessGen = accessGen !== (record.accessGen ?? 0);
-	const needsSavedAt = savedAt !== undefined && savedAt !== record.savedAt;
-	if (!needsAccessGen && !needsSavedAt) {
-		return record;
-	}
-	return needsSavedAt
-		? needsAccessGen
-			? { ...record, accessGen, savedAt }
-			: { ...record, savedAt }
-		: { ...record, accessGen };
+	const setGen = accessGen !== (record.accessGen ?? 0);
+	const setAt = savedAt !== undefined && savedAt !== record.savedAt;
+	return !setGen && !setAt ? record : { ...record, ...(setGen && { accessGen }), ...(setAt && { savedAt }) };
 }
 
 interface CacheSchedulerDeps {
+	readonly kernel: ClientKernel;
 	readonly cache: CacheAdapter;
 	readonly work: CacheWorkQueue;
 	readonly locks?: LockAdapter;
@@ -549,12 +299,8 @@ interface CacheSchedulerDeps {
 	readonly principalKey: string;
 	readonly debounceMs: number;
 	readonly isOwner: (key: string) => boolean;
+	readonly windowCache: (subId: string) => WindowCacheMeta | undefined;
 	readonly observeClock: (savedAt?: number) => void;
-	readonly isCurrent: (command: SaveCommand) => boolean;
-	readonly position: (command: SaveCommand) => CachePosition | undefined;
-	readonly capture: (command: ScheduledSaveCommand) => CapturedSave | undefined;
-	readonly captureAdvancer: (command: SaveCommand) => CacheRecordAdvancer | undefined;
-	readonly advanceRecord: (command: SaveCommand, base: CachedWindowRecord) => CacheAdvanceResult;
 	readonly onRemovalOverflow: (command: SaveCommand) => void;
 	readonly onPersisted?: (key: string, savedAt: number, snapshot: boolean) => void;
 	readonly onPersistedSnapshot?: (key: string, savedAt: number) => void;
@@ -575,21 +321,17 @@ export class CacheSaveScheduler {
 			return false;
 		}
 		const loadedPos = recordPosition(loaded);
-		if (
+		return (
 			isNewerHydration(slot.persisted?.position, loadedPos) ||
-			isNewerHydration(slot.inFlight?.position, loadedPos)
-		) {
-			return true;
-		}
-		const entry = slot.entry;
-		if (!entry) {
-			return false;
-		}
-		const entryPos =
-			entry.state === 'queued' && entry.capture
-				? recordPosition(entry.capture.record)
-				: this.#deps.position(entry.command);
-		return isNewerHydration(entryPos, loadedPos);
+			isNewerHydration(slot.inFlight?.position, loadedPos) ||
+			(slot.entry !== undefined &&
+				isNewerHydration(
+					slot.entry.state === 'queued' && slot.entry.capture
+						? recordPosition(slot.entry.capture.record)
+						: this.#position(slot.entry.command),
+					loadedPos
+				))
+		);
 	}
 
 	beginOpen(key: string, scopeKey: string): void {
@@ -599,14 +341,14 @@ export class CacheSaveScheduler {
 	}
 
 	finishOpen(key: string, loaded: CachedWindowRecord): boolean {
-		const fingerprint = safeRecordFingerprint(loaded, this.#deps.onError);
+		const fingerprint = this.#fingerprint(loaded);
 		if (fingerprint === undefined) {
 			return false;
 		}
 		const slot = this.#slot(key);
 		slot.scopeKey = loaded.scopeKey;
 		const loadedPos = recordPosition(loaded);
-		if (slot.persisted === undefined || compareCachePosition(slot.persisted.position, loadedPos) < 0) {
+		if (!slot.persisted || compareCachePosition(slot.persisted.position, loadedPos) < 0) {
 			slot.persisted = { position: loadedPos, fingerprint };
 		}
 		return true;
@@ -614,21 +356,21 @@ export class CacheSaveScheduler {
 
 	untrackKey(key: string): void {
 		const slot = this.#slots.get(key);
-		if (!slot) {
-			return;
+		if (slot) {
+			if (slot.tracked > 0) {
+				slot.tracked--;
+			}
+			this.#pruneSlot(key, slot);
 		}
-		if (slot.tracked > 0) {
-			slot.tracked--;
-		}
-		this.#pruneSlot(key, slot);
 	}
 
 	schedule(key: string, incoming: ScheduledSaveCommand): void {
+		const deps = this.#deps;
 		const slot = this.#slot(key);
 		slot.scopeKey = incoming.scopeKey;
 		const existing = slot.entry;
 		if (existing && this.#tryKeepExisting(existing, incoming)) {
-			if (incoming.immediate && existing.state === 'scheduled' && this.#deps.isOwner(key)) {
+			if (incoming.immediate && existing.state === 'scheduled' && deps.isOwner(key)) {
 				this.#flushEntry(key, slot, existing, false);
 			}
 			return;
@@ -641,24 +383,22 @@ export class CacheSaveScheduler {
 		const command = promotedRefresh
 			? { ...incoming, source: 'refresh' as const, immediate: existing.command.immediate }
 			: incoming;
-		const incomingPos = promotedRefresh ? this.#deps.position(incoming) : undefined;
-		const pendingDelta: PendingDelta | undefined =
-			incomingPos !== undefined
-				? { command: incoming, accessGen: incomingPos.accessGen, checkpoint: incomingPos.checkpoint }
-				: undefined;
-		const owned = this.#deps.isOwner(key);
-		const persistNonOwner =
-			command.source === 'refresh' || (command.source === 'open' && Boolean(this.#deps.locks));
+		const incomingPos = promotedRefresh ? this.#position(incoming) : undefined;
+		const pendingDelta = incomingPos && {
+			command: incoming,
+			accessGen: incomingPos.accessGen,
+			checkpoint: incomingPos.checkpoint
+		};
+		const owned = deps.isOwner(key);
+		const persistNonOwner = command.source === 'refresh' || (command.source === 'open' && Boolean(deps.locks));
 		if (!owned && !persistNonOwner) {
 			if (existing?.state !== 'queued' || !existing.capture) {
 				this.#demote(slot, existing, command, pendingDelta);
 			}
 			return;
 		}
-		if (command.immediate || this.#deps.debounceMs <= 0 || !owned) {
-			if (existing) {
-				this.#clearTimer(existing);
-			}
+		if (command.immediate || deps.debounceMs <= 0 || !owned) {
+			this.#clearTimer(existing);
 			this.#enqueue(key, slot, command, pendingDelta);
 			return;
 		}
@@ -673,16 +413,15 @@ export class CacheSaveScheduler {
 			return;
 		}
 		const timer = setTimeout(() => {
-			const currentSlot = this.#slots.get(key);
-			const current = currentSlot?.entry;
-			if (currentSlot && current?.state === 'scheduled' && current.timer === timer) {
-				if (this.#deps.isOwner(key)) {
-					this.#enqueue(key, currentSlot, current.command, current.pendingDelta);
+			const current = slot.entry;
+			if (this.#slots.get(key) === slot && current?.state === 'scheduled' && current.timer === timer) {
+				if (deps.isOwner(key)) {
+					this.#enqueue(key, slot, current.command, current.pendingDelta);
 				} else {
-					this.#demote(currentSlot, current, current.command, current.pendingDelta);
+					this.#demote(slot, current, current.command, current.pendingDelta);
 				}
 			}
-		}, this.#deps.debounceMs);
+		}, deps.debounceMs);
 		slot.entry = { state: 'scheduled', timer, command, pendingDelta };
 	}
 
@@ -727,44 +466,31 @@ export class CacheSaveScheduler {
 		}
 	}
 
-	flushAll(captureNow: boolean): void {
+	flushAll(captureNow: boolean, onActive?: (key: string, savedAt: number, snapshot: boolean) => void): void {
 		for (const [key, slot] of this.#slots) {
 			if (captureNow && slot.inFlight) {
 				this.#captureActive(slot.inFlight);
 			}
 			const entry = slot.entry;
-			if (!entry) {
-				continue;
-			}
-			if (captureNow) {
-				this.#captureDelta(entry.pendingDelta);
-			}
-			if (entry.state !== 'dirty') {
-				this.#flushEntry(key, slot, entry, captureNow);
-			}
-		}
-	}
-
-	activeSavedAt(): readonly (readonly [string, number, boolean])[] {
-		const out: [string, number, boolean][] = [];
-		for (const [key, slot] of this.#slots) {
-			if (slot.activeWrites === 0) {
-				continue;
-			}
-			const entry = slot.entry;
-			const active = slot.inFlight;
-			if (entry?.state === 'queued' && entry.capture) {
-				const savedAt = entry.capture.record.savedAt;
-				if (savedAt !== undefined && !entry.teardownAnnounced) {
-					entry.teardownAnnounced = true;
-					out.push([key, savedAt, entry.command.source !== 'delta']);
+			if (entry) {
+				if (captureNow) {
+					this.#captureDelta(entry.pendingDelta);
 				}
-			} else if (active && !active.teardownAnnounced) {
-				active.teardownAnnounced = true;
-				out.push([key, active.position.savedAt, active.command.source !== 'delta']);
+				if (entry.state !== 'dirty') {
+					this.#flushEntry(key, slot, entry, captureNow);
+				}
+			}
+			if (onActive && slot.activeWrites) {
+				const next = slot.entry;
+				const active = slot.inFlight;
+				const target = next?.state === 'queued' && next.capture ? next : active;
+				const savedAt = target === next ? next?.capture?.record.savedAt : active?.position.savedAt;
+				if (target && savedAt !== undefined && !target.teardownAnnounced) {
+					target.teardownAnnounced = true;
+					onActive(key, savedAt, target.command.source !== 'delta');
+				}
 			}
 		}
-		return out;
 	}
 
 	cancelDisposed(scopeKey: string, isDisposed: (subId: string) => boolean): void {
@@ -808,6 +534,47 @@ export class CacheSaveScheduler {
 		}
 	}
 
+	#isCurrent(command: SaveCommand): boolean {
+		return this.#deps.kernel.scopeAccessGen(command.scopeKey) === command.accessGen;
+	}
+
+	#position(command: SaveCommand): CachePosition | undefined {
+		const pos = this.#deps.kernel.windowCachePosition(command.subId, command);
+		if (!pos) {
+			return undefined;
+		}
+		const meta = this.#deps.windowCache(command.subId);
+		return {
+			accessGen: effectiveAccessGen(pos.accessGen, meta?.permit),
+			epoch: pos.epoch,
+			checkpoint: pos.checkpoint,
+			savedAt: meta?.freshness ?? 0,
+			rowCount: pos.rowCount
+		};
+	}
+
+	#capture(command: SaveCommand): CapturedSave | undefined {
+		const record = this.#deps.kernel.exportCacheRecord(command.subId, this.#deps.principalKey, command);
+		if (!record) {
+			return undefined;
+		}
+		const meta = this.#deps.windowCache(command.subId);
+		return { record: positionCacheRecord(record, meta?.permit, meta?.freshness), permit: meta?.permit };
+	}
+
+	#captureAdvancer(command: SaveCommand): CacheRecordAdvancer | undefined {
+		return this.#deps.kernel.captureCacheAdvancer(command.subId, this.#deps.principalKey, command);
+	}
+
+	#fingerprint(record: CachedWindowRecord): string | undefined {
+		try {
+			return recordFingerprint(record);
+		} catch (cause) {
+			this.#deps.onError(cause);
+			return undefined;
+		}
+	}
+
 	#slot(key: string): CacheKeySlot {
 		let slot = this.#slots.get(key);
 		if (!slot) {
@@ -818,14 +585,14 @@ export class CacheSaveScheduler {
 	}
 
 	#pruneSlot(key: string, slot: CacheKeySlot): void {
-		if (slot.tracked === 0 && slot.activeWrites === 0 && !slot.entry && !slot.inFlight) {
+		if (!slot.tracked && !slot.activeWrites && !slot.entry && !slot.inFlight) {
 			this.#slots.delete(key);
 		}
 	}
 
 	#captureDelta(delta: PendingDelta | undefined, subId?: string): void {
 		if (delta && (subId === undefined || delta.command.subId === subId) && !delta.advance) {
-			delta.advance = this.#deps.captureAdvancer(delta.command);
+			delta.advance = this.#captureAdvancer(delta.command);
 		}
 	}
 
@@ -838,13 +605,15 @@ export class CacheSaveScheduler {
 			active.command.source === 'delta' &&
 			!active.ownAdvance
 		) {
-			active.ownAdvance = this.#deps.captureAdvancer(active.command);
+			active.ownAdvance = this.#captureAdvancer(active.command);
 		}
 		this.#captureDelta(active.pendingDelta, subId);
 	}
 
 	#advanceWith(delta: PendingDelta, base: CachedWindowRecord, permit?: CachePermit): CachedWindowRecord | undefined {
-		const result = delta.advance?.(base) ?? this.#deps.advanceRecord(delta.command, base);
+		const result =
+			delta.advance?.(base) ??
+			this.#deps.kernel.advanceCachedRecord(delta.command.subId, this.#deps.principalKey, base, delta.command);
 		if (result.status === 'advanced') {
 			return positionCacheRecord(result.record, permit);
 		}
@@ -855,38 +624,37 @@ export class CacheSaveScheduler {
 	}
 
 	#tryKeepExisting(existing: CacheSaveEntry, incoming: ScheduledSaveCommand): boolean {
-		const incomingPos = this.#deps.position(incoming);
+		const incomingPos = this.#position(incoming);
 		let existingPos: CachePosition | undefined;
 		if (existing.state === 'queued' && existing.capture) {
-			if (incomingPos === undefined) {
+			if (!incomingPos) {
 				return true;
 			}
 			existingPos = recordPosition(existing.capture.record);
-		} else if (existing.command.subId !== incoming.subId && incomingPos !== undefined) {
-			existingPos = this.#deps.position(existing.command);
+		} else if (existing.command.subId !== incoming.subId && incomingPos) {
+			existingPos = this.#position(existing.command);
 		}
-		if (
-			existingPos === undefined ||
-			incomingPos === undefined ||
-			compareCachePosition(existingPos, incomingPos) <= 0
-		) {
+		if (!existingPos || !incomingPos || compareCachePosition(existingPos, incomingPos) <= 0) {
 			return false;
 		}
-		if (canAdvanceDelta(existingPos, incomingPos, incoming.source)) {
-			const prevCheckpoint = existing.pendingDelta?.checkpoint ?? -1;
-			if (incomingPos.checkpoint >= prevCheckpoint) {
-				existing.pendingDelta = {
-					command: incoming,
-					accessGen: incomingPos.accessGen,
-					checkpoint: incomingPos.checkpoint
-				};
-			}
+		if (
+			incoming.source === 'delta' &&
+			existingPos.accessGen === incomingPos.accessGen &&
+			existingPos.epoch === incomingPos.epoch &&
+			incomingPos.checkpoint > existingPos.checkpoint &&
+			incomingPos.checkpoint >= (existing.pendingDelta?.checkpoint ?? -1)
+		) {
+			existing.pendingDelta = {
+				command: incoming,
+				accessGen: incomingPos.accessGen,
+				checkpoint: incomingPos.checkpoint
+			};
 		}
 		return true;
 	}
 
-	#clearTimer(entry: CacheSaveEntry): void {
-		if (entry.state === 'scheduled') {
+	#clearTimer(entry?: CacheSaveEntry): void {
+		if (entry?.state === 'scheduled') {
 			clearTimeout(entry.timer);
 		}
 	}
@@ -897,9 +665,7 @@ export class CacheSaveScheduler {
 		command: ScheduledSaveCommand,
 		pendingDelta?: PendingDelta
 	): void {
-		if (entry) {
-			this.#clearTimer(entry);
-		}
+		this.#clearTimer(entry);
 		slot.entry = { state: 'dirty', command, pendingDelta };
 	}
 
@@ -930,7 +696,7 @@ export class CacheSaveScheduler {
 	}
 
 	#recordPersisted(slot: CacheKeySlot, position: CachePosition, fingerprint: string): void {
-		if (slot.persisted === undefined || compareCachePosition(slot.persisted.position, position) <= 0) {
+		if (!slot.persisted || compareCachePosition(slot.persisted.position, position) <= 0) {
 			slot.persisted = { position, fingerprint };
 		}
 	}
@@ -950,16 +716,16 @@ export class CacheSaveScheduler {
 		}
 		if (entry.state === 'queued' && entry.capture) {
 			if (entry.command.source === 'delta' && !entry.ownAdvance) {
-				entry.ownAdvance = this.#deps.captureAdvancer(entry.command);
+				entry.ownAdvance = this.#captureAdvancer(entry.command);
 			}
 			return;
 		}
-		const capture = this.#deps.capture(entry.command);
+		const capture = this.#capture(entry.command);
 		if (!capture) {
 			this.#drop(key, slot, entry);
 			return;
 		}
-		const ownAdvance = entry.command.source === 'delta' ? this.#deps.captureAdvancer(entry.command) : undefined;
+		const ownAdvance = entry.command.source === 'delta' ? this.#captureAdvancer(entry.command) : undefined;
 		if (entry.state === 'queued') {
 			entry.capture = capture;
 			entry.ownAdvance = ownAdvance;
@@ -976,13 +742,14 @@ export class CacheSaveScheduler {
 		capture?: CapturedSave,
 		ownAdvance?: CacheRecordAdvancer
 	): void {
+		const deps = this.#deps;
 		const existing = slot.entry;
 		if (existing?.state === 'queued' && this.#replaceQueued(existing, command, pendingDelta, capture, ownAdvance)) {
 			return;
 		}
 		const queued: QueuedCacheEntry = {
 			state: 'queued',
-			barrier: this.#deps.work.barrier,
+			barrier: deps.work.barrier,
 			command,
 			capture,
 			ownAdvance,
@@ -995,21 +762,21 @@ export class CacheSaveScheduler {
 				return;
 			}
 			const latest = queued.command;
-			const owned = this.#deps.isOwner(key);
+			const owned = deps.isOwner(key);
 			if (!queued.capture && !owned && latest.source === 'delta') {
 				this.#demote(slot, queued, latest, queued.pendingDelta);
 				return;
 			}
 			slot.entry = undefined;
-			if (!this.#deps.isCurrent(latest)) {
+			if (!this.#isCurrent(latest)) {
 				return;
 			}
-			const resolved = queued.capture ?? this.#deps.capture(latest);
+			const resolved = queued.capture ?? this.#capture(latest);
 			if (!resolved) {
 				return;
 			}
-			let record = resolved.record;
-			const permit = resolved.permit;
+			let { record } = resolved;
+			const { permit } = resolved;
 			let incomingPos = recordPosition(record);
 			const active: ActiveCacheWrite = {
 				command: latest,
@@ -1020,41 +787,54 @@ export class CacheSaveScheduler {
 				teardownAnnounced: queued.teardownAnnounced
 			};
 			slot.inFlight = active;
+			const setRecord = (next: CachedWindowRecord) => {
+				record = next;
+				incomingPos = active.position = recordPosition(next);
+			};
+			const announce = (snapshot: boolean) => {
+				if (!active.teardownAnnounced) {
+					deps.onPersisted?.(key, incomingPos.savedAt, snapshot);
+				}
+			};
 			try {
-				const cache = this.#deps.cache;
+				const { cache, locks, version, principalKey } = deps;
 				const loadValid = async () => {
 					const loaded = await cache.load(key);
 					if (loaded !== undefined && !isValidCachedWindowRecord(loaded)) {
-						this.#deps.onError(new TypeError('Invalid cached window record.'));
+						deps.onError(new TypeError('Invalid cached window record.'));
 						return undefined;
 					}
 					return loaded;
 				};
-				const stored = this.#deps.locks ? await loadValid() : undefined;
-				if (this.#deps.locks && stored === undefined && !owned && latest.source === 'open') {
+				const stored = locks ? await loadValid() : undefined;
+				if (locks && stored === undefined && !owned && latest.source === 'open') {
 					if (!queued.capture && !slot.entry) {
 						this.#demote(slot, undefined, latest, active.pendingDelta);
 					}
 					return;
 				}
+				const loadBase = async (pos: CachePosition) => {
+					const base = stored ?? (await loadValid());
+					return base && compareCachePosition(recordPosition(base), pos) === 0 ? base : undefined;
+				};
 				const persisted = slot.persisted;
 				let existingPos: CachePosition | undefined;
 				let existingFp: string | undefined;
 				let regressed = false;
 				if (stored !== undefined) {
-					this.#deps.observeClock(stored.savedAt);
+					deps.observeClock(stored.savedAt);
 					existingPos = recordPosition(stored);
 					regressed =
 						persisted !== undefined &&
 						existingPos.epoch === persisted.position.epoch &&
 						existingPos.savedAt < persisted.position.savedAt;
-				} else if (!this.#deps.locks && persisted !== undefined) {
+				} else if (!locks && persisted) {
 					existingPos = persisted.position;
 					existingFp = persisted.fingerprint;
 				}
 
 				let advancedExisting = false;
-				if (existingPos !== undefined && compareCachePosition(existingPos, incomingPos) > 0) {
+				if (existingPos && compareCachePosition(existingPos, incomingPos) > 0) {
 					const pending = active.pendingDelta;
 					const delta: PendingDelta | undefined =
 						pending ??
@@ -1063,15 +843,15 @@ export class CacheSaveScheduler {
 							: undefined);
 					if (
 						!delta ||
-						!this.#deps.isCurrent(delta.command) ||
+						!this.#isCurrent(delta.command) ||
 						effectiveAccessGen(delta.accessGen, permit) !== existingPos.accessGen ||
 						delta.command.epoch !== existingPos.epoch ||
 						delta.checkpoint <= existingPos.checkpoint
 					) {
 						return;
 					}
-					const base = stored ?? (await loadValid());
-					if (!base || compareCachePosition(recordPosition(base), existingPos) !== 0) {
+					const base = await loadBase(existingPos);
+					if (!base) {
 						return;
 					}
 					// EDGE_CASE: Read active.ownAdvance after awaiting load() because disposal during load() populates it.
@@ -1082,66 +862,63 @@ export class CacheSaveScheduler {
 					if (!advanced) {
 						return;
 					}
-					record = advanced;
-					incomingPos = active.position = recordPosition(advanced);
+					setRecord(advanced);
 					advancedExisting = true;
-				} else if (active.pendingDelta && this.#deps.isCurrent(active.pendingDelta.command)) {
+				} else if (active.pendingDelta && this.#isCurrent(active.pendingDelta.command)) {
 					const advanced = this.#advanceWith(active.pendingDelta, record, permit);
 					if (advanced) {
-						record = advanced;
-						incomingPos = active.position = recordPosition(advanced);
+						setRecord(advanced);
 					}
 				}
 
-				const fingerprint = safeRecordFingerprint(record, this.#deps.onError);
+				const fingerprint = this.#fingerprint(record);
 				if (fingerprint === undefined) {
 					return;
 				}
-				if (existingPos !== undefined) {
+				if (existingPos) {
 					if (
-						stored !== undefined &&
+						stored &&
 						existingPos.accessGen === incomingPos.accessGen &&
 						existingPos.epoch === incomingPos.epoch &&
 						existingPos.checkpoint === incomingPos.checkpoint &&
 						existingPos.rowCount === incomingPos.rowCount
 					) {
-						existingFp = safeRecordFingerprint(stored, this.#deps.onError);
+						existingFp = this.#fingerprint(stored);
 					}
-					if (
-						shouldSkipPersist(
-							existingPos,
-							existingFp,
-							incomingPos,
-							fingerprint,
-							latest.source === 'refresh' || regressed
-						)
-					) {
+					const cmp = compareCachePosition(existingPos, incomingPos);
+					const skip =
+						cmp > 0 ||
+						(existingFp === fingerprint
+							? !(latest.source === 'refresh' || regressed) || existingPos.savedAt >= incomingPos.savedAt
+							: cmp >= 0);
+					if (skip) {
 						if (existingFp !== undefined) {
 							if (existingFp === fingerprint && incomingPos.savedAt > existingPos.savedAt) {
 								active.phase = 'committing';
 								let touched = false;
 								if (cache.touchSavedAt) {
+									const { epoch, accessGen, checkpoint, savedAt: fromSavedAt } = existingPos;
 									touched = await cache.touchSavedAt(
 										key,
 										{
-											contractVersion: this.#deps.version,
-											principalKey: this.#deps.principalKey,
+											contractVersion: version,
+											principalKey,
 											scopeKey: record.scopeKey,
-											epoch: existingPos.epoch,
-											accessGen: existingPos.accessGen,
-											checkpoint: existingPos.checkpoint,
-											fromSavedAt: existingPos.savedAt,
+											epoch,
+											accessGen,
+											checkpoint,
+											fromSavedAt,
 											savedAt: incomingPos.savedAt
 										},
 										permit
 									);
 								} else {
-									const base = stored ?? (await loadValid());
-									if (base && compareCachePosition(recordPosition(base), existingPos) === 0) {
+									const base = await loadBase(existingPos);
+									if (base) {
 										touched = await cache.saveAtomic(
 											key,
 											{ ...base, savedAt: incomingPos.savedAt },
-											this.#deps.version,
+											version,
 											permit
 										);
 									}
@@ -1152,35 +929,29 @@ export class CacheSaveScheduler {
 										{ ...existingPos, savedAt: incomingPos.savedAt },
 										existingFp
 									);
-									if (!active.teardownAnnounced) {
-										this.#deps.onPersisted?.(key, incomingPos.savedAt, false);
-									}
+									announce(false);
 								}
-							} else if (stored !== undefined) {
+							} else if (stored) {
 								this.#recordPersisted(slot, existingPos, existingFp);
 							}
 						}
 						return;
 					}
 				}
-				if (!advancedExisting && existingPos !== undefined && incomingPos.savedAt <= existingPos.savedAt) {
+				if (!advancedExisting && existingPos && incomingPos.savedAt <= existingPos.savedAt) {
 					const savedAt = existingPos.savedAt + 1;
-					this.#deps.observeClock(savedAt);
-					record = { ...record, savedAt };
-					incomingPos = active.position = recordPosition(record);
+					deps.observeClock(savedAt);
+					setRecord({ ...record, savedAt });
 				}
 				active.phase = 'committing';
-				const accepted = await cache.saveAtomic(key, record, this.#deps.version, permit);
-				if (accepted) {
+				if (await cache.saveAtomic(key, record, version, permit)) {
 					this.#recordPersisted(slot, incomingPos, fingerprint);
-					if (!active.teardownAnnounced) {
-						this.#deps.onPersisted?.(key, incomingPos.savedAt, latest.source !== 'delta');
-					}
+					announce(latest.source !== 'delta');
 					if (
 						!advancedExisting &&
 						(latest.source === 'refresh' || (latest.source === 'open' && stored !== undefined))
 					) {
-						this.#deps.onPersistedSnapshot?.(key, incomingPos.savedAt);
+						deps.onPersistedSnapshot?.(key, incomingPos.savedAt);
 					}
 				}
 			} finally {
@@ -1189,11 +960,9 @@ export class CacheSaveScheduler {
 				}
 			}
 		};
-		this.#deps.work
-			.write(key, () =>
-				this.#deps.locks ? this.#deps.locks.request(`sync-resource:cache:${key}`, {}, run) : run()
-			)
-			.catch((cause) => this.#deps.onError(cause))
+		deps.work
+			.write(key, () => (deps.locks ? deps.locks.request(`sync-resource:cache:${key}`, {}, run) : run()))
+			.catch((cause) => deps.onError(cause))
 			.finally(() => {
 				slot.activeWrites--;
 				this.#pruneSlot(key, slot);
