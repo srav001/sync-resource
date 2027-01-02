@@ -1,6 +1,6 @@
 {
 	"name": "sync-resource",
-	"version": "3.5.0",
+	"version": "3.6.0",
 	"description": "Server-authoritative resource sync with caching, optimistic updates, realtime delivery (HTTP+SSE, WebSocket) and recovery, while remaining framework agnostic.",
 	"keywords": [
 		"cache",
@@ -32,6 +32,7 @@
 	"sideEffects": false,
 	"scripts": {
 		"build": "vp pack",
+		"prepare": "vp pack",
 		"check": "vp check",
 		"fix": "vp check --fix",
 		"format": "vp fmt",

@@ -731,7 +731,7 @@ export function memoryLog(options?: MemoryLogOptions): MemoryLog {
 					status: 'failed',
 					error: error.toWire()
 				};
-				if (receipts.put(id, failed, maxReceipts)) {
+				if (admitReceipt(id, failed)) {
 					markCompleted(id, namespace);
 				} else {
 					dropReceipt(id, namespace);

@@ -1,4 +1,4 @@
-# Sync Resource 3.5.0 usage
+# Sync Resource 3.6.0 usage
 
 Share a contract between the server and client. Keep authentication, authorization, database access, and job
 execution on the server. The client opens typed handles, installs snapshots, and applies ordered changes. The server
@@ -270,9 +270,9 @@ needs them; the `finally` block illustrates teardown when that lifetime ends.
   Any transactional backend (such as SQLite on OPFS) can implement `CacheTransaction` with `get`, `put`, and `each`.
   Keep callbacks and their follow-up operations in the same transaction, and resolve with the value passed to `set`
   only after the transaction completes. For in-memory caching, use `memoryCacheAdapter()`. Custom `CacheAdapter`
-  implementations may also provide optional `touchSavedAt(key, touch, permit?)` (already implemented by
-  `transactionalCacheAdapter` and `memoryCacheAdapter`) to advance stored snapshot freshness in place when deduplicating
-  identical-content snapshots. Use a distinct
+  implementations may also provide optional `touchSavedAt(key, touch, permit?)` and `fenceScope(fence)` (alongside
+  `revokeScope(identity)`, all implemented by `transactionalCacheAdapter` and `memoryCacheAdapter`) to advance stored
+  snapshot freshness in place and invalidate retired epochs across a whole scope durably. Use a distinct
   `principalKey` for each signed-in tenant/principal boundary and recreate the client when identity changes. Cache
   identity is not server authorization. If eviction fails, that client will not restore cached data for the affected
   scope until a full-scope eviction succeeds. Snapshot writes are queued immediately; live deltas coalesce on a fixed
