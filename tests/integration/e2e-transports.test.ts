@@ -2659,3 +2659,94 @@ describe.each(['Promise', 'Effect'] as const)('%s server ergonomics', (driver) =
 			expect(log.head(tenantId)).toBe(4);
 		}));
 });
+
+describe('client transport and follower relay regressions', () => {
+	it('httpSseTransport sendControl classifies 502 HTML proxy errors as Transport SyncError instead of SyntaxError', async () => {
+		const db = database();
+		using server = db.server();
+		let failControl = false;
+		let returnHtmlOk = false;
+		const transport = httpSseTransport(base, {
+			fetch(input, init) {
+				const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				if (url.includes('/control?')) {
+					if (failControl) {
+						return Promise.resolve(
+							new Response('<html><body>502 Bad Gateway</body></html>', {
+								status: 502,
+								headers: { 'content-type': 'text/html' }
+							})
+						);
+					}
+					if (returnHtmlOk) {
+						return Promise.resolve(
+							new Response('<html>unexpected</html>', {
+								status: 200,
+								headers: { 'content-type': 'text/html' }
+							})
+						);
+					}
+				}
+				return server.fetch(new Request(input, init));
+			}
+		});
+		let welcomed = false;
+		const connection = transport.connectStream(
+			{
+				t: 'hello',
+				v: PROTOCOL_VERSION,
+				clientId: 'proxy-502',
+				term: 0,
+				contractVersion: definition.version,
+				sessionGen: 1
+			},
+			{
+				onLine(line) {
+					const decoded = decodeServerFrame(line);
+					if (decoded.ok && decoded.value.t === 'welcome') {
+						welcomed = true;
+					}
+				},
+				onOpen() {},
+				onClose() {}
+			}
+		);
+		try {
+			await expect.poll(() => welcomed).toBe(true);
+			failControl = true;
+			await expect(connection.sendControl([{ t: 'ping', ts: 1 }])).rejects.toMatchObject({
+				_tag: 'Transport',
+				message: 'Sync control request failed (HTTP 502).'
+			});
+			failControl = false;
+			returnHtmlOk = true;
+			await expect(connection.sendControl([{ t: 'ping', ts: 2 }])).rejects.toMatchObject({
+				_tag: 'Transport',
+				message: 'Sync control request failed (HTTP 200).'
+			});
+		} finally {
+			connection.close();
+		}
+	});
+
+	it('follower relayed WebSocket snapshots preserve full rows, metadata, and attached records', async () => {
+		const db = database([row('a', 'Alpha'), row('b', 'Beta')]);
+		using server = db.server();
+		const wire = network('ws', server);
+		using group = tabs(wire);
+		await expect.poll(() => group.apps.some((app) => app.$client.role() === 'leader')).toBe(true);
+		const leader = group.apps.find((app) => app.$client.role() === 'leader')!;
+		const follower = group.apps.find((app) => app.$client.role() === 'follower')!;
+		await expect.poll(() => leader.$client.isConnected() && follower.$client.isConnected()).toBe(true);
+
+		using leaderWin = leader.notes(params).window();
+		using followerWin = follower.notes(params).window();
+		await expect.poll(() => [leaderWin.status(), followerWin.status()]).toEqual(['live', 'live']);
+		expect(followerWin.ids()).toEqual(leaderWin.ids());
+		expect(followerWin.row('a')).toEqual({ id: 'a', title: 'Alpha' });
+		expect(followerWin.row('b')).toEqual({ id: 'b', title: 'Beta' });
+		expect(followerWin.attached('head', 'head-a')).toEqual({ id: 'head-a', title: 'Alpha' });
+		expect(followerWin.row('missing')).toBeUndefined();
+		expect(followerWin.attached('head', 'missing')).toBeUndefined();
+	});
+});

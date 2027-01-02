@@ -19,7 +19,7 @@ import type {
 } from '../contract/index.ts';
 import { normalizeSyncError } from '../shared/index.ts';
 import type { SyncError } from '../shared/index.ts';
-import { connect, DecodedActionError } from './core.ts';
+import { connectClient, DecodedActionError } from './client-connect.ts';
 import type { ClientTree, ConnectOptions, EventsHandle, LensWindowHandle, SyncClientControl } from './core.ts';
 
 export {
@@ -205,7 +205,11 @@ export function connectEffect<Feeds extends FeedsMap>(
 	contract: Contract<Feeds>,
 	options: ConnectOptions
 ): EffectClientTree<Feeds> & { readonly $client: SyncClientControl } {
-	const client = connect(contract, { ...options, codecs: options.codecs ?? effectClientCodecAdapter }, true);
+	const client = connectClient(
+		contract,
+		{ ...options, codecs: options.codecs ?? effectClientCodecAdapter },
+		'effect'
+	);
 	const feeds: FeedsMap = contract.feeds;
 	const tree: Record<string, (params: never) => ReturnType<typeof wrapBinding>> = {};
 	for (const key of Object.keys(feeds)) {

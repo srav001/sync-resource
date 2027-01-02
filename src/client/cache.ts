@@ -1,4 +1,4 @@
-import type { CacheAdapter as KernelCacheAdapter, CachedWindowRecord } from '../core/client-kernel.ts';
+import type { CachedWindowRecord } from '../core/client-kernel.ts';
 import { isJsonObject, isString, stableJson } from '../shared/index.ts';
 
 interface CacheIdentity {
@@ -41,8 +41,16 @@ export interface CacheFreshnessTouch extends CacheIdentity {
 	readonly savedAt: number;
 }
 
-export interface CacheAdapter extends KernelCacheAdapter {
-	saveAtomic(...args: [...Parameters<KernelCacheAdapter['saveAtomic']>, permit?: CachePermit]): Promise<boolean>;
+export interface CacheAdapter {
+	load(key: string): Promise<CachedWindowRecord | undefined>;
+	saveAtomic(
+		key: string,
+		record: CachedWindowRecord,
+		expectedContractVersion: string,
+		permit?: CachePermit
+	): Promise<boolean>;
+	delete(key: string): Promise<void>;
+	clearAll(): Promise<void>;
 	readForOpen?(key: string, identity: CacheIdentity): Promise<CacheOpen>;
 	touchSavedAt?(key: string, touch: CacheFreshnessTouch, permit?: CachePermit): Promise<boolean>;
 	fence?(key: string, fence: CacheFence): Promise<void>;
@@ -214,7 +222,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						return;
 					}
 					const record = recordOf(entry);
-					if (record && scopeKey(record) === key) {
+					if (record && sameIdentity(record, identity)) {
 						store.put(entryKey, tombstone(entry));
 					}
 				});

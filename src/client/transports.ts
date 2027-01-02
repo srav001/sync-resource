@@ -19,7 +19,6 @@ import type {
 	ClientWireFrame,
 	HelloFrame,
 	JobStatusReqFrame,
-	JsonObject,
 	JsonValue,
 	Port,
 	ResFrame,
@@ -224,7 +223,7 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 		if (frame.ok && (req.op === 'snapshot' || req.op === 'extend')) {
 			checkItems(itemCount(frame.data), options);
 		}
-		return { ...frame, reqId: req.reqId };
+		return frame.reqId === req.reqId ? frame : { ...frame, reqId: req.reqId };
 	};
 	return {
 		kind: 'httpSse',
@@ -319,8 +318,18 @@ export function httpSseTransport(baseUrl: string, options?: HttpSseOptions): Syn
 							term: String(welcome.term)
 						});
 						const result = await request(`control?${params}`, post(frames, controller.signal));
-						const body: unknown = JSON.parse(await boundedBody(result, maxBytes, controller.signal));
-						if (!result.ok || !isJsonObject(body) || body.ok !== true || !Array.isArray(body.frames)) {
+						if (!result.ok) {
+							result.body?.cancel().catch(() => {});
+							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
+						}
+						const raw = await boundedBody(result, maxBytes, controller.signal);
+						let body: unknown;
+						try {
+							body = JSON.parse(raw);
+						} catch {
+							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
+						}
+						if (!isJsonObject(body) || body.ok !== true || !Array.isArray(body.frames)) {
 							throw syncError('Transport', `Sync control request failed (HTTP ${result.status}).`);
 						}
 						return body.frames.map((frame: JsonValue) => decodeFrame(JSON.stringify(frame)));
@@ -374,9 +383,9 @@ function checkItems(count: number, limits?: ResponseLimits): void {
 
 class ResponseChunks {
 	readonly #items: JsonValue[] = [];
+	readonly #data: Record<string, JsonValue> = {};
 	#at?: number;
 	#epoch?: string;
-	#data?: JsonObject;
 	#bytes = 0;
 	#next = 0;
 
@@ -418,17 +427,29 @@ class ResponseChunks {
 		checkItems(this.#items.length + itemCount(frame.data), this.#limits);
 		this.#at = frame.at;
 		this.#epoch = frame.epoch;
-		const { items, ...data } = frame.data;
-		this.#data = { ...this.#data, ...data };
-		// SAFETY: Array.isArray checked frame.data.items above (destructuring lost the narrowing); frame.data is a JsonObject, so items is a JsonValue[].
-		for (const item of items as JsonValue[]) {
+		for (const key in frame.data) {
+			if (key !== 'items' && Object.hasOwn(frame.data, key)) {
+				const value = frame.data[key]!;
+				if (key === '__proto__') {
+					Object.defineProperty(this.#data, key, {
+						value,
+						enumerable: true,
+						writable: true,
+						configurable: true
+					});
+				} else {
+					this.#data[key] = value;
+				}
+			}
+		}
+		for (const item of frame.data.items) {
 			this.#items.push(item);
 		}
 		if (frame.done) {
 			const { done: _done, chunkId: _chunkId, ...rest } = frame;
-			const merged = { ...this.#data, items: this.#items };
-			checkItems(itemCount(merged), this.#limits);
-			return { ...rest, data: merged };
+			this.#data.items = this.#items;
+			checkItems(itemCount(this.#data), this.#limits);
+			return { ...rest, data: this.#data };
 		}
 		return undefined;
 	}

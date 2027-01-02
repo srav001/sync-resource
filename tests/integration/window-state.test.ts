@@ -2,6 +2,7 @@ import { Schema } from 'effect';
 import { createMemo, createRoot } from 'solid-js';
 import { expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
+import { recordFingerprint } from '../../src/client/cache-scheduler.ts';
 import { connect, createMemoryMultiTabBus, memoryCacheAdapter } from '../../src/client/core.ts';
 import type {
 	CacheAdapter,
@@ -893,4 +894,143 @@ it('does not adopt a peer scope revocation token when refreshing the fallback ke
 	await expect.poll(() => saveAtomic.mock.calls.length).toBe(1);
 	await expect(saveAtomic.mock.results[0]?.value).resolves.toBe(false);
 	expect(await storage.load(key)).toBeUndefined();
+});
+
+it('prunes closed cache keys on full scope revocation and bounds closed-key retention per scope', async () => {
+	const storage = memoryCacheAdapter();
+	const fencedKeys: string[] = [];
+	const cache: CacheAdapter = {
+		...storage,
+		fence: async (key, fenceInfo) => {
+			fencedKeys.push(key);
+			await storage.fence!(key, fenceInfo);
+		}
+	};
+	const w = wire();
+	const client = app(w, { cache });
+	using _control = client.$client;
+
+	// EDGE_CASE: Open and close 80 distinct paginated queries (exceeding the 64 closed-key cap).
+	const opened = Array.from({ length: 80 }, (_, index) => client.items(params).window({ limit: index + 1 }));
+	await expect.poll(() => w.adds.length).toBe(80);
+	for (const win of opened) {
+		win.dispose();
+	}
+
+	const active = client.items(params).window({ limit: 100 });
+	await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(100);
+	const firstRead = active.refresh();
+	await expect.poll(() => w.reads.length).toBe(1);
+	w.snapshot(0, { items: [row] }, 0, 'epoch-a');
+	await firstRead;
+
+	const epochBump = active.refresh();
+	await expect.poll(() => w.reads.length).toBe(2);
+	w.snapshot(1, { items: [row] }, 0, 'epoch-b');
+	await epochBump;
+	const activeKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 100, null])]);
+	await expect.poll(() => fencedKeys.includes(activeKey)).toBe(true);
+	expect(fencedKeys.length).toBe(65);
+
+	// EDGE_CASE: Full scope revocation must prune all closed keys for that scope.
+	fencedKeys.length = 0;
+	w.revoke(w.adds.at(-1)!);
+	await expect.poll(() => active.status()).toBe('revoked');
+	active.dispose();
+
+	using reopened = client.items(params).window({ limit: 200 });
+	await expect.poll(() => w.adds.at(-1)?.window?.limit).toBe(200);
+	const openRead = reopened.refresh();
+	await expect.poll(() => w.reads.length).toBe(3);
+	w.snapshot(2, { items: [row] }, 0, 'epoch-c');
+	await openRead;
+
+	const secondBump = reopened.refresh();
+	await expect.poll(() => w.reads.length).toBe(4);
+	w.snapshot(3, { items: [row] }, 0, 'epoch-d');
+	await secondBump;
+	const reopenedKey = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 200, null])]);
+	await expect.poll(() => fencedKeys.includes(reopenedKey)).toBe(true);
+	expect(fencedKeys).toEqual([reopenedKey]);
+});
+
+it('reads absent rows without decoding and produces deterministic streaming cache fingerprints', async () => {
+	let decodes = 0;
+	const w = wire();
+	const client = app(w, {
+		codecs: {
+			compile(schema) {
+				const compiled = effectClientCodecAdapter.compile(schema);
+				if (schema === items.item) {
+					return {
+						decode(value) {
+							decodes++;
+							return compiled.decode(value);
+						},
+						encode: (value) => compiled.encode(value)
+					};
+				}
+				return compiled;
+			}
+		}
+	});
+	using _control = client.$client;
+	using win = client.items(params).window();
+	await expect.poll(() => w.adds.length).toBe(1);
+	const load = win.refresh();
+	await expect.poll(() => w.reads.length).toBe(1);
+	w.snapshot(0, { items: [row] }, 1);
+	await load;
+
+	expect(win.row('missing-1')).toBeUndefined();
+	expect(win.row('missing-2')).toBeUndefined();
+	expect(decodes).toBe(0);
+	expect(win.row('a')).toEqual({ id: 'a' });
+	expect(decodes).toBe(1);
+	expect(win.row('a')).toEqual({ id: 'a' });
+	expect(decodes).toBe(1);
+
+	const makeRecord = (overrides: Partial<CachedWindowRecord> = {}): CachedWindowRecord => ({
+		contractVersion: definition.version,
+		principalKey: reader,
+		feedName: 'items',
+		scopeKey: 'items\0{"board":"main"}',
+		queryKey: '[null,null,null]',
+		epoch: 'e1',
+		checkpoint: 3,
+		accessGen: 1,
+		savedAt: 100,
+		ids: ['a'],
+		rows: { a: { row: { id: 'a', nested: { b: 2, a: 1, zero: 0 } }, rev: 1 } },
+		range: {},
+		next: 'end',
+		...overrides
+	});
+	const fpBase = recordFingerprint(makeRecord());
+	const fpReordered = recordFingerprint(
+		makeRecord({
+			savedAt: 999,
+			rows: { a: { row: { nested: { zero: -0, a: 1, b: 2 }, id: 'a' }, rev: 1 } }
+		})
+	);
+	expect(fpReordered).toBe(fpBase);
+	expect(recordFingerprint(makeRecord({ meta: null }))).not.toBe(fpBase);
+	expect(recordFingerprint(makeRecord({ meta: { x: 1 } }))).not.toBe(recordFingerprint(makeRecord({ meta: null })));
+
+	const cyclic: Record<string, JsonValue> = {};
+	cyclic.self = cyclic;
+	expect(() => recordFingerprint(makeRecord({ meta: cyclic }))).toThrow(TypeError);
+	expect(() => recordFingerprint(makeRecord({ meta: Number.NaN }))).toThrow(TypeError);
+	const corruptRecord = (badMeta: object) => {
+		const record = makeRecord();
+		// SAFETY: Deliberately inject a non-JSON value to verify corrupted custom CacheAdapter records throw.
+		return { ...record, meta: badMeta as JsonValue };
+	};
+	expect(() => recordFingerprint(corruptRecord(new Date()))).toThrow(TypeError);
+	expect(() => recordFingerprint(corruptRecord({ toJSON: () => 1 }))).toThrow(TypeError);
+	let deep: JsonValue = 0;
+	for (let i = 0; i < 135; i++) {
+		deep = [deep];
+	}
+	expect(() => recordFingerprint(makeRecord({ meta: deep }))).toThrow(TypeError);
 });
