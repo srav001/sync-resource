@@ -38,7 +38,7 @@
 		"format": "vp fmt",
 		"test": "vp test",
 		"validate": "vp check && vp test && vp pack",
-		"prepack": "pnpm run validate"
+		"prepublishOnly": "pnpm run validate"
 	},
 	"files": [
 		"dist",
