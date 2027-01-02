@@ -192,7 +192,7 @@ export function appendedUtf8Bytes(previous: string, suffix: string): number {
 	);
 }
 
-export function setJsonProp(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
+export function setJsonProp<V>(target: Record<string, V>, key: string, value: V): void {
 	// EDGE_CASE: Keep a "__proto__" key as an own property.
 	if (key === '__proto__') {
 		Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
