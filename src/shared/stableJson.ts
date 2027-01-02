@@ -35,12 +35,20 @@ function isCallable(value: unknown): value is (...args: never[]) => unknown {
 	return typeof value === 'function';
 }
 
-function checkJson(value: unknown, ancestors: Set<object>, output?: string[]): value is JsonValue {
+export function hasInvalidToJson(value: JsonObject | readonly unknown[]): boolean {
+	if (!Object.hasOwn(value, 'toJSON')) {
+		return false;
+	}
+	const toJSON = Object.getOwnPropertyDescriptor(value, 'toJSON');
+	return Boolean(toJSON && (!Object.hasOwn(toJSON, 'value') || isCallable(toJSON.value)));
+}
+
+function checkJson(value: unknown, ancestors: Set<object>, emit?: (chunk: string) => void): value is JsonValue {
 	if (ancestors.size > 128) {
 		return false;
 	}
 	if (isJsonPrimitive(value)) {
-		output?.push(JSON.stringify(value));
+		emit?.(JSON.stringify(value));
 		return true;
 	}
 	const array = isArray(value);
@@ -48,18 +56,17 @@ function checkJson(value: unknown, ancestors: Set<object>, output?: string[]): v
 		return false;
 	}
 	const prototype: unknown = Object.getPrototypeOf(value);
-	const toJSON = Object.getOwnPropertyDescriptor(value, 'toJSON');
 	if (
 		(array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) ||
-		(toJSON && (!Object.hasOwn(toJSON, 'value') || isCallable(toJSON.value)))
+		hasInvalidToJson(value)
 	) {
 		return false;
 	}
 	ancestors.add(value);
-	output?.push(array ? '[' : '{');
+	emit?.(array ? '[' : '{');
 	const keys = array ? undefined : Object.keys(value);
-	if (output) {
-		keys?.sort();
+	if (emit && keys && keys.length > 1) {
+		keys.sort();
 	}
 	for (let index = 0, length = array ? value.length : keys!.length; index < length; index++) {
 		const key = keys?.[index] ?? index;
@@ -67,19 +74,20 @@ function checkJson(value: unknown, ancestors: Set<object>, output?: string[]): v
 		if (!entry || !Object.hasOwn(entry, 'value')) {
 			return false;
 		}
-		if (output) {
+		if (emit) {
 			if (index > 0) {
-				output.push(',');
+				emit(',');
 			}
 			if (keys) {
-				output.push(JSON.stringify(key), ':');
+				emit(JSON.stringify(key));
+				emit(':');
 			}
 		}
-		if (!checkJson(entry.value, ancestors, output)) {
+		if (!checkJson(entry.value, ancestors, emit)) {
 			return false;
 		}
 	}
-	output?.push(array ? ']' : '}');
+	emit?.(array ? ']' : '}');
 	ancestors.delete(value);
 	return true;
 }
@@ -90,7 +98,7 @@ export function isJsonValue(value: unknown): value is JsonValue {
 
 export function canonicalJson(value: JsonValue): string | undefined {
 	const output: string[] = [];
-	return checkJson(value, new Set(), output) ? output.join('') : undefined;
+	return checkJson(value, new Set(), (chunk) => output.push(chunk)) ? output.join('') : undefined;
 }
 
 export function stableJson(value: JsonValue): string {
@@ -99,6 +107,45 @@ export function stableJson(value: JsonValue): string {
 		throw new TypeError('Expected a plain JSON value with at most 128 levels of nesting.');
 	}
 	return json;
+}
+
+export function createJsonHasher() {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x9e3779b9;
+	let len = 0;
+	const ancestors = new Set<object>();
+	const write = (chunk: string): void => {
+		len += chunk.length;
+		for (let i = 0; i < chunk.length; i++) {
+			const c = chunk.charCodeAt(i);
+			h1 = Math.imul(h1 ^ c, 0x01000193);
+			const m = Math.imul(h2 ^ c, 0x85ebca6b);
+			h2 = (m << 13) | (m >>> 19);
+		}
+	};
+	return {
+		write,
+		json(value: JsonValue): void {
+			if (!checkJson(value, ancestors, write)) {
+				throw new TypeError('Expected a plain JSON value with at most 128 levels of nesting.');
+			}
+			write('\0');
+		},
+		opt(value: JsonValue | undefined): void {
+			if (value === undefined) {
+				write('\x01');
+			} else {
+				write('\x02');
+				if (!checkJson(value, ancestors, write)) {
+					throw new TypeError('Expected a plain JSON value with at most 128 levels of nesting.');
+				}
+				write('\0');
+			}
+		},
+		digest(): string {
+			return `${len}\0${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+		}
+	};
 }
 
 export type SortKey = readonly (string | number)[];

@@ -1,7 +1,8 @@
 import type { CachedWindowRecord, ClientCommand, ClientKernel } from '../core/client-kernel.ts';
 import type { LockAdapter } from '../core/leader.ts';
-import { isBoolean, isFiniteNumber, isJsonObject, isJsonValue, isString, stableJson } from '../shared/index.ts';
-import type { JsonArray, JsonObject, JsonValue, SortKey } from '../shared/index.ts';
+import { isBoolean, isFiniteNumber, isJsonObject, isJsonValue, isString } from '../shared/index.ts';
+import type { JsonArray, JsonObject, SortKey } from '../shared/index.ts';
+import { createJsonHasher, hasInvalidToJson } from '../shared/stableJson.ts';
 import type { CacheAdapter, CachePermit, CacheWorkQueue } from './cache.ts';
 
 type SaveCommand = Extract<ClientCommand, { type: 'saveCache' }>;
@@ -41,7 +42,7 @@ function plainObj(value: unknown): value is JsonObject {
 		return false;
 	}
 	const proto: unknown = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
+	return (proto === Object.prototype || proto === null) && !hasInvalidToJson(value);
 }
 
 function everyOwn<T>(value: unknown, check: ValueGuard<T>): value is JsonObject {
@@ -49,7 +50,7 @@ function everyOwn<T>(value: unknown, check: ValueGuard<T>): value is JsonObject 
 }
 
 function everyIndex<T>(value: unknown, check: ValueGuard<T>): value is JsonArray {
-	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Object.hasOwn(value, 'toJSON')) {
+	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || hasInvalidToJson(value)) {
 		return false;
 	}
 	for (let i = 0; i < value.length; i++) {
@@ -90,7 +91,10 @@ export function isValidCachedWindowRecord(value: unknown): value is CachedWindow
 	const range = own(value, 'range');
 	return (
 		isValidCachedRows(rows) &&
-		everyIndex(own(value, 'ids'), (id): id is string => isString(id) && own(rows, id) !== INVALID) &&
+		everyIndex(
+			own(value, 'ids'),
+			(id): id is string => isString(id) && Object.prototype.propertyIsEnumerable.call(rows, id)
+		) &&
 		plainObj(range) &&
 		opt(own(range, 'from'), isValidSortKey) &&
 		opt(own(range, 'to'), isValidSortKey) &&
@@ -102,23 +106,33 @@ export function isValidCachedWindowRecord(value: unknown): value is CachedWindow
 	);
 }
 
-function optJson(value: JsonValue | undefined): JsonValue {
-	return value === undefined ? 0 : [1, value];
+function sortedKeys<T>(obj: Readonly<Record<string, T>>): string[] {
+	const keys = Object.keys(obj);
+	if (keys.length > 1) {
+		keys.sort();
+	}
+	return keys;
 }
 
-function sortedEntries<T>(obj: Readonly<Record<string, T>>): [string, T][] {
-	return Object.entries(obj).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
-}
-
-function cachedRowsJson(rows: CachedWindowRecord['rows']): JsonValue {
-	return sortedEntries(rows).map(([key, item]) => [
-		key,
-		stableJson(item.row),
-		item.rev,
-		optJson(item.sortKey),
-		optJson(item.sourceScope),
-		optJson(item.textGenerations)
-	]);
+function hashRows(hash: ReturnType<typeof createJsonHasher>, rows: CachedWindowRecord['rows']): void {
+	if (!isJsonObject(rows)) {
+		throw new TypeError('Expected cached rows object.');
+	}
+	const keys = sortedKeys(rows);
+	hash.write(`R${keys.length}\0`);
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i]!;
+		const item = rows[key];
+		if (!isJsonObject(item)) {
+			throw new TypeError('Expected cached row object.');
+		}
+		hash.json(key);
+		hash.json(item.row);
+		hash.json(item.rev);
+		hash.opt(item.sortKey);
+		hash.opt(item.sourceScope);
+		hash.opt(item.textGenerations);
+	}
 }
 
 export function recordFingerprint(record: CachedWindowRecord): string {
@@ -126,37 +140,42 @@ export function recordFingerprint(record: CachedWindowRecord): string {
 		throw new TypeError('Expected finite cached savedAt.');
 	}
 	const accessGen = record.accessGen ?? 0;
-	const json = stableJson([
-		record.contractVersion,
-		record.principalKey,
-		record.feedName,
-		record.scopeKey,
-		record.queryKey,
-		record.epoch,
-		record.checkpoint,
-		accessGen,
-		record.ids,
-		cachedRowsJson(record.rows),
-		[
-			optJson(record.range.from),
-			optJson(record.range.to),
-			optJson(record.range.fromInclusive),
-			optJson(record.range.toInclusive)
-		],
-		optJson(record.bound),
-		record.next,
-		record.meta === undefined ? 0 : [1, stableJson(record.meta)],
-		record.attached ? sortedEntries(record.attached).map(([kind, rows]) => [kind, cachedRowsJson(rows)]) : 0
-	]);
-	let h1 = 0x811c9dc5;
-	let h2 = 0x9e3779b9;
-	for (let i = 0; i < json.length; i++) {
-		const c = json.charCodeAt(i);
-		h1 = Math.imul(h1 ^ c, 0x01000193);
-		const m = Math.imul(h2 ^ c, 0x85ebca6b);
-		h2 = (m << 13) | (m >>> 19);
+	const hash = createJsonHasher();
+	hash.json(record.contractVersion);
+	hash.json(record.principalKey);
+	hash.json(record.feedName);
+	hash.json(record.scopeKey);
+	hash.json(record.queryKey);
+	hash.json(record.epoch);
+	hash.json(record.checkpoint);
+	hash.json(accessGen);
+	hash.json(record.ids);
+	hashRows(hash, record.rows);
+	if (!isJsonObject(record.range)) {
+		throw new TypeError('Expected cached range object.');
 	}
-	return `${record.epoch}\0${record.checkpoint}\0${accessGen}\0${json.length}\0${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+	hash.opt(record.range.from);
+	hash.opt(record.range.to);
+	hash.opt(record.range.fromInclusive);
+	hash.opt(record.range.toInclusive);
+	hash.opt(record.bound);
+	hash.json(record.next);
+	hash.opt(record.meta);
+	if (record.attached === undefined) {
+		hash.write('\x01');
+	} else {
+		if (!isJsonObject(record.attached)) {
+			throw new TypeError('Expected cached attached object.');
+		}
+		const kinds = sortedKeys(record.attached);
+		hash.write(`A${kinds.length}\0`);
+		for (let i = 0; i < kinds.length; i++) {
+			const kind = kinds[i]!;
+			hash.json(kind);
+			hashRows(hash, record.attached[kind]!);
+		}
+	}
+	return `${record.epoch}\0${record.checkpoint}\0${accessGen}\0${hash.digest()}`;
 }
 
 let pendingFlush: Promise<void> | undefined;
@@ -340,18 +359,17 @@ export class CacheSaveScheduler {
 		slot.tracked++;
 	}
 
-	finishOpen(key: string, loaded: CachedWindowRecord): boolean {
-		const fingerprint = this.#fingerprint(loaded);
-		if (fingerprint === undefined) {
-			return false;
-		}
+	fingerprint(loaded: CachedWindowRecord): string | undefined {
+		return this.#fingerprint(loaded);
+	}
+
+	finishOpen(key: string, loaded: CachedWindowRecord, fingerprint: string): void {
 		const slot = this.#slot(key);
 		slot.scopeKey = loaded.scopeKey;
 		const loadedPos = recordPosition(loaded);
 		if (!slot.persisted || compareCachePosition(slot.persisted.position, loadedPos) < 0) {
 			slot.persisted = { position: loadedPos, fingerprint };
 		}
-		return true;
 	}
 
 	untrackKey(key: string): void {

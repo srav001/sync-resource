@@ -1299,10 +1299,18 @@ it('reads absent rows without decoding, keeps meta zero-arg safe, exports Decode
 	Object.defineProperty(rowWithGetter, 'row', { enumerable: true, get: getterSpy });
 	const withRowFieldGetter = { ...makeRecord(), rows: { a: rowWithGetter } };
 	const missingIds = { ...makeRecord(), ids: undefined };
+	const missingRowForId = makeRecord({ ids: ['a'], rows: {}, savedAt: 999_999 });
+	const nonEnumerableRows: Record<string, unknown> = {};
+	Object.defineProperty(nonEnumerableRows, 'a', { value: 123, enumerable: false });
+	const withNonEnumerableRow = { ...makeRecord(), rows: nonEnumerableRows };
+	const withToJsonRecord = { ...makeRecord(), toJSON: () => ({}) };
 
 	for (const corrupt of [
 		makeRecord({ meta: Number.NaN }),
 		missingIds,
+		missingRowForId,
+		withNonEnumerableRow,
+		withToJsonRecord,
 		withMetaGetter,
 		// SAFETY: Deliberately inject getter objects to verify untrusted CacheAdapter records are rejected without invoking accessors.
 		{ ...withNestedMetaGetter, meta: nestedMeta as JsonValue },
@@ -1328,4 +1336,104 @@ it('reads absent rows without decoding, keeps meta zero-arg safe, exports Decode
 		expect(badControl.stats().windows).toBe(0);
 	}
 	expect(getterSpy).not.toHaveBeenCalled();
+});
+
+it('refreshes sibling window epochToken permits after an epoch transition so sibling repairs and deltas persist', async () => {
+	const storage = memoryCacheAdapter();
+	const w = wire();
+	const client = app(w, { cache: storage });
+	using _control = client.$client;
+
+	using win1 = client.items(params).window({ limit: 1 });
+	using win2 = client.items(params).window({ limit: 2 });
+	await expect.poll(() => w.adds.length).toBe(2);
+
+	const init1 = win1.refresh();
+	const init2 = win2.refresh();
+	await expect.poll(() => w.reads.length).toBe(2);
+	w.snapshot(0, { items: [row] }, 1, 'e1');
+	w.snapshot(1, { items: [row] }, 1, 'e1');
+	await Promise.all([init1, init2]);
+
+	const key2 = stableJson([reader, 'items\0' + stableJson(params), stableJson([null, 2, null])]);
+	await expect.poll(async () => (await storage.load(key2))?.epoch).toBe('e1');
+
+	// EDGE_CASE: win1 bumps the scope to e2 while sibling win2 is still on e1 (entering repairing); win2's permit must still refresh.
+	const bump = win1.refresh();
+	await expect.poll(() => w.reads.length).toBe(3);
+	w.snapshot(2, { items: [{ key: 'a', row: { id: 'a', text: 'e2' }, rev: 2 }] }, 2, 'e2');
+	await bump;
+
+	await expect.poll(() => w.reads.length).toBe(4);
+	w.snapshot(
+		3,
+		{
+			items: [
+				{ key: 'a', row: { id: 'a', text: 'e2' }, rev: 2 },
+				{ key: 'b', row: { id: 'b', text: 'e2-sibling' }, rev: 3 }
+			]
+		},
+		2,
+		'e2'
+	);
+	await expect
+		.poll(async () => await storage.load(key2))
+		.toMatchObject({
+			epoch: 'e2',
+			checkpoint: 2,
+			ids: ['a', 'b'],
+			rows: { b: { row: { id: 'b', text: 'e2-sibling' } } }
+		});
+});
+
+it('synchronously invalidates an opening window when revocation defers eviction behind a Web Lock', async () => {
+	const storage = memoryCacheAdapter();
+	await seed(storage, 'items', [row], 1);
+	await seed(storage, 'items', [row], 2);
+	const bus = createMemoryMultiTabBus();
+	const channel = `sync-evict-open-${crypto.randomUUID()}`;
+	const lockRelease = deferred<void>();
+	const scopeKey = 'items\0' + stableJson(params);
+	const w = wire();
+	let gatedFirstOpen = false;
+	const openReadRelease = deferred<void>();
+	const openReadEntered = deferred<void>();
+	const gatedCache: CacheAdapter = {
+		...storage,
+		readForOpen: async (key, identity) => {
+			const res = await storage.readForOpen!(key, identity);
+			if (!gatedFirstOpen && key.includes(',2,')) {
+				gatedFirstOpen = true;
+				openReadEntered.resolve();
+				await openReadRelease.promise;
+			}
+			return res;
+		}
+	};
+	const client = app(w, {
+		cache: gatedCache,
+		tabId: 'tab-a',
+		multiTab: { channelName: channel, port: bus.createTabPort('tab-a'), locks: bus.locks },
+		cacheSaveDebounceMs: 0
+	});
+	using _control = client.$client;
+
+	using first = client.items(params).window({ limit: 1 });
+	await expect.poll(() => w.adds.length).toBe(1);
+
+	using second = client.items(params).window({ limit: 2 });
+	await openReadEntered.promise;
+	// EDGE_CASE: Hold the scope eviction lock so #evictCache defers runEvict() behind the lock while second finishes readForOpen.
+	const heldLock = bus.locks.request(`sync-resource:evict:${scopeKey}`, {}, () => lockRelease.promise);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+
+	w.revoke(w.adds[0]!);
+	await expect.poll(() => first.status()).toBe('revoked');
+	openReadRelease.resolve();
+	await new Promise((resolve) => setTimeout(resolve, 25));
+	expect([second.dataState(), second.row('a')]).toEqual(['none', undefined]);
+	lockRelease.resolve();
+	await heldLock;
+	await expect.poll(() => w.adds.length).toBe(2);
+	expect([second.dataState(), second.row('a')]).toEqual(['none', undefined]);
 });

@@ -871,10 +871,10 @@ class Client {
 		}
 	}
 
-	#repairWindows(match: (owner: ClientWindow, subId: string) => boolean, renewPermit = false): void {
+	#repairWindows(match: (owner: ClientWindow) => boolean, renewPermit = false): void {
 		let repaired = false;
 		for (const [subId, owner] of this.#windows) {
-			if (!match(owner, subId)) {
+			if (!match(owner)) {
 				continue;
 			}
 			if (!renewPermit || !this.#holdAndRenewPermit(subId, owner)) {
@@ -1687,9 +1687,9 @@ class Client {
 			return;
 		}
 		const { scopeKey, retiredEpoch } = command;
+		this.#invalidateOpening(scopeKey);
 		this.#cacheSaves?.prepareEviction(scopeKey, command.accessGen, retiredEpoch);
 		const fence = { ...command, principalKey: this.#principal };
-		const notRetired = (subId: string) => this.kernel.replica.windowsBySubId.get(subId)?.epoch !== retiredEpoch;
 		const runEvict = () =>
 			this.#cacheWork.exclusive(async () => {
 				try {
@@ -1698,9 +1698,7 @@ class Client {
 						willClearAll && cache.readForOpen
 							? await this.#syncPermits(
 									cache,
-									(subId, owner) =>
-										owner.cache.scopeKey !== scopeKey ||
-										(retiredEpoch !== undefined && notRetired(subId))
+									(_subId, owner) => retiredEpoch !== undefined || owner.cache.scopeKey !== scopeKey
 								)
 							: undefined;
 					if (willClearAll) {
@@ -1718,11 +1716,7 @@ class Client {
 						if (before?.size) {
 							await this.#syncPermits(cache, () => true, before);
 						} else if (!willClearAll && retiredEpoch !== undefined) {
-							await this.#syncPermits(
-								cache,
-								(subId, owner) => owner.cache.scopeKey === scopeKey && notRetired(subId),
-								true
-							);
+							await this.#syncPermits(cache, (_subId, owner) => owner.cache.scopeKey === scopeKey, true);
 						}
 					}
 				} catch (cause) {
@@ -1781,18 +1775,18 @@ class Client {
 		this.#opening.delete(owner);
 		this.#windows.set(state.subId, owner);
 		const candidate = this.#canHydrate(owner, record) ? record : undefined;
-		const hydrated =
-			candidate && owner.cache.cacheKey && this.#cacheSaves?.finishOpen(owner.cache.cacheKey, candidate)
-				? candidate
-				: undefined;
-		if (hydrated) {
-			this.#observeClock(hydrated.savedAt);
-		}
+		const fingerprint = candidate ? this.#cacheSaves?.fingerprint(candidate) : undefined;
 		this.kernel.transaction(() => {
-			if (hydrated) {
-				owner.cache.hydratedSavedAt = hydrated.savedAt ?? 0;
+			if (
+				candidate &&
+				owner.cache.cacheKey &&
+				fingerprint !== undefined &&
+				this.kernel.hydrateFromCache(state.subId, candidate).accepted
+			) {
+				this.#cacheSaves?.finishOpen(owner.cache.cacheKey, candidate, fingerprint);
+				this.#observeClock(candidate.savedAt);
+				owner.cache.hydratedSavedAt = candidate.savedAt ?? 0;
 				owner.cache.freshness = owner.cache.hydratedSavedAt;
-				this.kernel.hydrateFromCache(state.subId, hydrated);
 			}
 			owner.install(state);
 			if (this.#lifecycle !== 'disposed' && !owner.disposed) {
