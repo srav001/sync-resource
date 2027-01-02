@@ -12,8 +12,6 @@ export interface CacheFence extends CacheIdentity {
 	readonly retiredEpoch?: string;
 }
 
-const MAX_RETIRED_EPOCHS = 16;
-
 interface Tombstone {
 	readonly fenced: true;
 	readonly contractVersion?: string;
@@ -21,14 +19,15 @@ interface Tombstone {
 	readonly accessGen: number;
 	readonly revokedAt: number;
 	readonly retiredEpoch?: string;
-	readonly retiredEpochs?: readonly string[];
 	readonly token?: string;
+	readonly epochToken?: string;
 }
 
 export interface CachePermit {
 	readonly keyToken?: string;
 	readonly minimumAccessGen?: number;
 	readonly scopeToken?: string;
+	readonly epochToken?: string;
 }
 
 interface CacheOpen {
@@ -90,36 +89,8 @@ function tokenOf(entry?: CacheEntry): string | undefined {
 	return isJsonObject(entry) && 'fenced' in entry && isString(entry.token) ? entry.token : undefined;
 }
 
-function isRetiredEpoch(scope: CacheEntry | undefined, epoch: string): boolean {
-	return (
-		isJsonObject(scope) &&
-		'fenced' in scope &&
-		Array.isArray(scope.retiredEpochs) &&
-		scope.retiredEpochs.includes(epoch)
-	);
-}
-
-function scopeEpochFence(existing: CacheEntry | undefined, fence: CacheFence): Tombstone {
-	const prior =
-		isJsonObject(existing) && 'fenced' in existing && Array.isArray(existing.retiredEpochs)
-			? existing.retiredEpochs
-			: [];
-	const retiredEpochs = prior.filter((epoch) => epoch !== fence.retiredEpoch);
-	if (fence.retiredEpoch !== undefined) {
-		retiredEpochs.push(fence.retiredEpoch);
-		if (retiredEpochs.length > MAX_RETIRED_EPOCHS) {
-			retiredEpochs.splice(0, retiredEpochs.length - MAX_RETIRED_EPOCHS);
-		}
-	}
-	return {
-		fenced: true,
-		contractVersion: fence.contractVersion,
-		principalKey: fence.principalKey,
-		accessGen: Math.max(fence.accessGen, existing?.accessGen ?? 0),
-		revokedAt: Date.now(),
-		retiredEpochs,
-		token: tokenOf(existing)
-	};
+function epochTokenOf(entry?: CacheEntry): string | undefined {
+	return isJsonObject(entry) && 'fenced' in entry && isString(entry.epochToken) ? entry.epochToken : undefined;
 }
 
 function canSave(
@@ -189,7 +160,17 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 			const key = scopeKey(identity);
 			const epochFence = info?.retiredEpoch !== undefined ? info : undefined;
 			if (epochFence) {
-				store.get(key, (existing) => store.put(key, scopeEpochFence(existing, epochFence)));
+				store.get(key, (existing) =>
+					store.put(key, {
+						fenced: true,
+						contractVersion: epochFence.contractVersion,
+						principalKey: epochFence.principalKey,
+						accessGen: Math.max(epochFence.accessGen, existing?.accessGen ?? 0),
+						revokedAt: Date.now(),
+						token: tokenOf(existing),
+						epochToken: crypto.randomUUID()
+					})
+				);
 			} else {
 				store.put(key, tombstone());
 			}
@@ -223,6 +204,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 							permit: {
 								keyToken: tokenOf(entry),
 								scopeToken: tokenOf(scope),
+								epochToken: epochTokenOf(scope),
 								minimumAccessGen
 							}
 						});
@@ -242,7 +224,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 									};
 						const accepted =
 							tokenOf(scope) === permit?.scopeToken &&
-							!isRetiredEpoch(scope, positioned.epoch) &&
+							epochTokenOf(scope) === permit?.epochToken &&
 							canSave(entry, positioned, expected, permit?.keyToken);
 						if (accepted) {
 							store.put(key, positioned);
@@ -258,7 +240,7 @@ export function transactionalCacheAdapter(transaction: CacheTransaction): CacheA
 						const record = recordOf(entry);
 						const accepted =
 							tokenOf(scope) === permit?.scopeToken &&
-							!isRetiredEpoch(scope, touch.epoch) &&
+							epochTokenOf(scope) === permit?.epochToken &&
 							record !== undefined &&
 							sameIdentity(record, touch) &&
 							record.epoch === touch.epoch &&

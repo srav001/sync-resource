@@ -96,6 +96,9 @@ export class LeaderRouting {
 
 	isCacheOwner(key: string): boolean {
 		const role = this.#deps.role();
+		if (role === 'standalone') {
+			return true;
+		}
 		if (role === 'leader') {
 			const published = this.#publishedOwners.get(key);
 			return published === undefined || published === this.#deps.tabId;
@@ -168,13 +171,20 @@ export class LeaderRouting {
 		}
 	}
 
-	syncCacheOwners(keys: Iterable<string>, rejoinedTab?: string): void {
+	syncCacheOwners(keys: Iterable<string>): void {
 		for (const key of keys) {
-			this.#syncKeyOwner(key, rejoinedTab);
+			this.#syncKeyOwner(key);
 		}
 	}
 
+	syncKeyOwner(key: string): void {
+		this.#syncKeyOwner(key);
+	}
+
 	#syncKeyOwner(key: string, rejoinedTab?: string): void {
+		if (this.#deps.role() !== 'leader') {
+			return;
+		}
 		const { leader } = this.#deps;
 		const members = this.#keyMembers.get(key);
 		const preferred = this.#preferredOwners.get(key);

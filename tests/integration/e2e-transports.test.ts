@@ -2795,4 +2795,41 @@ describe('client transport and follower relay regressions', () => {
 			}
 		}
 	});
+
+	it('persists automatic initial snapshots and live delta checkpoints in standalone fallback (multiTab port without Web Locks)', async () => {
+		vi.stubGlobal('navigator', {});
+		try {
+			const db = database([row('a', 'initial')]);
+			using server = db.server();
+			const wire = network('httpSse', server);
+			const bus = createMemoryMultiTabBus();
+			const cache = trackedCache();
+			const app = client(wire, {
+				tabId: 'solo',
+				cache,
+				cacheSaveDebounceMs: 10,
+				multiTab: { port: bus.createTabPort('solo') }
+			});
+			using control = app.$client;
+			using window = app.notes(params).window();
+			await expect.poll(() => window.status()).toBe('live');
+			expect(control.role()).toBe('standalone');
+			await expect.poll(() => cache.saveAtomic.mock.calls.length).toBeGreaterThanOrEqual(1);
+			const [key] = cacheEntry(cache);
+			await expect.poll(() => cache.load(key)).toMatchObject({ checkpoint: 0, ids: ['a'] });
+
+			await server.commit('notes', { tenantId: principal.tenantId, params }, (emit) => {
+				emit.upsert(row('a', 'updated'));
+			});
+			await expect.poll(() => window.row('a')?.title).toBe('updated');
+			await expect
+				.poll(() => cache.load(key))
+				.toMatchObject({
+					checkpoint: 1,
+					rows: { a: { row: { id: 'a', title: 'updated' } } }
+				});
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
 });
