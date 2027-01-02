@@ -10,6 +10,7 @@ import {
 	parseWireLine
 } from '../shared/index.ts';
 import type { ClientWireFrame, Port, SyncWireError } from '../shared/index.ts';
+import { tabPrefix } from '../shared/stableJson.ts';
 
 export type LeaderRole = 'standalone' | 'electing' | 'leader' | 'follower';
 
@@ -53,10 +54,10 @@ type Control =
 
 const MAX_EXPIRED_TABS = 256;
 
-type LeaderState = LeaderRole | 'paused' | 'disposed';
+type LeaderState = LeaderRole | 'suspended' | 'paused' | 'disposed';
 
-function isSuspended(state: LeaderState): state is 'paused' | 'disposed' {
-	return state === 'paused' || state === 'disposed';
+function isSuspended(state: LeaderState): state is 'suspended' | 'paused' | 'disposed' {
+	return state === 'suspended' || state === 'paused' || state === 'disposed';
 }
 
 export interface ServerLineRoute {
@@ -151,11 +152,6 @@ export class EventPresenter {
 	}
 }
 
-function tabPrefix(id: string): string {
-	const separator = id.indexOf('.');
-	return separator < 0 ? id : id.slice(0, separator);
-}
-
 export class TransportLeader {
 	readonly #locks?: LockAdapter;
 	readonly #presenter: EventPresenter;
@@ -202,11 +198,11 @@ export class TransportLeader {
 	}
 
 	get paused(): boolean {
-		return this.#state === 'paused';
+		return this.#state === 'paused' || this.#state === 'suspended';
 	}
 
 	start(): void {
-		if (this.#state !== 'paused') {
+		if (this.#state !== 'paused' && this.#state !== 'suspended') {
 			return;
 		}
 		if (!this.#locks) {
@@ -415,14 +411,14 @@ export class TransportLeader {
 	}
 
 	abdicate(): void {
-		if (isSuspended(this.#state)) {
+		if (this.#state === 'disposed' || this.#state === 'paused') {
 			return;
 		}
-		const leading = this.#suspend('paused');
-		if (leading) {
-			this.#sendControl({ type: 'abdicate' });
+		if (this.#state === 'suspended') {
+			this.#state = 'paused';
+			return;
 		}
-		this.#notifyRole();
+		this.#pause('paused');
 	}
 
 	dispose(): void {
@@ -444,10 +440,26 @@ export class TransportLeader {
 		this.options.port.dispose();
 	}
 
-	readonly #onHide = () => this.abdicate();
-	readonly #onResume = () => this.start();
+	readonly #onHide = () => {
+		if (!isSuspended(this.#state)) {
+			this.#pause('suspended');
+		}
+	};
+	readonly #onResume = () => {
+		if (this.#state === 'suspended') {
+			this.start();
+		}
+	};
 
-	#suspend(nextState: 'paused' | 'disposed'): boolean {
+	#pause(nextState: 'suspended' | 'paused'): void {
+		const leading = this.#suspend(nextState);
+		if (leading) {
+			this.#sendControl({ type: 'abdicate' });
+		}
+		this.#notifyRole();
+	}
+
+	#suspend(nextState: 'suspended' | 'paused' | 'disposed'): boolean {
 		const leading = this.#state === 'leader';
 		this.#state = nextState;
 		this.#welcome = undefined;

@@ -84,6 +84,13 @@ interface SnapshotPosition {
 
 type EntryPhase = 'unsent' | 'in_flight' | 'retry_queued' | 'acked';
 
+const PHASE_STATE: Readonly<Record<EntryPhase, PendingMutationState>> = {
+	unsent: 'queued',
+	retry_queued: 'queued',
+	in_flight: 'in_flight',
+	acked: 'acked_waiting_coverage'
+};
+
 interface Entry {
 	readonly mutation: PendingMutation;
 	readonly order: number;
@@ -400,9 +407,8 @@ export class PendingLedger {
 	markInFlight(mutation: PendingMutation): number {
 		const entry = this.#entries.get(mutation.mutationId);
 		if (entry) {
-			entry.phase = 'in_flight';
-		}
-		if (!entry?.covered) {
+			this.#setPhase(entry, 'in_flight');
+		} else {
 			mutation.state = 'in_flight';
 		}
 		return ++mutation.attempt;
@@ -411,10 +417,7 @@ export class PendingLedger {
 	markRetryAfterReconnect(): void {
 		for (const entry of this.#entries.values()) {
 			if (entry.phase === 'in_flight') {
-				entry.phase = 'retry_queued';
-				if (!entry.covered) {
-					entry.mutation.state = 'queued';
-				}
+				this.#setPhase(entry, 'retry_queued');
 			}
 		}
 	}
@@ -443,8 +446,7 @@ export class PendingLedger {
 				receipt.at !== undefined &&
 				!this.#hasCoverage(replica, mutation)
 			) {
-				entry.phase = 'acked';
-				mutation.state = 'acked_waiting_coverage';
+				this.#setPhase(entry, 'acked');
 				const overlap = entry.snapshotOverlap;
 				if (
 					overlap &&
@@ -577,6 +579,13 @@ export class PendingLedger {
 				(!ackEpoch || ackEpoch === window.epoch) &&
 				window.at >= ackAt
 		);
+	}
+
+	#setPhase(entry: Entry, phase: EntryPhase): void {
+		entry.phase = phase;
+		if (!entry.covered) {
+			entry.mutation.state = PHASE_STATE[phase];
+		}
 	}
 
 	#index(scope: ScopeEntries, entry: Entry, add: boolean): void {

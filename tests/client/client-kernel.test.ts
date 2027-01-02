@@ -1348,36 +1348,68 @@ function transportPair() {
 	};
 }
 
+function createTabGlobals() {
+	const page = new EventTarget();
+	const document = new EventTarget();
+	return {
+		page,
+		document,
+		select() {
+			vi.stubGlobal('addEventListener', page.addEventListener.bind(page));
+			vi.stubGlobal('removeEventListener', page.removeEventListener.bind(page));
+			vi.stubGlobal('document', document);
+		},
+		dispatch(event: 'pagehide' | 'pageshow' | 'freeze' | 'resume') {
+			this.select();
+			(event === 'pagehide' || event === 'pageshow' ? page : document).dispatchEvent(new Event(event));
+		}
+	};
+}
+
+async function withStartedPair(run: (pair: ReturnType<typeof transportPair>) => Promise<void> | void) {
+	vi.useFakeTimers();
+	const pair = transportPair();
+	try {
+		pair.first.start();
+		await vi.advanceTimersByTimeAsync(0);
+		pair.second.start();
+		await vi.advanceTimersByTimeAsync(0);
+		await run(pair);
+	} finally {
+		pair.second.dispose();
+		pair.first.dispose();
+		vi.useRealTimers();
+	}
+}
+
 describe('transport leader', () => {
 	it.each([
 		['pagehide', 'pageshow'],
 		['freeze', 'resume']
-	])('hands off on %s and rejoins on %s', async (event, resume) => {
+	] as const)('hands off on %s and rejoins on %s', async (event, resume) => {
 		vi.useFakeTimers();
-		const page = new EventTarget();
-		const document = new EventTarget();
-		const otherPage = new EventTarget();
-		const otherDocument = new EventTarget();
-		const selectTab = (page: EventTarget, document: EventTarget) => {
-			vi.stubGlobal('addEventListener', page.addEventListener.bind(page));
-			vi.stubGlobal('removeEventListener', page.removeEventListener.bind(page));
-			vi.stubGlobal('document', document);
-		};
+		const firstTab = createTabGlobals();
+		const otherTab = createTabGlobals();
 		const { first, second, tab, request } = transportPair();
 		const late = tab('t3');
 		try {
 			vi.stubGlobal('localStorage', undefined);
-			selectTab(page, document);
+			firstTab.select();
 			first.start();
 			await vi.advanceTimersByTimeAsync(0);
-			selectTab(otherPage, otherDocument);
+			otherTab.select();
 			second.start();
 			await vi.advanceTimersByTimeAsync(0);
 			expect([first.role, second.role, second.term]).toEqual(['leader', 'follower', first.term]);
 			const term = first.term;
-			(event === 'pagehide' ? page : document).dispatchEvent(new Event(event));
+			firstTab.dispatch(event);
 			await vi.advanceTimersByTimeAsync(0);
-			expect([first.role, second.role, second.term]).toEqual(['follower', 'leader', term + 1]);
+			expect([first.role, first.paused, second.role, second.term]).toEqual([
+				'follower',
+				true,
+				'leader',
+				term + 1
+			]);
 			expect(request.mock.calls.map(([, options]) => options)).toEqual([
 				{ ifAvailable: true },
 				{ ifAvailable: true },
@@ -1388,12 +1420,16 @@ describe('transport leader', () => {
 			first.onLine(resumed);
 			second.routeServerLine(current);
 			expect(resumed).not.toHaveBeenCalled();
-			selectTab(page, document);
-			(event === 'pagehide' ? page : document).dispatchEvent(new Event(resume));
+			firstTab.dispatch(resume);
 			await vi.advanceTimersByTimeAsync(0);
-			expect([first.role, first.term, second.role]).toEqual(['follower', term + 1, 'leader']);
+			expect([first.role, first.paused, first.term, second.role]).toEqual([
+				'follower',
+				false,
+				term + 1,
+				'leader'
+			]);
 			expect(resumed).toHaveBeenCalledExactlyOnceWith(current);
-			selectTab(otherPage, otherDocument);
+			otherTab.select();
 			const lateLine = vi.fn();
 			late.onLine(lateLine);
 			late.start();
@@ -1401,26 +1437,134 @@ describe('transport leader', () => {
 			expect([late.role, late.term]).toEqual(['follower', term + 1]);
 			expect(lateLine).toHaveBeenCalledExactlyOnceWith(current);
 		} finally {
-			selectTab(otherPage, otherDocument);
+			otherTab.select();
 			late.dispose();
 			second.dispose();
-			selectTab(page, document);
+			firstTab.select();
 			first.dispose();
 			vi.unstubAllGlobals();
 			vi.useRealTimers();
 		}
 	});
 
+	it.each([
+		['pagehide', 'pageshow'],
+		['freeze', 'resume']
+	] as const)(
+		'keeps manual abdicate() paused across %s/%s so another tab takes leadership, until explicit start()',
+		async (hide, resume) => {
+			vi.useFakeTimers();
+			const firstTab = createTabGlobals();
+			const otherTab = createTabGlobals();
+			const { first, second } = transportPair();
+			try {
+				vi.stubGlobal('localStorage', undefined);
+				firstTab.select();
+				first.start();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(first.role).toBe('leader');
+
+				first.abdicate();
+				expect([first.role, first.paused]).toEqual(['follower', true]);
+
+				// EDGE_CASE: browser restore or a subsequent hide/resume cycle must never restart a manually abdicated leader.
+				firstTab.dispatch(resume);
+				await vi.advanceTimersByTimeAsync(0);
+				firstTab.dispatch(hide);
+				firstTab.dispatch(resume);
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused]).toEqual(['follower', true]);
+
+				otherTab.select();
+				second.start();
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused, second.role]).toEqual(['follower', true, 'leader']);
+
+				const current = encodeWireFrame({ ...welcomeFrame, term: second.term });
+				const resumed = vi.fn();
+				first.onLine(resumed);
+				second.routeServerLine(current);
+				expect(resumed).not.toHaveBeenCalled();
+
+				firstTab.select();
+				first.start();
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused, first.term, second.role]).toEqual([
+					'follower',
+					false,
+					second.term,
+					'leader'
+				]);
+				expect(resumed).toHaveBeenCalledExactlyOnceWith(current);
+			} finally {
+				otherTab.select();
+				second.dispose();
+				firstTab.select();
+				first.dispose();
+				vi.unstubAllGlobals();
+				vi.useRealTimers();
+			}
+		}
+	);
+
+	it.each([
+		['pagehide', 'pageshow'],
+		['freeze', 'resume']
+	] as const)(
+		'upgrades %s auto-suspend to manual pause on abdicate() so %s does not auto-resume',
+		async (hide, resume) => {
+			vi.useFakeTimers();
+			const firstTab = createTabGlobals();
+			const otherTab = createTabGlobals();
+			const { first, second } = transportPair();
+			try {
+				vi.stubGlobal('localStorage', undefined);
+				firstTab.select();
+				first.start();
+				await vi.advanceTimersByTimeAsync(0);
+				otherTab.select();
+				second.start();
+				await vi.advanceTimersByTimeAsync(0);
+
+				const roles = vi.fn();
+				first.onRoleChange(roles);
+				firstTab.dispatch(hide);
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused, second.role]).toEqual(['follower', true, 'leader']);
+				expect(roles).toHaveBeenCalledTimes(1);
+
+				first.abdicate();
+				expect(roles).toHaveBeenCalledTimes(1);
+
+				const current = encodeWireFrame({ ...welcomeFrame, term: second.term });
+				const line = vi.fn();
+				first.onLine(line);
+				second.routeServerLine(current);
+				firstTab.dispatch(resume);
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused, second.role]).toEqual(['follower', true, 'leader']);
+				expect(line).not.toHaveBeenCalled();
+
+				firstTab.select();
+				first.start();
+				await vi.advanceTimersByTimeAsync(0);
+				expect([first.role, first.paused, first.term]).toEqual(['follower', false, second.term]);
+				expect(line).toHaveBeenCalledExactlyOnceWith(current);
+			} finally {
+				otherTab.select();
+				second.dispose();
+				firstTab.select();
+				first.dispose();
+				vi.unstubAllGlobals();
+				vi.useRealTimers();
+			}
+		}
+	);
+
 	it.each([{ handoffQueued: false }, { handoffQueued: true }])(
 		'steals a frozen leader lock and ignores old-term traffic (queued handoff: $handoffQueued)',
 		async ({ handoffQueued }) => {
-			vi.useFakeTimers();
-			const { first, second, frozen, request, inject } = transportPair();
-			try {
-				first.start();
-				await vi.advanceTimersByTimeAsync(0);
-				second.start();
-				await vi.advanceTimersByTimeAsync(0);
+			await withStartedPair(async ({ first, second, frozen, request, inject }) => {
 				const oldTerm = first.term;
 				expect(second.term).toBe(oldTerm);
 				frozen.add('t1');
@@ -1446,22 +1590,12 @@ describe('transport leader', () => {
 				expect(line).not.toHaveBeenCalled();
 				expect(second.role).toBe('leader');
 				expect(second.term).toBe(oldTerm + 1);
-			} finally {
-				second.dispose();
-				first.dispose();
-				vi.useRealTimers();
-			}
+			});
 		}
 	);
 
 	it('broadcasts welcome, relays intact subscription results and routes receipts to their owner', async () => {
-		vi.useFakeTimers();
-		const { first, second } = transportPair();
-		try {
-			first.start();
-			await vi.advanceTimersByTimeAsync(0);
-			second.start();
-			await vi.advanceTimersByTimeAsync(0);
+		await withStartedPair(({ first, second }) => {
 			const a = vi.fn();
 			const b = vi.fn();
 			const outbound = vi.fn();
@@ -1487,21 +1621,11 @@ describe('transport leader', () => {
 			expect(b).toHaveBeenLastCalledWith(receipt);
 			first.routeServerLine(encodeWireFrame({ t: 'ping', ts: 3 }));
 			expect(outbound).toHaveBeenCalledExactlyOnceWith({ t: 'pong', ts: 3 });
-		} finally {
-			second.dispose();
-			first.dispose();
-			vi.useRealTimers();
-		}
+		});
 	});
 
 	it('routes coalesced lines without parsing the body and presents a bounded event history on the focused tab', async () => {
-		vi.useFakeTimers();
-		const { first, second } = transportPair();
-		try {
-			first.start();
-			await vi.advanceTimersByTimeAsync(0);
-			second.start();
-			await vi.advanceTimersByTimeAsync(0);
+		await withStartedPair(({ first, second }) => {
 			const a = vi.fn();
 			const b = vi.fn();
 			first.onLine(a);
@@ -1555,11 +1679,7 @@ describe('transport leader', () => {
 				}
 			);
 			expect(presented.at(-1)).toBe('t1:four');
-		} finally {
-			second.dispose();
-			first.dispose();
-			vi.useRealTimers();
-		}
+		});
 	});
 
 	it('preserves a re-entrant start() triggered inside abdicate() role notification', async () => {
