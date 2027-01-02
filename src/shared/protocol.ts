@@ -331,13 +331,13 @@ function hasWindow({ limit, after }: JsonObject): boolean {
 	return optional(limit, isFiniteNumber) && optional(after, isString);
 }
 
-function isSubAdd(value: unknown): value is SubAddSpec {
+function isSubAdd(value: unknown, jsonValue: typeof isJsonValue = isJsonValue): value is SubAddSpec {
 	return (
 		isJsonObject(value) &&
 		hasSubTarget(value) &&
 		isString(value.feed) &&
-		isJsonValue(value.params) &&
-		optional(value.query, isJsonValue) &&
+		jsonValue(value.params) &&
+		optional(value.query, jsonValue) &&
 		optional(value.at, isNonNegInt) &&
 		(value.at === undefined ? optional(value.epoch, isString) : isString(value.epoch)) &&
 		optional(value.cutGrant, isString) &&
@@ -370,21 +370,21 @@ function isCreditItem(value: unknown): value is CreditItem {
 	);
 }
 
-function isReq(value: JsonObject): boolean {
+function isReq(value: JsonObject, jsonValue: typeof isJsonValue): boolean {
 	if (!isString(value.reqId)) {
 		return false;
 	}
 	if (value.op === 'cancel') {
 		return isString(value.targetReqId);
 	}
-	if (!isString(value.feed) || !isJsonValue(value.params)) {
+	if (!isString(value.feed) || !jsonValue(value.params)) {
 		return false;
 	}
 	switch (value.op) {
 		case 'snapshot':
 		case 'extend':
 			return (
-				optional(value.query, isJsonValue) &&
+				optional(value.query, jsonValue) &&
 				hasWindow(value) &&
 				optional(value.subId, isSubId) &&
 				optional(value.gen, isPosInt) &&
@@ -393,7 +393,7 @@ function isReq(value: JsonObject): boolean {
 		case 'action':
 			return (
 				isString(value.action) &&
-				isJsonValue(value.input) &&
+				jsonValue(value.input) &&
 				isString(value.mutationId) &&
 				isPosInt(value.attempt) &&
 				isString(value.clientNamespace)
@@ -505,8 +505,9 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 		isString(value.clientId) &&
 		optional(value.sessionGen, isFiniteNumber) &&
 		optional(value.maxFrameBytes, isFiniteNumber),
-	sub: ({ add, remove }) =>
-		optional(add, (items) => listOf(items, isSubAdd)) && optional(remove, (items) => listOf(items, isSubRemove)),
+	sub: ({ add, remove }, jsonValue) =>
+		optional(add, (items) => listOf(items, (item): item is SubAddSpec => isSubAdd(item, jsonValue))) &&
+		optional(remove, (items) => listOf(items, isSubRemove)),
 	req: isReq,
 	ack: ({ items }) => listOf(items, isAckItem),
 	credit: ({ items }) => listOf(items, isCreditItem),
@@ -515,12 +516,12 @@ const clientChecks: FrameChecks<ClientWireFrame> = {
 };
 type ControlFrame = Extract<ClientWireFrame, { readonly t: 'sub' | 'ack' | 'credit' }>;
 
-export function isControlFrame(value: unknown): value is ControlFrame {
+export function isControlFrame(value: unknown, jsonValue: typeof isJsonValue = isJsonValue): value is ControlFrame {
 	if (!isJsonObject(value)) {
 		return false;
 	}
 	const { t } = value;
-	return (t === 'sub' || t === 'ack' || t === 'credit') && clientChecks[t](value, isJsonValue);
+	return (t === 'sub' || t === 'ack' || t === 'credit') && clientChecks[t](value, jsonValue);
 }
 
 const serverChecks: FrameChecks<ServerWireFrame> = {
@@ -534,7 +535,7 @@ const serverChecks: FrameChecks<ServerWireFrame> = {
 	subResult: ({ results }) => listOf(results, isSubResult),
 	res: isRes,
 	delta: (value, jsonValue) => hasSubTarget(value) && hasDeltaBody(value, jsonValue),
-	event: (value) => hasSubTarget(value) && isString(value.eventId) && isJsonValue(value.payload),
+	event: (value, jsonValue) => hasSubTarget(value) && isString(value.eventId) && jsonValue(value.payload),
 	reset: (value) => hasSubTarget(value) && resetReasonSet.has(value.reason),
 	revoked: (value) => hasSubTarget(value) && isString(value.scope) && optional(value.reason, isString),
 	ping: heartbeat,
@@ -601,6 +602,16 @@ function hasBoundedJsonNumbersAndDepth(raw: string): boolean {
 	return true;
 }
 
+export function parseBoundedJson(raw: string): JsonValue | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	return parsedJsonCheck(raw)(parsed) ? parsed : undefined;
+}
+
 export function decodeServerFrame(
 	raw: string,
 	maxBytes = DEFAULT_MAX_FRAME_BYTES
@@ -614,7 +625,9 @@ export function decodeClientFrame(
 	raw: string,
 	maxBytes = DEFAULT_MAX_FRAME_BYTES
 ): SyncResult<ClientWireFrame, SyncError> {
-	return decodeJson(raw, maxBytes, (value): value is ClientWireFrame => hasTag<ClientWireFrame>(value, clientChecks));
+	return decodeJson(raw, maxBytes, (value): value is ClientWireFrame =>
+		hasTag<ClientWireFrame>(value, clientChecks, parsedJsonCheck(raw))
+	);
 }
 
 export function decodeDeltaBody(raw: string, maxBytes = DEFAULT_MAX_FRAME_BYTES): SyncResult<DeltaBody, SyncError> {

@@ -144,7 +144,10 @@ export const standardCodecAdapter: CodecAdapter = {
 						);
 					}
 					return validate(JSON.parse(before), (validated) => {
-						if (canonicalJson(validated) !== before || canonicalJson(value) !== before) {
+						if (
+							canonicalJson(validated) !== before ||
+							(validated !== value && canonicalJson(value) !== before)
+						) {
 							throw syncError(
 								'Validation',
 								'Standard Schema transforms require an explicit encoder via defineCodec()'

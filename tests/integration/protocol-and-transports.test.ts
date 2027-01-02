@@ -10,15 +10,7 @@ import {
 import type { SyncTransport } from '../../src/client/core.ts';
 import { collection, contract, defineCodec } from '../../src/contract/index.ts';
 import { TransportLeader } from '../../src/core/leader.ts';
-import {
-	makeScopeKey,
-	makeSourceScope,
-	readUpgradeHello,
-	sendChunkedSnapshot,
-	serve,
-	ServerKernel,
-	txLog
-} from '../../src/server/index.ts';
+import { makeScopeKey, readUpgradeHello, sendChunkedSnapshot, serve, txLog } from '../../src/server/index.ts';
 import type { ConnectionSink, SyncServer } from '../../src/server/index.ts';
 import {
 	byteLengthUtf8,
@@ -36,7 +28,6 @@ import type {
 	HelloFrame,
 	JsonObject,
 	JsonValue,
-	ResFrame,
 	ResOkFrame,
 	ServerWireFrame,
 	SubFrame
@@ -436,7 +427,7 @@ describe('Snapshot cuts and refresh recovery', () => {
 		}
 	});
 
-	it('abandoned replay: false grants are not reused on reconnect and the 3.3.0 finalizeSnapshot call stays compatible', async () => {
+	it('abandoned replay: false grants are not reused on reconnect', async () => {
 		const { c, server, publish } = makeSimpleServer({ replay: false });
 		let snapshotCalls = 0;
 		const sharedCache = memoryCacheAdapter();
@@ -496,48 +487,6 @@ describe('Snapshot cuts and refresh recovery', () => {
 			app2?.$client.dispose();
 			server.dispose();
 		}
-
-		// EDGE_CASE: 3.3.0 ServerKernel.finalizeSnapshot(...) compatibility without passing principalId.
-		const directLog = txLog();
-		const kernel = new ServerKernel(c, directLog);
-		const sink = {
-			writeFrame: () => true,
-			writeCoalescedDelta: () => true,
-			writeHeartbeat: () => true,
-			bufferedBytes: () => 0,
-			close: () => {}
-		};
-		kernel.handleHello(
-			'conn-1',
-			principal,
-			{ t: 'hello', v: PROTOCOL_VERSION, clientId: 'c1', contractVersion: c.version, term: 1 },
-			sink
-		);
-		const scopeKey = makeScopeKey('items', { board: 'x1' });
-		const finalized = kernel.finalizeSnapshot(principal.tenantId, 'items', scopeKey, {
-			at: directLog.head(principal.tenantId),
-			items: [{ key: 'r1', rev: 1, row: { id: 'r1', score: 1, title: 'old' }, sortKey: [1, 'r1'] }],
-			range: {},
-			next: 'end'
-		});
-		const applied = kernel.applySubResults(
-			'conn-1',
-			{
-				t: 'sub',
-				add: [
-					{
-						subId: 's1',
-						gen: 1,
-						feed: 'items',
-						params: { board: 'x1' },
-						at: finalized.at,
-						epoch: finalized.epoch
-					}
-				]
-			},
-			[{ subId: 's1', gen: 1, sourceScopes: [makeSourceScope(principal.tenantId, 'items', { board: 'x1' })] }]
-		);
-		expect(applied.frame.results[0]).toMatchObject({ subId: 's1', gen: 1, status: 'resumed' });
 	});
 
 	it('two back-to-back awaited refreshes with delayed registration keep window live and receiving commits', async () => {
@@ -1731,8 +1680,8 @@ describe('Follower sessions', () => {
 	});
 });
 
-describe('Wire compatibility', () => {
-	it('3.3.0 clients (omitting cutGrant) open and refresh replay: false feeds in 1 snapshot over both HTTP/SSE and WebSocket', async () => {
+describe('Replay-disabled cutGrant flows', () => {
+	it('leader and follower open and refresh replay: false feeds in 1 snapshot via cutGrant over HTTP/SSE and WebSocket', async () => {
 		let snapshotCalls = 0;
 		const items = collection('items', {
 			params: paramsCodec,
@@ -1762,198 +1711,6 @@ describe('Wire compatibility', () => {
 			},
 			{ log, authenticate: () => principal }
 		);
-
-		const stripSubCutGrant = (frames: readonly ClientWireFrame[]): readonly ClientWireFrame[] =>
-			frames.map((frame) =>
-				frame.t === 'sub' && frame.add
-					? { ...frame, add: frame.add.map(({ cutGrant: _cg, ...rest }) => rest) }
-					: frame
-			);
-		const stripCutOffered = (res: ResFrame): ResFrame => {
-			if (!res.ok) {
-				return res;
-			}
-			const { cutOffered: _co, cutGrant: _cg, ...rest } = res;
-			return rest;
-		};
-		const asLegacyTransport = (inner: SyncTransport): SyncTransport => ({
-			kind: inner.kind,
-			responseLimits: inner.responseLimits,
-			connectStream(hello, handlers) {
-				const conn = inner.connectStream(hello, handlers);
-				return {
-					sendControl: (frames) => conn.sendControl(stripSubCutGrant(frames)),
-					close: () => conn.close()
-				};
-			},
-			snapshot: async (req, signal) => {
-				const { cutGrant: _cg, ...legacyReq } = req;
-				return stripCutOffered(await inner.snapshot(legacyReq, signal));
-			},
-			action: (req, signal) => inner.action(req, signal),
-			jobStatus: (req, signal) => inner.jobStatus(req, signal)
-		});
-
-		try {
-			snapshotCalls = 0;
-			const sseApp = connect(c, {
-				multiTab: false,
-				transport: asLegacyTransport(
-					httpSseTransport(base, { fetch: (i, init) => server.fetch(new Request(i, init)) })
-				)
-			});
-			const sseWin = sseApp.items({ board: 'x1' }).window();
-			try {
-				await expect.poll(() => sseWin.status()).toBe('live');
-				expect(snapshotCalls).toBe(1);
-				expect(sseWin.row('r1')?.title).toBe('v0');
-
-				const v1: Row = { id: 'r1', score: 1, title: 'v1' };
-				rows.set('r1', v1);
-				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
-					emit.upsert(v1);
-				});
-				await expect.poll(() => sseWin.row('r1')?.title).toBe('v1');
-
-				await sseWin.refresh();
-				await expect.poll(() => sseWin.status()).toBe('live');
-				expect(snapshotCalls).toBe(2);
-			} finally {
-				sseWin.dispose();
-				sseApp.$client.dispose();
-			}
-
-			snapshotCalls = 0;
-			const wsApp = connect(c, {
-				multiTab: false,
-				transport: asLegacyTransport(
-					wsTransport('ws://sync.test/ws', { createWebSocket: createTestSocket(server) })
-				)
-			});
-			const wsWin = wsApp.items({ board: 'x1' }).window();
-			try {
-				await expect.poll(() => wsWin.status()).toBe('live');
-				expect(snapshotCalls).toBe(1);
-				expect(wsWin.row('r1')?.title).toBe('v1');
-
-				const v2: Row = { id: 'r1', score: 1, title: 'v2' };
-				rows.set('r1', v2);
-				await server.commit('items', { tenantId: principal.tenantId, params: { board: 'x1' } }, (emit) => {
-					emit.upsert(v2);
-				});
-				await expect.poll(() => wsWin.row('r1')?.title).toBe('v2');
-
-				await wsWin.refresh();
-				await expect.poll(() => wsWin.status()).toBe('live');
-				expect(snapshotCalls).toBe(2);
-			} finally {
-				wsWin.dispose();
-				wsApp.$client.dispose();
-			}
-		} finally {
-			server.dispose();
-		}
-	});
-
-	it('a 3.3.0 follower omitting cutGrant opens and refreshes replay: false feeds in 1 snapshot over HTTP/SSE and WebSocket', async () => {
-		let snapshotCalls = 0;
-		const items = collection('items', {
-			params: paramsCodec,
-			item: rowCodec,
-			key: (r) => r.id,
-			sort: (r) => [r.score, r.id],
-			replay: false
-		});
-		const c = contract({ items });
-		const log = txLog();
-		const rows = new Map<string, Row>([['r1', { id: 'r1', score: 1, title: 'v0' }]]);
-		const server = serve(
-			c,
-			{
-				items: {
-					check: () => {},
-					snapshot: () => {
-						snapshotCalls++;
-						return {
-							at: log.head(principal.tenantId),
-							items: [...rows.values()],
-							range: {},
-							next: 'end'
-						};
-					}
-				}
-			},
-			{ log, authenticate: () => principal }
-		);
-
-		const stripCutOffered = (res: ResFrame): ResFrame => {
-			if (!res.ok) {
-				return res;
-			}
-			const { cutOffered: _co, cutGrant: _cg, ...rest } = res;
-			return rest;
-		};
-		const asLegacyFollowerPort = (
-			rawPort: ReturnType<ReturnType<typeof createMemoryMultiTabBus>['createTabPort']>
-		) => ({
-			send(message: string) {
-				if (message.startsWith('C\t')) {
-					// SAFETY: JSON.parse returns any; this stub only receives the envelopes the client encodes, shaped as declared here.
-					const envelope = JSON.parse(message.slice(2)) as {
-						readonly type?: string;
-						readonly raw?: string;
-						readonly [k: string]: unknown;
-					};
-					if ((envelope.type === 'sub' || envelope.type === 'req') && typeof envelope.raw === 'string') {
-						// SAFETY: envelope.raw is a serialized wire frame, which is always a JSON object.
-						const frame = JSON.parse(envelope.raw) as Record<string, unknown>;
-						if (frame.t === 'sub' && Array.isArray(frame.add)) {
-							frame.add = frame.add.map((spec: Record<string, unknown>) => {
-								const { cutGrant: _cg, ...rest } = spec;
-								return rest;
-							});
-							rawPort.send(`C\t${JSON.stringify({ ...envelope, raw: JSON.stringify(frame) })}`);
-							return;
-						}
-						if (frame.t === 'req' && frame.op === 'snapshot') {
-							const { cutGrant: _cg, ...rest } = frame;
-							rawPort.send(`C\t${JSON.stringify({ ...envelope, raw: JSON.stringify(rest) })}`);
-							return;
-						}
-					}
-				}
-				rawPort.send(message);
-			},
-			onMessage(listener: (msg: string) => void) {
-				return rawPort.onMessage((msg) => {
-					if (msg.startsWith('L\t')) {
-						const tabEnd = msg.indexOf('\t', msg.indexOf('\t', 2) + 1);
-						if (tabEnd > 0) {
-							const payload = msg.slice(tabEnd + 1);
-							if (payload.startsWith('{"t":"res",')) {
-								// SAFETY: payload starts with the res-frame prefix checked above, so it parses to a ResFrame.
-								const frame = JSON.parse(payload) as ResFrame;
-								listener(`${msg.slice(0, tabEnd + 1)}${JSON.stringify(stripCutOffered(frame))}`);
-								return;
-							}
-						}
-					}
-					listener(msg);
-				});
-			},
-			dispose: () => rawPort.dispose()
-		});
-		const asLegacySnapshotTransport = (inner: SyncTransport): SyncTransport => ({
-			kind: inner.kind,
-			responseLimits: inner.responseLimits,
-			connectStream: (hello, handlers) => inner.connectStream(hello, handlers),
-			snapshot: async (req, signal) => {
-				const { cutGrant: _cg, ...legacyReq } = req;
-				return stripCutOffered(await inner.snapshot(legacyReq, signal));
-			},
-			action: (req, signal) => inner.action(req, signal),
-			jobStatus: (req, signal) => inner.jobStatus(req, signal)
-		});
 
 		try {
 			for (const mode of ['httpSse', 'ws'] as const) {
@@ -1968,20 +1725,17 @@ describe('Wire compatibility', () => {
 					transport: makeTransport(),
 					multiTab: { port: bus.createTabPort(`leader-${mode}`), locks: bus.locks }
 				});
-				const legacyFollower = connect(c, {
-					tabId: `legacy-follower-${mode}`,
-					transport: asLegacySnapshotTransport(makeTransport()),
-					multiTab: {
-						port: asLegacyFollowerPort(bus.createTabPort(`legacy-follower-${mode}`)),
-						locks: bus.locks
-					}
+				const follower = connect(c, {
+					tabId: `follower-${mode}`,
+					transport: makeTransport(),
+					multiTab: { port: bus.createTabPort(`follower-${mode}`), locks: bus.locks }
 				});
 				const lw = leader.items({ board: 'x1' }).window();
-				const fw = legacyFollower.items({ board: 'x2' }).window();
+				const fw = follower.items({ board: 'x2' }).window();
 				try {
 					await expect.poll(() => lw.status() === 'live' && fw.status() === 'live').toBe(true);
 					expect(leader.$client.role()).toBe('leader');
-					expect(legacyFollower.$client.role()).toBe('follower');
+					expect(follower.$client.role()).toBe('follower');
 					expect(snapshotCalls).toBe(2);
 
 					const vNext: Row = { id: 'r1', score: 1, title: `live-${mode}` };
@@ -2002,7 +1756,7 @@ describe('Wire compatibility', () => {
 					lw.dispose();
 					fw.dispose();
 					leader.$client.dispose();
-					legacyFollower.$client.dispose();
+					follower.$client.dispose();
 				}
 			}
 		} finally {

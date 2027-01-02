@@ -12,7 +12,7 @@ import { makeScopeKey, makeSourceScope, projectLensFromDecoded, ServerKernel } f
 import type { PositionedSnapshot, PrincipalContext } from '../../src/core/server-kernel.ts';
 import { createNodeSseSink, createWebSseSink, serve } from '../../src/server/index.ts';
 import { snapshotPlan } from '../../src/server/shared.ts';
-import { decodeDeltaBody, decodeServerFrame, PROTOCOL_VERSION } from '../../src/shared/index.ts';
+import { decodeDeltaBody, decodeServerFrame, PROTOCOL_VERSION, syncError } from '../../src/shared/index.ts';
 import type { ActionReqFrame, DeltaOp, ServerWireFrame, SubAddSpec } from '../../src/shared/index.ts';
 
 const tenantId = 'tenant';
@@ -132,7 +132,7 @@ function sub(subId: string, feed = 'notes', limit = 40): SubAddSpec {
 }
 
 function subscribe(kernel: ServerKernel<typeof definition.feeds>, id: string, ...specs: SubAddSpec[]) {
-	const result = kernel.handleSub(
+	const result = kernel.applySubResults(
 		id,
 		{ t: 'sub', add: specs },
 		specs.map(({ subId, gen, feed }) => ({
@@ -425,7 +425,7 @@ describe('kernel routing', () => {
 				{ t: 'hello', v: PROTOCOL_VERSION, contractVersion: definition.version, term: 1, clientId: id },
 				sink
 			);
-			kernel.handleSub(id, { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 0);
+			kernel.applySubResults(id, { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 0);
 		}
 		for (const [index, size] of [8 * 1024, 70 * 1024].entries()) {
 			expect(
@@ -581,7 +581,7 @@ describe('kernel routing', () => {
 		slow.bufferedBytes.mockReturnValue(1025);
 		kernel.publishCommit({ ...commit, ops: [{ ...upsert, rev: 2 }] });
 		expect(good.lines.map((line) => unpack(line).header)).toEqual(['exhausted@1,healthy@1', 'healthy@1']);
-		expect(good.conn.subs.get('exhausted')).toMatchObject({ credit: 0, lastSeq: 1, pendingThrough: 2 });
+		expect(good.conn.subs.get('exhausted')).toMatchObject({ credit: 0, sentSeq: 1, pendingThrough: 2 });
 		expect(slow.close).toHaveBeenCalledExactlyOnceWith('slow_reader');
 		expect(slow.lines).toHaveLength(1);
 		expect(slow.conn.subs.size).toBe(0);
@@ -627,7 +627,7 @@ describe('kernel routing', () => {
 		);
 		expect([...revoked.conn.subs.keys()]).toEqual(['notices']);
 		expect([...(kernel.router.scopeIndex.get(sourceScope) ?? [])]).toEqual([...other.conn.subs.values()]);
-		expect(() => kernel.handleSub('revoked', { t: 'sub' }, [], 0, 0)).toThrow(
+		expect(() => kernel.applySubResults('revoked', { t: 'sub' }, [], 0, 0)).toThrow(
 			expect.objectContaining({ _tag: 'Revoked' })
 		);
 		kernel.publishCommit(commit);
@@ -658,8 +658,8 @@ describe('kernel routing', () => {
 		expect(() => connect(kernel, 'old', writer, 1)).toThrow(expect.objectContaining({ _tag: 'Conflict' }));
 		connect(kernel, 'resumed', writer, 2);
 		const target = sub('tab');
-		kernel.handleSub('resumed', { t: 'sub', remove: [target] }, [], 0);
-		const late = kernel.handleSub(
+		kernel.applySubResults('resumed', { t: 'sub', remove: [target] }, [], 0);
+		const late = kernel.applySubResults(
 			'resumed',
 			{ t: 'sub', add: [target] },
 			[{ ...target, sourceScopes: [sourceScope] }],
@@ -938,7 +938,7 @@ describe('server kernel fences', () => {
 		const kernel = new ServerKernel(definition, memoryLog(), { defaultCredit: 1 });
 		const { conn, lines } = connect(kernel, 'conn', writer);
 		const apply = (spec: SubAddSpec) =>
-			kernel.handleSub('conn', { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 0);
+			kernel.applySubResults('conn', { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 0);
 		const spec = sub('tab');
 		expect(apply(spec).frame.results[0]?.status).toBe('snapshot_required');
 		kernel.publishCommit(commit);
@@ -969,7 +969,7 @@ describe('server kernel fences', () => {
 			...spec,
 			sourceScopes: [i % 2 ? eventScope : makeSourceScope('other', 'notes', params)]
 		}));
-		const result = kernel.handleSub('peer', { t: 'sub', add }, resolved, 0);
+		const result = kernel.applySubResults('peer', { t: 'sub', add }, resolved, 0);
 		expect(result.frame.results).toMatchObject(
 			add.map(({ subId, gen }) => ({
 				subId,
@@ -1025,8 +1025,8 @@ describe('server kernel fences', () => {
 
 		const spec = { ...sub('live'), at: 3, epoch: kernel.log.epoch };
 		expect(
-			kernel.handleSub('peer', { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 11).frame
-				.results[0]?.status
+			kernel.applySubResults('peer', { t: 'sub', add: [spec] }, [{ ...spec, sourceScopes: [sourceScope] }], 11)
+				.frame.results[0]?.status
 		).toBe('resumed');
 		kernel.router.broadcastDelta({
 			sourceScope,
@@ -1054,7 +1054,7 @@ describe('server kernel fences', () => {
 			add.push(entry);
 			resolvedAdd.push({ ...entry, sourceScopes: [sourceScope] });
 		}
-		const result = kernel.handleSub('replay', { t: 'sub', add }, resolvedAdd, 0);
+		const result = kernel.applySubResults('replay', { t: 'sub', add }, resolvedAdd, 0);
 		expect(result.frame.results.map(({ status }) => status)).toEqual(['resumed', 'resumed']);
 		kernel.flushCatchUp('replay', result.catchUp, 0);
 		for (const peer of [live, replay]) {
@@ -1475,6 +1475,115 @@ describe('server transports and persistence', () => {
 		expect(committed.journal.getReceipt(key)).toBeUndefined();
 		expect(peer.lines).toEqual([]);
 		expect(peer.frames).toEqual([]);
+	});
+
+	it('enforces maxPendingWritesPerPrincipal across concurrent transactions and releases after commit or rollback', async () => {
+		const committed = { domain: new Map<string, typeof row>(), journal: createMemoryTxLogAdapter() };
+		let gateResolve: (() => void) | undefined;
+		const txEntered = new Promise<void>((resolve) => {
+			gateResolve = resolve;
+		});
+		let releaseTx: (() => void) | undefined;
+		const holdTx = new Promise<void>((resolve) => {
+			releaseTx = resolve;
+		});
+		let shouldFail = true;
+		const adapter: TxLogStorageAdapter = {
+			...committed.journal,
+			get epoch() {
+				return committed.journal.epoch;
+			},
+			head: (tenant) => committed.journal.head(tenant),
+			append: (input) => committed.journal.append(input),
+			replay: (...args) => committed.journal.replay(...args),
+			replaySources: (...args) => committed.journal.replaySources!(...args),
+			getReceipt: (...args) => committed.journal.getReceipt(...args),
+			beginReceipt: (...args) => committed.journal.beginReceipt(...args),
+			finishReceipt: (...args) => committed.journal.finishReceipt(...args),
+			isNamespaceRetired: (...args) => committed.journal.isNamespaceRetired(...args),
+			retireNamespace: (...args) => committed.journal.retireNamespace(...args),
+			putJob: (...args) => committed.journal.putJob(...args),
+			getJob: (...args) => committed.journal.getJob(...args),
+			stats: () => committed.journal.stats(),
+			async withTransaction(work) {
+				const stageDomain = new Map(committed.domain);
+				const stageJournal = createMemoryTxLogAdapter();
+				const tx: TxLogStorageAdapter = {
+					...stageJournal,
+					get epoch() {
+						return stageJournal.epoch;
+					}
+				};
+				const result = await work(tx);
+				committed.domain = stageDomain;
+				committed.journal = stageJournal;
+				return result;
+			}
+		};
+		const check = () => undefined;
+		const access = { check, scopes: () => [sourceScope] };
+		using server = serve(
+			definition,
+			{
+				notes: {
+					check,
+					snapshot: () => ({ at: 0, items: [], range: {}, next: 'end' }),
+					actions: {
+						unsafe: {
+							check,
+							async commit({ input, emit }) {
+								if (shouldFail) {
+									shouldFail = false;
+									gateResolve?.();
+									await holdTx;
+									throw syncError('Conflict', 'Simulated rollback');
+								}
+								emit.upsert(input);
+							}
+						},
+						safe: { check, commit: check }
+					}
+				},
+				picked: access,
+				mapped: access,
+				notices: { check }
+			},
+			{
+				log: txLog(adapter),
+				authenticate: () => writer,
+				limits: { maxPendingWritesPerPrincipal: 1 },
+				autoHeartbeat: false,
+				prefix: '/sync'
+			}
+		);
+		const sendAction = (mutationId: string) =>
+			server.fetch(
+				new Request('https://example.test/sync/notes/actions/unsafe', {
+					method: 'POST',
+					body: JSON.stringify({
+						params,
+						input: row,
+						mutationId,
+						clientNamespace: writer.clientNamespace,
+						attempt: 1
+					})
+				})
+			);
+		const first = sendAction('tx-1');
+		await txEntered;
+		const secondRes = await sendAction('tx-2');
+		expect(secondRes.status).toBe(429);
+		expect(await secondRes.json()).toMatchObject({ ok: false, error: { _tag: 'RateLimited' } });
+		releaseTx?.();
+		const firstRes = await first;
+		expect(firstRes.status).toBe(409);
+		expect(await firstRes.json()).toMatchObject({ ok: false, error: { _tag: 'Conflict' } });
+		expect(committed.journal.head(tenantId)).toBe(0);
+		// EDGE_CASE: After rollback releases the limiter slot, a subsequent transaction succeeds cleanly.
+		const thirdRes = await sendAction('tx-3');
+		expect(thirdRes.status).toBe(200);
+		expect(await thirdRes.json()).toMatchObject({ ok: true, at: 1 });
+		expect(committed.journal.head(tenantId)).toBe(1);
 	});
 });
 

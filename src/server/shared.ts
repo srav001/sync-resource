@@ -10,7 +10,7 @@ import type {
 	StateFeedKeys,
 	RuntimeCodec
 } from '../contract/index.ts';
-import { MAX_SAFE_LOG_SEQ, REVISION_STRIDE, txLog } from '../core/log.ts';
+import { MAX_SAFE_LOG_SEQ, REVISION_STRIDE } from '../core/log.ts';
 import type {
 	DurableJobRecord,
 	MutationReceiptKey,
@@ -44,6 +44,7 @@ import type {
 	JobStatusReqFrame,
 	JsonObject,
 	JsonValue,
+	ResErrFrame,
 	ResFrame,
 	ResOkFrame,
 	SnapshotReqFrame,
@@ -78,7 +79,7 @@ export interface RuntimeSnapshot extends Omit<
 	readonly attached?: Readonly<Record<string, readonly unknown[]>>;
 }
 
-interface EncodeStep {
+export interface EncodeStep {
 	readonly schema: AnyActionSpec['input'];
 	readonly value: unknown;
 }
@@ -89,7 +90,18 @@ export function protocol(message: string) {
 	return syncError('Protocol', message);
 }
 
-export function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+export function requestError(reqId: string, cause: unknown): ResErrFrame {
+	const error = isSyncError(cause) ? cause : syncError('Unavailable', 'Synchronization failed', { cause });
+	return {
+		t: 'res',
+		reqId,
+		ok: false,
+		error: error.toWire(),
+		outcomeUnknown: error._tag === 'OutcomeUnknown' || undefined
+	};
+}
+
+function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
 	return record && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
@@ -113,24 +125,38 @@ export function wireJson<T>(value: T): JsonValue {
 	return value;
 }
 
-function definedJson(fields: Readonly<Record<string, JsonValue | undefined>>): JsonObject {
-	const out: Record<string, JsonValue> = {};
-	for (const key in fields) {
-		const value = fields[key];
-		if (value === undefined || !Object.hasOwn(fields, key)) {
-			continue;
-		}
-		if (key === '__proto__') {
-			// EDGE_CASE: Assignment would set the prototype; define "__proto__" as an own property like Object.fromEntries.
-			Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
-		} else {
-			out[key] = value;
-		}
+function snapshotRowJson(item: SnapshotRow): JsonObject {
+	const out: Record<string, JsonValue> = { key: item.key, row: item.row, rev: item.rev };
+	if (item.sortKey !== undefined) {
+		out.sortKey = item.sortKey;
+	}
+	if (item.sourceScope !== undefined) {
+		out.sourceScope = item.sourceScope;
+	}
+	if (item.textGenerations !== undefined) {
+		out.textGenerations = item.textGenerations;
 	}
 	return out;
 }
 
-export function success(
+function sortRangeJson(range: SortRange): JsonObject {
+	const out: Record<string, JsonValue> = {};
+	if (range.from !== undefined) {
+		out.from = range.from;
+	}
+	if (range.to !== undefined) {
+		out.to = range.to;
+	}
+	if (range.fromInclusive !== undefined) {
+		out.fromInclusive = range.fromInclusive;
+	}
+	if (range.toInclusive !== undefined) {
+		out.toInclusive = range.toInclusive;
+	}
+	return out;
+}
+
+function success(
 	reqId: string,
 	data: JsonValue,
 	at?: number,
@@ -150,36 +176,104 @@ export function success(
 	};
 }
 
-export function mutationResult(
-	reqId: string,
-	record: Pick<MutationReceiptRecord, 'output' | 'jobId' | 'at' | 'epoch'>
-) {
+function mutationResult(reqId: string, record: Pick<MutationReceiptRecord, 'output' | 'jobId' | 'at' | 'epoch'>) {
 	const { output = null, jobId, at, epoch } = record;
 	return success(reqId, jobId === undefined ? output : { output, jobId }, at, epoch);
 }
 
 export function prepareReply(
 	reqId: string,
-	prep: Exclude<Kernel.MutationPreparation, { readonly kind: 'execute' }>,
-	fail: (reqId: string, cause: unknown) => Extract<ResFrame, { readonly ok: false }>
+	prep: Exclude<Kernel.MutationPreparation, { readonly kind: 'execute' }>
 ): ResFrame {
 	if ('error' in prep) {
-		return fail(reqId, prep.error);
+		return requestError(reqId, prep.error);
 	}
 	if (prep.kind === 'in_flight') {
-		return fail(reqId, syncError('Unavailable', 'Mutation is still in flight'));
+		return requestError(reqId, syncError('Unavailable', 'Mutation is still in flight'));
 	}
-	return prep.kind === 'replay_committed'
-		? mutationResult(reqId, prep.record)
-		: {
-				...fail(
-					reqId,
-					prep.record.error
-						? fromWireError(prep.record.error)
-						: syncError('OutcomeUnknown', 'Mutation outcome is unknown')
-				),
-				actionError: prep.record.actionError
+	if (prep.kind === 'replay_committed') {
+		return mutationResult(reqId, prep.record);
+	}
+	const failure = requestError(
+		reqId,
+		prep.record.error
+			? fromWireError(prep.record.error)
+			: syncError('OutcomeUnknown', 'Mutation outcome is unknown')
+	);
+	return prep.record.actionError === undefined ? failure : { ...failure, actionError: prep.record.actionError };
+}
+
+export function validateMutation(
+	principal: PrincipalContext,
+	frame: ActionReqFrame,
+	feedName: string
+): { readonly sourceScope: string } {
+	if (!frame.mutationId || !frame.clientNamespace) {
+		throw syncError('Validation', 'A mutation requires a mutation ID and client namespace');
+	}
+	checkNamespace(principal, frame.clientNamespace);
+	return { sourceScope: Kernel.makeSourceScope(principal.tenantId, feedName, frame.params) };
+}
+
+export function actionRejectedResponse(
+	reqId: string,
+	committing: boolean,
+	cause: unknown,
+	encoded?: JsonValue
+): ResErrFrame {
+	if (isSyncError(cause)) {
+		return requestError(reqId, cause);
+	}
+	if (encoded !== undefined) {
+		return {
+			...requestError(reqId, syncError(committing ? 'Conflict' : 'Forbidden', 'Action rejected')),
+			actionError: encoded
+		};
+	}
+	return requestError(
+		reqId,
+		committing ? syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause }) : cause
+	);
+}
+
+export function finishFailedMutation(
+	mutations: Kernel.MutationSession,
+	key: MutationReceiptKey,
+	response: ResErrFrame
+): void {
+	mutations.finishMutation(key, {
+		status: 'failed',
+		error: response.error,
+		actionError: response.actionError,
+		now: Date.now()
+	});
+}
+
+export function pendingWriteLimiter(limit: number) {
+	const active = new Map<string, number>();
+	return {
+		acquire(principal: PrincipalContext): (() => void) | undefined {
+			const key = JSON.stringify([principal.tenantId, principal.actorId]);
+			const count = active.get(key) ?? 0;
+			if (count >= limit) {
+				return undefined;
+			}
+			active.set(key, count + 1);
+			let released = false;
+			return () => {
+				if (released) {
+					return;
+				}
+				released = true;
+				const remaining = (active.get(key) ?? 1) - 1;
+				if (remaining === 0) {
+					active.delete(key);
+				} else {
+					active.set(key, remaining);
+				}
 			};
+		}
+	};
 }
 
 export function checkNamespace(principal: PrincipalContext, namespace?: string): string | undefined {
@@ -277,7 +371,7 @@ export function subscriptionPlan(
 	return {
 		add: frame.add ?? [],
 		apply(resolved: readonly ResolvedSub[]) {
-			return subscriptions.stage(connId, kernel.handleSub(connId, frame, resolved, Date.now(), policyGen));
+			return subscriptions.stage(connId, kernel.applySubResults(connId, frame, resolved, Date.now(), policyGen));
 		}
 	};
 }
@@ -402,7 +496,7 @@ export function* snapshotPlan(
 	};
 }
 
-export function* snapshotReplyPlan<Query>(
+function* snapshotReplyPlan<Query>(
 	kernel: Kernel.ServerKernel,
 	feed: SnapshotFeed,
 	frame: SnapshotReqFrame,
@@ -460,23 +554,42 @@ export function* snapshotReplyPlan<Query>(
 		throw protocol('Snapshot replay requires a collection matcher');
 	}
 	const snapshot = step.value;
-	const rows = (items: readonly SnapshotRow[]) => items.map((item) => definedJson({ ...item }));
-	const { items, range, attached, cutGrant, ...rest } = snapshot;
-	return success(
-		frame.reqId,
-		definedJson({
-			...rest,
-			items: rows(items),
-			range: range && definedJson({ ...range }),
-			attached:
-				// oxlint-disable-next-line code-rules/no-array-copy-chains -- PERF: a loop here makes V8 retain more compiled code, with no measured CPU or allocation gain.
-				attached && Object.fromEntries(Object.entries(attached).map(([kind, values]) => [kind, rows(values)]))
-		}),
-		snapshot.at,
-		snapshot.epoch,
-		cutGrant,
-		snapshotSeq
-	);
+	const data: Record<string, JsonValue> = {
+		at: snapshot.at,
+		epoch: snapshot.epoch,
+		items: snapshot.items.map(snapshotRowJson),
+		includedMutations: snapshot.includedMutations
+	};
+	if (snapshot.range !== undefined) {
+		data.range = sortRangeJson(snapshot.range);
+	}
+	if (snapshot.bound !== undefined) {
+		data.bound = snapshot.bound;
+	}
+	if (snapshot.next !== undefined) {
+		data.next = snapshot.next;
+	}
+	if (snapshot.meta !== undefined) {
+		data.meta = snapshot.meta;
+	}
+	if (snapshot.attached !== undefined) {
+		const attached: Record<string, JsonValue> = {};
+		for (const [kind, values] of Object.entries(snapshot.attached)) {
+			const encoded = values.map(snapshotRowJson);
+			if (kind === '__proto__') {
+				Object.defineProperty(attached, kind, {
+					value: encoded,
+					enumerable: true,
+					configurable: true,
+					writable: true
+				});
+			} else {
+				attached[kind] = encoded;
+			}
+		}
+		data.attached = attached;
+	}
+	return success(frame.reqId, data, snapshot.at, snapshot.epoch, snapshot.cutGrant, snapshotSeq);
 }
 
 export function collectEmission(
@@ -550,7 +663,7 @@ export function collectEmission(
 
 export type RuntimeEmit = ReturnType<typeof collectEmission>['emit'];
 
-export function commitValue<T>(durable: boolean, value: T) {
+function commitValue<T>(durable: boolean, value: T) {
 	if (!durable) {
 		return { output: value };
 	}
@@ -558,6 +671,29 @@ export function commitValue<T>(durable: boolean, value: T) {
 		throw protocol('Durable commit must return a job ID');
 	}
 	return { jobId: value.jobId, output: value.output };
+}
+
+export function* encodeMutationPlan<T>(
+	changes: Pick<ReturnType<typeof collectEmission>, 'ops' | 'events'>,
+	spec: AnyActionSpec,
+	rawResult: T
+): EncodePlan<{
+	readonly output: JsonValue | undefined;
+	readonly jobId: string | undefined;
+	readonly drafts: readonly DraftOp[];
+	readonly events: readonly CommitEvent[];
+}> {
+	const job = commitValue(spec.outcome !== undefined, rawResult);
+	const output = spec.output === undefined ? undefined : yield { schema: spec.output, value: job.output };
+	const drafts: DraftOp[] = [];
+	for (const op of changes.ops) {
+		drafts.push('op' in op ? op : yield* op);
+	}
+	const events: CommitEvent[] = [];
+	for (const event of changes.events) {
+		events.push(yield* event);
+	}
+	return { output, jobId: job.jobId, drafts, events };
 }
 
 type JobLog = Pick<SyncLog, 'getJob' | 'putJob'>;
@@ -621,11 +757,19 @@ function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknow
 	switch (status.status) {
 		case 'done':
 			return { status: 'done', outcome: yield { schema, value: status.outcome } };
-		case 'failed':
-			return {
-				status: 'failed',
-				error: definedJson({ ...(isSyncError(status.error) ? status.error.toWire() : status.error) })
+		case 'failed': {
+			const wire = isSyncError(status.error) ? status.error.toWire() : status.error;
+			const error: Record<string, JsonValue> = {
+				_tag: wire._tag,
+				message: wire.message,
+				status: wire.status,
+				retryable: wire.retryable
 			};
+			if (wire.details !== undefined) {
+				error.details = wire.details;
+			}
+			return { status: 'failed', error };
+		}
 		case 'pending':
 			return { status: 'pending' };
 	}
@@ -633,14 +777,6 @@ function* jobStatusPlan(schema: AnyActionSpec['input'], status: JobStatus<unknow
 
 function revisionedOp(draft: DraftOp): RowOp {
 	return { ...draft, rev: draft.rev === undefined ? 0 : draft.rev };
-}
-
-export function syncCodec<T>(value: T | Promise<T>): T {
-	if (value instanceof Promise) {
-		value.catch(() => undefined);
-		throw syncError('Conflict', 'Replay projection requires a synchronous codec');
-	}
-	return value;
 }
 
 export function transactionRunner(log: SyncLog): TxLogStorageAdapter['withTransaction'] {
@@ -651,34 +787,8 @@ function isTxLog(log: SyncLog): log is TxLog {
 	return log._tier === 'transactional';
 }
 
-export function transactionKernel(
-	kernel: Kernel.ServerKernel,
-	tx: TxLogStorageAdapter,
-	withTransaction: NonNullable<TxLogStorageAdapter['withTransaction']>
-): Kernel.ServerKernel {
-	const journal = txLog(tx);
-	const session: TxLog = {
-		...journal,
-		get epoch() {
-			return journal.epoch;
-		},
-		withTransaction
-	};
-	return new Kernel.ServerKernel(kernel.contract, session, kernel.limits);
-}
-
-export function lensProjector(codec: ReturnType<typeof codecCache>): Kernel.LensProjection {
-	return (lens, sourceScope, ops, cache) =>
-		Kernel.projectLensFromDecoded(
-			lens,
-			sourceScope,
-			Kernel.decodeLensOps(lens, ops, (row) => syncCodec(codec(lens.from.item).decode(row)), cache),
-			(value) => wireJson(lens.item === undefined ? value : syncCodec(codec(lens.item).encode(value)))
-		);
-}
-
 export function persistCommit(
-	kernel: Kernel.ServerKernel,
+	mutations: Kernel.MutationSession,
 	key: MutationReceiptKey,
 	frame: ActionReqFrame,
 	principal: PrincipalContext,
@@ -700,11 +810,11 @@ export function persistCommit(
 		mutationId: frame.mutationId,
 		now: Date.now()
 	};
-	const { entry, events } = kernel.appendCommit(input, () =>
-		recordJob(kernel.log, principal.tenantId, jobId, frame, input.now)
+	const { entry, events } = mutations.appendCommit(input, () =>
+		recordJob(mutations.log, principal.tenantId, jobId, frame, input.now)
 	);
 	const receipt = { status: 'committed' as const, output, jobId, at: entry.seq, epoch: entry.epoch, now: input.now };
-	kernel.finishMutation(key, receipt);
+	mutations.finishMutation(key, receipt);
 	return { response: mutationResult(frame.reqId, receipt), entry, events };
 }
 

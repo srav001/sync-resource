@@ -1384,4 +1384,99 @@ describe('Solid reactive ownership', () => {
 			dispose();
 		}
 	});
+
+	it('supports lenses on Promise serve() with effectCodecAdapter and rejects unbounded JSON on HTTP POST', async () => {
+		const source = collection('source', {
+			params: board,
+			item: textRow,
+			key: (row) => row.id,
+			sort: (row) => [row.id]
+		});
+		const summarySchema = Schema.Struct({ id: Schema.String, upper: Schema.String });
+		const pickedLens = lens('picked', {
+			from: source,
+			params: board,
+			pick: ['id', 'text']
+		});
+		const mappedLens = lens('mapped', {
+			from: source,
+			params: board,
+			item: summarySchema,
+			map: (row) => ({ id: row.id, upper: row.text.toUpperCase() })
+		});
+		const c = contract({ source, pickedLens, mappedLens });
+		const sourceScope = makeSourceScope(principal.tenantId, source.name, params);
+		const rows = new Map<string, { id: string; text: string }>([['r1', { id: 'r1', text: 'hello' }]]);
+		const server = serve(
+			c,
+			{
+				source: {
+					check: () => {},
+					snapshot: () => ({ at: 0, items: [...rows.values()], range: {}, next: 'end' }),
+					actions: {}
+				},
+				pickedLens: {
+					check: () => {},
+					scopes: () => [sourceScope],
+					snapshot: () => ({
+						at: 0,
+						items: Array.from(rows.values(), (row) => ({
+							key: JSON.stringify([sourceScope, row.id]),
+							rev: 0,
+							row,
+							sourceScope
+						}))
+					})
+				},
+				mappedLens: {
+					check: () => {},
+					scopes: () => [sourceScope],
+					snapshot: () => ({
+						at: 0,
+						items: Array.from(rows.values(), (row) => ({
+							key: JSON.stringify([sourceScope, row.id]),
+							rev: 0,
+							row: { id: row.id, upper: row.text.toUpperCase() },
+							sourceScope
+						}))
+					})
+				}
+			},
+			{ log: memoryLog(), codecs: effectCodecAdapter, authenticate: () => principal }
+		);
+		const app = connect(c, {
+			multiTab: false,
+			codecs: effectClientCodecAdapter,
+			transport: httpSseTransport(base, { fetch: (input, init) => server.fetch(new Request(input, init)) })
+		});
+		const pickedWin = app.pickedLens(params).window();
+		const mappedWin = app.mappedLens(params).window();
+		try {
+			await expect.poll(() => pickedWin.status() === 'live' && mappedWin.status() === 'live').toBe(true);
+			const key = JSON.stringify([sourceScope, 'r1']);
+			expect(pickedWin.row(key)).toEqual({ id: 'r1', text: 'hello' });
+			expect(mappedWin.row(key)).toEqual({ id: 'r1', upper: 'HELLO' });
+
+			rows.set('r1', { id: 'r1', text: 'world' });
+			await server.commit('source', { tenantId: principal.tenantId, params }, (emit) => {
+				emit.upsert({ id: 'r1', text: 'world' });
+			});
+			await expect.poll(() => pickedWin.row(key)?.text).toBe('world');
+			await expect.poll(() => mappedWin.row(key)?.upper).toBe('WORLD');
+
+			// EDGE_CASE: HTTP POST parseJson must reject nesting > 128 and overflow numbers.
+			const deepBody = `{"params":${'['.repeat(129)}1${']'.repeat(129)}}`;
+			const deepRes = await server.fetch(new Request(`${base}/source`, { method: 'POST', body: deepBody }));
+			expect(deepRes.status).toBe(400);
+			const overflowRes = await server.fetch(
+				new Request(`${base}/source`, { method: 'POST', body: '{"params":1e309}' })
+			);
+			expect(overflowRes.status).toBe(400);
+		} finally {
+			pickedWin.dispose();
+			mappedWin.dispose();
+			app.$client.dispose();
+			server.dispose();
+		}
+	});
 });

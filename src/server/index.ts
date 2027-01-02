@@ -49,36 +49,39 @@ import {
 	offerHttpCut,
 	orderedSubscriptions,
 	readLimit,
-	requestError,
 	websocketDriver
 } from './http.ts';
 import type { DriverLimits, SyncHttpDriver, SyncHttpOptions, WebSocketLike } from './http.ts';
 import type { NodeRawSocketLike, NodeSseResponseLike } from './node-sse.ts';
 import {
-	commitPlan,
+	actionRejectedResponse,
 	checkNamespace,
 	checkSubScope,
 	codecCache,
-	commitValue,
-	contractLookup,
-	jobStatusRequestPlan,
-	lensProjector,
 	collectEmission,
+	commitPlan,
+	contractLookup,
+	encodeMutationPlan,
+	finishFailedMutation,
+	jobStatusRequestPlan,
+	pendingWriteLimiter,
 	persistCommit,
 	prepareReply,
+	requestError,
 	resetScopePlan,
 	resolvedSub,
 	type MutationExecution,
 	type SnapshotCut,
 	snapshotRequestPlan,
 	subscriptionPlan,
-	transactionKernel,
 	transactionRunner,
+	validateMutation,
 	wireJson
 } from './shared.ts';
 import type { ActionHandlers, EncodePlan, RuntimeEmit, RuntimeSnapshot } from './shared.ts';
 
 type ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string, AnyFeed>> = Kernel.ServerKernel<Feeds>;
+const rollbackSentinel = syncError('Conflict', 'Transaction rolled back');
 
 export { createMemoryTxLogAdapter, memoryLog, txLog } from '../core/log.ts';
 export type {
@@ -359,41 +362,61 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 	options: ServeOptions<NoInfer<Feeds>>
 ): SyncServer<Feeds> {
 	const codec = codecCache(options.codecs ?? standardCodecAdapter);
-	const project = lensProjector(codec);
-	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, project);
+	const kernel = new Kernel.ServerKernel(contract, options.log, options.limits, Kernel.createLensProjector(codec));
 	const { router, log } = kernel;
 	const withTransaction = transactionRunner(log);
 	const lifecycle = createServerLifecycle(kernel);
 	const subscriptions = orderedSubscriptions(kernel);
-	const transactions = new Map<string, number>();
+	const writeLimiter = pendingWriteLimiter(kernel.limits.maxPendingWritesPerPrincipal);
 	// SAFETY: Runtime lookups pair each erased handler with the codecs from its own contract position.
 	const { lookup, actionFor, eventFeed, publishFeed } = contractLookup<RuntimeAction, RuntimeFeed>(
 		contract,
 		impl as Readonly<Record<string, RuntimeFeed>>
 	);
 
-	async function decode(schema: AnyActionSpec['input'], value: JsonValue): Promise<unknown> {
+	function decodeError(cause: unknown): never {
+		throw isSyncError(cause) ? cause : syncError('Validation', 'Invalid input', { cause });
+	}
+
+	function encodeError(cause: unknown): never {
+		throw isSyncError(cause) ? cause : syncError('Validation', 'Invalid output', { cause });
+	}
+
+	function decode(schema: AnyActionSpec['input'], value: JsonValue): Awaitable<unknown> {
 		try {
-			return await codec(schema).decode(value);
+			const result = codec(schema).decode(value);
+			return result instanceof Promise ? result.catch(decodeError) : result;
 		} catch (cause) {
-			throw isSyncError(cause) ? cause : syncError('Validation', 'Invalid input', { cause });
+			decodeError(cause);
 		}
 	}
 
-	async function encode<T>(schema: AnyActionSpec['input'], value: T): Promise<JsonValue> {
-		let encoded: unknown;
+	function encode<T>(schema: AnyActionSpec['input'], value: T): Awaitable<JsonValue> {
 		try {
-			encoded = await codec(schema).encode(value);
+			const result = codec(schema).encode(value);
+			return result instanceof Promise ? result.then(wireJson, encodeError) : wireJson(result);
 		} catch (cause) {
-			throw isSyncError(cause) ? cause : syncError('Validation', 'Invalid output', { cause });
+			encodeError(cause);
 		}
-		return wireJson(encoded);
 	}
 
-	async function encodePlan<T>(plan: EncodePlan<T>): Promise<T> {
+	async function finishEncodePlan<T>(plan: EncodePlan<T>, pending: Promise<JsonValue>): Promise<T> {
+		let step = plan.next(await pending);
+		while (!step.done) {
+			const wire = encode(step.value.schema, step.value.value);
+			step = plan.next(wire instanceof Promise ? await wire : wire);
+		}
+		return step.value;
+	}
+
+	function encodePlan<T>(plan: EncodePlan<T>): Awaitable<T> {
 		let step = plan.next();
 		while (!step.done) {
-			step = plan.next(await encode(step.value.schema, step.value.value));
+			const wire = encode(step.value.schema, step.value.value);
+			if (wire instanceof Promise) {
+				return finishEncodePlan(plan, wire);
+			}
+			step = plan.next(wire);
 		}
 		return step.value;
 	}
@@ -402,7 +425,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		principal: PrincipalContext,
 		spec: SubAddSpec,
 		revoked: readonly string[],
-		signal: AbortSignal
+		signal?: AbortSignal
 	): Promise<ResolvedSub> {
 		try {
 			const actor = checkSubScope(spec, revoked);
@@ -412,7 +435,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			readLimit(spec, options.limits);
 			const { feed, handler } = lookup(spec.feed);
 			const ctx = { principal, params: await decode(feed.params, spec.params), signal };
-			signal.throwIfAborted();
+			signal?.throwIfAborted();
 			await handler.check(ctx);
 			if (feed._kind === 'collection' && feed.query !== undefined) {
 				await decode(feed.query, spec.query ?? null);
@@ -433,11 +456,11 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		principal: PrincipalContext,
 		frame: SubFrame,
 		revoked: readonly string[],
-		signal: AbortSignal
+		signal?: AbortSignal
 	) {
 		const plan = subscriptionPlan(kernel, lifecycle.ensureOpen, subscriptions, connId, frame);
 		const resolved = await Promise.all(plan.add.map((spec) => resolveSub(principal, spec, revoked, signal)));
-		signal.throwIfAborted();
+		signal?.throwIfAborted();
 		return plan.apply(resolved);
 	}
 
@@ -475,15 +498,17 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			data = await read({ ...ctx, at: cut.at });
 		}
 		signal?.throwIfAborted();
-		const page = await encodePlan(plan.encode(data, cut.at));
+		const encodedPage = encodePlan(plan.encode(data, cut.at));
+		const page = encodedPage instanceof Promise ? await encodedPage : encodedPage;
 		signal?.throwIfAborted();
 		const replay = plan.reply(page, sourceScopes, query, cut);
 		let step = replay.next();
 		while (!step.done) {
 			signal?.throwIfAborted();
-			const decoded = await decode(step.value.schema, step.value.wire);
+			const decoded = decode(step.value.schema, step.value.wire);
+			const value = decoded instanceof Promise ? await decoded : decoded;
 			signal?.throwIfAborted();
-			step = replay.next(decoded);
+			step = replay.next(value);
 		}
 		return step.value;
 	}
@@ -491,39 +516,40 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 	async function mutate(frame: ActionReqFrame, principal: PrincipalContext, signal?: AbortSignal): Promise<ResFrame> {
 		const { feed, spec, action, handler } = actionFor(frame.feed, frame.action);
 		const { reqId, mutationId, attempt, clientNamespace } = frame;
-		if (!mutationId || !clientNamespace) {
-			throw syncError('Validation', 'A mutation requires a mutation ID and client namespace');
-		}
-		checkNamespace(principal, clientNamespace);
+		const { sourceScope } = validateMutation(principal, frame, feed.name);
 		const ctx = {
 			principal,
 			params: await decode(feed.params, frame.params),
 			input: await decode(spec.input, frame.input)
 		};
-		const actionError = async (cause: unknown) =>
-			spec.error === undefined || isSyncError(cause)
-				? undefined
-				: encode(spec.error, cause).catch(() => undefined);
+		const encodeActionError = async (cause: unknown): Promise<JsonValue | undefined> => {
+			if (spec.error === undefined || isSyncError(cause)) {
+				return undefined;
+			}
+			try {
+				return await encode(spec.error, cause);
+			} catch {
+				return undefined;
+			}
+		};
 		signal?.throwIfAborted();
 		try {
 			const checkContext = { ...ctx, signal };
 			await (action.check ? action.check(checkContext) : handler.check(checkContext));
 		} catch (cause) {
-			const error = await actionError(cause);
-			return {
-				...requestError(reqId, error === undefined ? cause : syncError('Forbidden', 'Action rejected')),
-				actionError: error
-			};
+			return actionRejectedResponse(reqId, false, cause, await encodeActionError(cause));
 		}
 		signal?.throwIfAborted();
-		const sourceScope = Kernel.makeSourceScope(principal.tenantId, feed.name, frame.params);
 		let rollback: ResFrame | undefined;
-		async function execute(mutations: ServerKernel, transaction?: TxLogStorageAdapter): Promise<MutationExecution> {
+		async function execute(
+			mutations: Kernel.MutationSession,
+			transaction?: TxLogStorageAdapter
+		): Promise<MutationExecution> {
 			signal?.throwIfAborted();
 			rollback = undefined;
 			const prep = mutations.prepareMutation(principal, frame, spec);
 			if (prep.kind !== 'execute') {
-				return { response: prepareReply(reqId, prep, requestError) };
+				return { response: prepareReply(reqId, prep) };
 			}
 			const changes = collectEmission(feed, principal.tenantId, sourceScope, eventFeed);
 			let committed = false;
@@ -538,58 +564,33 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				});
 				committed = true;
 				changes.close();
-				const job = commitValue(spec.outcome !== undefined, value);
-				const output = spec.output === undefined ? undefined : await encode(spec.output, job.output);
-				const [drafts, emitted] = await Promise.all([
-					Promise.all(changes.ops.map(async (op) => ('op' in op ? op : encodePlan(op)))),
-					Promise.all(changes.events.map(encodePlan))
-				]);
-				return persistCommit(
-					mutations,
-					prep.key,
-					frame,
-					principal,
-					sourceScope,
-					drafts,
-					emitted,
-					output,
-					job.jobId
-				);
+				const planned = encodePlan(encodeMutationPlan(changes, spec, value));
+				const { output, jobId, drafts, events } = planned instanceof Promise ? await planned : planned;
+				return persistCommit(mutations, prep.key, frame, principal, sourceScope, drafts, events, output, jobId);
 			} catch (cause) {
 				changes.close();
-				const encoded = committed ? undefined : await actionError(cause);
-				const error =
-					committed || (encoded === undefined && !isSyncError(cause))
-						? syncError('OutcomeUnknown', 'Mutation outcome could not be recorded')
-						: isSyncError(cause)
-							? cause
-							: syncError('Conflict', 'Action rejected');
-				const response = { ...requestError(reqId, error), actionError: encoded };
+				const response = committed
+					? requestError(
+							reqId,
+							syncError('OutcomeUnknown', 'Mutation outcome could not be recorded', { cause })
+						)
+					: actionRejectedResponse(reqId, true, cause, await encodeActionError(cause));
 				if (transaction) {
 					// EDGE_CASE: A failed action must roll back domain writes as well as the journal reservation.
 					rollback = response;
-					throw error;
+					throw rollbackSentinel;
 				}
-				mutations.finishMutation(prep.key, {
-					status: 'failed',
-					error: error.toWire(),
-					actionError: encoded,
-					now: Date.now()
-				});
+				finishFailedMutation(mutations, prep.key, response);
 				return { response };
 			}
 		}
-		const actor = JSON.stringify([principal.tenantId, principal.actorId]);
-		const pending = transactions.get(actor) ?? 0;
-		if (withTransaction) {
-			if (pending >= kernel.limits.maxPendingWritesPerPrincipal) {
-				return requestError(reqId, syncError('RateLimited', 'Too many pending mutations'));
-			}
-			transactions.set(actor, pending + 1);
+		const release = withTransaction ? writeLimiter.acquire(principal) : undefined;
+		if (withTransaction && !release) {
+			return requestError(reqId, syncError('RateLimited', 'Too many pending mutations'));
 		}
 		try {
 			const result = withTransaction
-				? await withTransaction((tx) => execute(transactionKernel(kernel, tx, withTransaction), tx)).catch(
+				? await withTransaction((tx) => execute(kernel.mutationSession(tx), tx)).catch(
 						(cause: unknown): MutationExecution => ({ response: rollback ?? requestError(reqId, cause) })
 					)
 				: await execute(kernel);
@@ -598,14 +599,7 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 			}
 			return result.response;
 		} finally {
-			if (withTransaction) {
-				const remaining = (transactions.get(actor) ?? 1) - 1;
-				if (remaining === 0) {
-					transactions.delete(actor);
-				} else {
-					transactions.set(actor, remaining);
-				}
-			}
+			release?.();
 		}
 	}
 
@@ -642,13 +636,10 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 				lifecycle.ensureOpen();
 				switch (frame.t) {
 					case 'sub':
-						subscriptions.reply(
-							connId,
-							await applySub(connId, principal, frame, [], signal ?? new AbortController().signal)
-						);
+						subscriptions.reply(connId, await applySub(connId, principal, frame, [], signal));
 						break;
 					case 'ack':
-						subscriptions.confirm(connId, subscriptions.ack(connId, frame));
+						subscriptions.confirm(connId, frame);
 						break;
 					case 'credit':
 						subscriptions.credit(connId, frame);
@@ -683,8 +674,9 @@ export function serve<Feeds extends Record<string, AnyFeed>>(
 		stopHeartbeat,
 		dispose,
 		attachWebSocket: websocketDriver(kernel, lifecycle, subscriptions, request, applySub, options.limits),
-		commit: (key, target, write) => encodePlan(commitPlan(kernel, lifecycle.ensureOpen, key, target, write)),
-		resetScope: (key, target) => encodePlan(resetScopePlan(kernel, lifecycle.ensureOpen, String(key), target)),
+		commit: async (key, target, write) => encodePlan(commitPlan(kernel, lifecycle.ensureOpen, key, target, write)),
+		resetScope: async (key, target) =>
+			encodePlan(resetScopePlan(kernel, lifecycle.ensureOpen, String(key), target)),
 		async publish(key, scope, payload) {
 			lifecycle.ensureOpen();
 			const feed = publishFeed(String(key), scope);

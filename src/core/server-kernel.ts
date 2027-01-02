@@ -1,5 +1,5 @@
 import { ACTOR_FEED_NAME, standardCodecAdapter } from '../contract/index.ts';
-import type { AnyFeed, AnyLensContract, Contract } from '../contract/index.ts';
+import type { AnyFeed, AnyLensContract, Contract, EffectSchemaLike, RuntimeCodec } from '../contract/index.ts';
 import {
 	applyAppendToRope,
 	compareSortKeys,
@@ -35,7 +35,7 @@ import type {
 	TextRope,
 	WelcomeFrame
 } from '../shared/index.ts';
-import { allocateSnapshotSeq, checkRevision, MAX_SAFE_LOG_SEQ } from './log.ts';
+import { allocateSnapshotSeq, checkRevision, MAX_SAFE_LOG_SEQ, REVISION_STRIDE } from './log.ts';
 import type {
 	AppendLogInput,
 	JournalOp,
@@ -44,7 +44,8 @@ import type {
 	MutationReceiptRecord,
 	ReplayResult,
 	SyncLog,
-	SyncLogConfig
+	SyncLogConfig,
+	TxLogStorageAdapter
 } from './log.ts';
 import { ConnectionRouter, DEFAULT_CONN_PENDING_BYTES, DEFAULT_GLOBAL_PENDING_BYTES } from './router.ts';
 import type { ConnectionSink, ConnectionSlot, SubSlot } from './router.ts';
@@ -157,6 +158,21 @@ interface MutationAction {
 	readonly retry: 'safe' | 'unsafe';
 }
 
+export interface MutationSession {
+	readonly log: Pick<SyncLog, 'getJob' | 'putJob'>;
+	prepareMutation(
+		principal: PrincipalContext,
+		req: ActionReqFrame,
+		actionSpec: MutationAction,
+		now?: number
+	): MutationPreparation;
+	appendCommit(
+		input: PublishCommitInput,
+		beforeAppend?: () => void
+	): { readonly entry: LogEntry; readonly events: readonly CommitEvent[] };
+	finishMutation(key: MutationReceiptKey, result: Parameters<SyncLog['finishReceipt']>[1]): void;
+}
+
 export function makeScopeKey(feedName: string, paramsWire: JsonValue): string {
 	return `${feedName}\0${stableJson(paramsWire)}`;
 }
@@ -201,9 +217,60 @@ function syncCodec<T>(value: T | Promise<T>): T {
 	return value;
 }
 
-function defaultDecode<S>(schema: S, value: JsonValue): unknown {
-	const codec = standardCodecAdapter.compile(schema);
-	return syncCodec(codec.decode(value));
+type CodecResolver = (schema: AnyLensContract['from']['item']) => RuntimeCodec<JsonValue, unknown>;
+
+const defaultCodecs = new WeakMap<AnyLensContract['from']['item'], RuntimeCodec<JsonValue, unknown>>();
+
+function resolveDefaultCodec(schema: AnyLensContract['from']['item']): RuntimeCodec<JsonValue, unknown> {
+	let codec = defaultCodecs.get(schema);
+	if (!codec) {
+		// SAFETY: Contract schemas passed here are erased wire schemas compiled by standardCodecAdapter.
+		codec = standardCodecAdapter.compile(schema as EffectSchemaLike<unknown, JsonValue>);
+		defaultCodecs.set(schema, codec);
+	}
+	return codec;
+}
+
+function defaultDecode(schema: AnyLensContract['from']['item'], value: JsonValue): unknown {
+	return syncCodec(resolveDefaultCodec(schema).decode(value));
+}
+
+function prepareTxAppend(log: Pick<SyncLog, 'head'>, input: AppendLogInput): AppendLogInput {
+	const head = log.head(input.tenantId);
+	if (!Number.isSafeInteger(head) || head < 0 || head >= MAX_SAFE_LOG_SEQ) {
+		throw syncError('Unavailable', 'Log sequence limit reached');
+	}
+	const seq = head + 1;
+	const base = (seq - 1) * REVISION_STRIDE;
+	const end = seq * REVISION_STRIDE;
+	const revise = (op: Exclude<JournalOp, { readonly op: 'advance' }>, previous: number, count: number) => {
+		checkRevision(op.rev);
+		const rev = op.rev <= base ? Math.max(base + count, previous + 1) : op.rev;
+		if (count >= REVISION_STRIDE || rev <= previous || rev >= end) {
+			throw syncError('Protocol', 'Invalid commit row revision');
+		}
+		return rev === op.rev ? op : { ...op, rev };
+	};
+	if (input.ops.length <= 1) {
+		const op = input.ops[0];
+		if (!op || op.op === 'advance') {
+			return input;
+		}
+		const revised = revise(op, base, 1);
+		return revised === op ? input : { ...input, ops: [revised] };
+	}
+	const revisions = new Map<string, number>();
+	let count = 0;
+	const ops = input.ops.map((op) => {
+		if (op.op === 'advance') {
+			return op;
+		}
+		const key = 'kind' in op ? `\0${op.kind.length}:${op.kind}${op.key}` : `\x01${op.key}`;
+		const revised = revise(op, revisions.get(key) ?? base, ++count);
+		revisions.set(key, revised.rev);
+		return revised;
+	});
+	return { ...input, ops };
 }
 
 function matchesQuery<Q, R>(
@@ -245,13 +312,21 @@ export function projectLensFromDecoded<Target>(
 	decodedOps: readonly DecodedOp[],
 	encodeTarget: (value: Target) => JsonValue | Promise<JsonValue>
 ): readonly DeltaOp[] | Promise<readonly DeltaOp[]> {
-	const projected: (DeltaOp | Promise<DeltaOp>)[] = [];
+	const sync: DeltaOp[] = [];
+	let asyncOps: Promise<DeltaOp>[] | undefined;
+	const pushSync = (op: DeltaOp) => {
+		if (asyncOps) {
+			asyncOps.push(Promise.resolve(op));
+		} else {
+			sync.push(op);
+		}
+	};
 	const keyFor = (key: string) => (lens.globallyUniqueKeys ? key : JSON.stringify([sourceScope, key]));
 	for (const op of decodedOps) {
 		if (op.op === 'upsert') {
 			const key = keyFor(op.key);
 			if (lens.where !== undefined && !matchesQuery(lens.from.match, lens.where, op.row)) {
-				projected.push({ op: 'remove', key, rev: op.rev, sourceScope });
+				pushSync({ op: 'remove', key, rev: op.rev, sourceScope });
 				continue;
 			}
 			let target = op.row;
@@ -284,24 +359,27 @@ export function projectLensFromDecoded<Target>(
 			if (wire instanceof Promise) {
 				const pending = wire.then(encode);
 				pending.catch(() => undefined);
-				projected.push(pending);
+				if (asyncOps) {
+					asyncOps.push(pending);
+				} else {
+					asyncOps = sync.map((existing) => Promise.resolve(existing));
+					asyncOps.push(pending);
+				}
 			} else {
-				projected.push(encode(wire));
+				pushSync(encode(wire));
 			}
 		} else if (op.op === 'remove') {
-			projected.push({ ...op, key: keyFor(op.key), sourceScope });
+			pushSync({ ...op, key: keyFor(op.key), sourceScope });
 		} else if (op.op === 'append') {
 			if (lens.map || lens.where !== undefined) {
 				throw syncError('Conflict', 'Projected append requires a fresh lens snapshot');
 			}
 			if (lens.pick?.includes(op.field)) {
-				projected.push({ ...op, key: keyFor(op.key) });
+				pushSync({ ...op, key: keyFor(op.key) });
 			}
 		}
 	}
-	return projected.some((op) => op instanceof Promise)
-		? Promise.all(projected.map((op) => Promise.resolve(op)))
-		: projected.filter((op): op is DeltaOp => !(op instanceof Promise));
+	return asyncOps ? Promise.all(asyncOps) : sync;
 }
 
 export function decodeLensOps(
@@ -322,25 +400,23 @@ export function decodeLensOps(
 	return decoded;
 }
 
-const projectLensOps: LensProjection = (lens, sourceScope, ops, cache) => {
-	const source = standardCodecAdapter.compile(lens.from.item);
-	const decoded = decodeLensOps(lens, ops, (row) => syncCodec(source.decode(row)), cache);
-	const target = lens.item === undefined ? undefined : standardCodecAdapter.compile(lens.item);
-	return projectLensFromDecoded(lens, sourceScope, decoded, (value) => {
-		// SAFETY: Only the output of this lens reaches its target encoder.
-		const wire: unknown = target ? syncCodec(target.encode(value as never)) : value;
-		if (!isJsonValue(wire)) {
-			throw syncError('Protocol', 'Lens projection needs a JSON wire value');
-		}
-		return wire;
-	});
-};
-
-function getSentSeq(this: SubSlot): number {
-	return this.sentSeq;
+export function createLensProjector(resolveCodec: CodecResolver): LensProjection {
+	return (lens, sourceScope, ops, cache) => {
+		const source = resolveCodec(lens.from.item);
+		const decoded = decodeLensOps(lens, ops, (row) => syncCodec(source.decode(row)), cache);
+		const target = lens.item === undefined ? undefined : resolveCodec(lens.item);
+		return projectLensFromDecoded(lens, sourceScope, decoded, (value) => {
+			// SAFETY: Only the output of this lens reaches its target encoder.
+			const wire: unknown = target ? syncCodec(target.encode(value as never)) : value;
+			if (!isJsonValue(wire)) {
+				throw syncError('Protocol', 'Lens projection needs a JSON wire value');
+			}
+			return wire;
+		});
+	};
 }
 
-const legacyCursor = { get: getSentSeq };
+const projectLensOps: LensProjection = createLensProjector(resolveDefaultCodec);
 
 class SnapshotRows {
 	readonly #rows = new Map<string, SnapshotRow>();
@@ -459,27 +535,23 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 	readonly #projectLens: LensProjection;
 	readonly #initialEpoch: string;
 	readonly #awaitingSubResult = new WeakSet<SubSlot>();
-	readonly #snapshotGrants = new Map<string, number>();
 	readonly #connGrants = new WeakMap<
 		ConnectionSlot,
-		{
-			readonly bySub: Map<
-				string,
-				{
-					readonly token?: string;
-					readonly gen: number;
-					readonly scopeKey: string;
-					readonly epoch: string;
-					readonly at: number;
-				}
-			>;
-			readonly byScope: Map<string, { readonly epoch: string; readonly at: number }>;
-		}
+		Map<
+			string,
+			{
+				readonly token: string;
+				readonly gen: number;
+				readonly scopeKey: string;
+				readonly epoch: string;
+				readonly at: number;
+			}
+		>
 	>();
 
 	matchingConnections(tenantId: string, grant: Omit<SnapshotGrantScope, 'subId' | 'gen'>): ConnectionSlot[] {
 		const matched: ConnectionSlot[] = [];
-		for (const conn of this.router.principalConns.get(grant.principalId) ?? []) {
+		this.router.forEachPrincipalConn(grant.principalId, (conn) => {
 			if (
 				conn.tenantId === tenantId &&
 				conn.actorId === grant.actorId &&
@@ -489,7 +561,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			) {
 				matched.push(conn);
 			}
-		}
+		});
 		return matched;
 	}
 
@@ -499,14 +571,10 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 
 	retireSnapshotGrant(conn: ConnectionSlot, subId: string, cutGrant?: string): void {
 		const grants = this.#connGrants.get(conn);
-		const entry = grants?.bySub.get(subId);
+		const entry = grants?.get(subId);
 		if (entry && (cutGrant === undefined || entry.token === cutGrant)) {
-			grants!.bySub.delete(subId);
+			grants!.delete(subId);
 		}
-	}
-
-	#grantKey(tenantId: string, principalId: string, scopeKey: string, epoch: string, at: number): string {
-		return `${tenantId}\0${principalId}\0${scopeKey}\0${epoch}\0${at}`;
 	}
 
 	#grantSnapshot(
@@ -514,84 +582,42 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		scopeKey: string,
 		epoch: string,
 		at: number,
-		grant: boolean | SnapshotGrantScope | undefined,
-		principalId?: string
+		grant: boolean | SnapshotGrantScope | undefined
 	): string | undefined {
-		if (grant === false) {
+		if (grant === false || grant === true || grant === undefined) {
 			return undefined;
 		}
-		if (grant !== true && grant !== undefined) {
-			const scopedSub = grant.subId !== undefined && grant.gen !== undefined;
-			const token = scopedSub && grant.cutGrant ? crypto.randomUUID() : undefined;
-			for (const conn of this.matchingConnections(tenantId, grant)) {
-				let grants = this.#connGrants.get(conn);
-				if (!grants) {
-					grants = { bySub: new Map(), byScope: new Map() };
-					this.#connGrants.set(conn, grants);
-				}
-				if (scopedSub) {
-					grants.bySub.set(grant.subId!, { token, gen: grant.gen!, scopeKey, epoch, at });
-				} else {
-					grants.byScope.set(scopeKey, { epoch, at });
-				}
+		if (grant.subId === undefined || grant.gen === undefined || !grant.cutGrant) {
+			return undefined;
+		}
+		const token = crypto.randomUUID();
+		for (const conn of this.matchingConnections(tenantId, grant)) {
+			let bySub = this.#connGrants.get(conn);
+			if (!bySub) {
+				bySub = new Map();
+				this.#connGrants.set(conn, bySub);
 			}
-			return token;
+			bySub.set(grant.subId, { token, gen: grant.gen, scopeKey, epoch, at });
 		}
-		const key = this.#grantKey(tenantId, principalId ?? '', scopeKey, epoch, at);
-		this.#snapshotGrants.set(key, (this.#snapshotGrants.get(key) ?? 0) + 1);
-		if (this.#snapshotGrants.size > 4096) {
-			const oldest = this.#snapshotGrants.keys().next().value;
-			if (oldest !== undefined) {
-				this.#snapshotGrants.delete(oldest);
-			}
-		}
-		return undefined;
-	}
-
-	#consumeSharedGrant(conn: ConnectionSlot, scopeKey: string, epoch: string, at: number): boolean {
-		const byScope = this.#connGrants.get(conn)?.byScope;
-		const scoped = byScope?.get(scopeKey);
-		if (scoped && scoped.epoch === epoch && scoped.at === at) {
-			byScope?.delete(scopeKey);
-			return true;
-		}
-		const { tenantId, principalId } = conn;
-		for (const candidate of principalId ? [principalId, ''] : ['']) {
-			const key = this.#grantKey(tenantId, candidate, scopeKey, epoch, at);
-			const count = this.#snapshotGrants.get(key) ?? 0;
-			if (count > 0) {
-				if (count === 1) {
-					this.#snapshotGrants.delete(key);
-				} else {
-					this.#snapshotGrants.set(key, count - 1);
-				}
-				return true;
-			}
-		}
-		return false;
+		return token;
 	}
 
 	#consumeSnapshotGrant(conn: ConnectionSlot, spec: SubAddSpec, scopeKey: string): boolean {
 		const { subId, gen, epoch, at, cutGrant } = spec;
 		const grants = this.#connGrants.get(conn);
-		const entry = grants?.bySub.get(subId);
-		grants?.bySub.delete(subId);
-		if (epoch === undefined || at === undefined) {
-			return false;
-		}
-		if (entry) {
-			return (
-				entry.token === cutGrant &&
-				entry.scopeKey === scopeKey &&
-				entry.epoch === epoch &&
-				entry.at === at &&
-				(gen === entry.gen || gen === entry.gen + 1)
-			);
-		}
-		if (cutGrant !== undefined) {
-			return false;
-		}
-		return this.#consumeSharedGrant(conn, scopeKey, epoch, at);
+		const entry = grants?.get(subId);
+		grants?.delete(subId);
+		return (
+			epoch !== undefined &&
+			at !== undefined &&
+			cutGrant !== undefined &&
+			entry !== undefined &&
+			entry.token === cutGrant &&
+			entry.scopeKey === scopeKey &&
+			entry.epoch === epoch &&
+			entry.at === at &&
+			(gen === entry.gen || gen === entry.gen + 1)
+		);
 	}
 
 	constructor(
@@ -700,16 +726,6 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		return conn;
 	}
 
-	handleSub(
-		connId: string,
-		frame: SubFrame,
-		resolvedSubs: readonly ResolvedSub[],
-		now = Date.now(),
-		policyGen?: number
-	): SubApplication {
-		return this.applySubResults(connId, frame, resolvedSubs, now, policyGen);
-	}
-
 	applySubResults(
 		connId: string,
 		frame: SubFrame,
@@ -722,7 +738,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			throw syncError('Revoked', 'Subscription authorization is no longer current');
 		}
 		for (const { subId, gen } of frame.remove ?? []) {
-			this.#connGrants.get(conn)?.bySub.delete(subId);
+			this.#connGrants.get(conn)?.delete(subId);
 			this.router.removeSub(connId, subId, gen);
 		}
 		const results: SubResultEntry[] = [];
@@ -765,7 +781,8 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				existing.epoch === epoch &&
 				existing.classKey === classKey &&
 				existing.policyGen === conn.policyGen &&
-				stableJson(existing.sourceScopes) === stableJson(sourceScopes)
+				existing.sourceScopes.length === sourceScopes.length &&
+				existing.sourceScopes.every((scope, index) => scope === sourceScopes[index])
 			) {
 				results.push({
 					subId,
@@ -785,7 +802,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			const resumed = kind === 'events' || replay?.ok === true;
 			const catchingUp = replay?.ok === true && replay.entries.length > 0;
 			const at = replay?.ok ? spec.at! : this.log.head(conn.tenantId);
-			const sub = {
+			const slot: SubSlot = {
 				conn,
 				subId,
 				gen,
@@ -803,9 +820,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				policyGen: conn.policyGen,
 				pendingThrough: catchingUp ? replay.head : undefined,
 				coveredThrough: replay?.ok && !catchingUp ? replay.head : undefined
-			} satisfies Omit<SubSlot, 'lastSeq'>;
-			// SAFETY: legacyCursor's getter supplies the lastSeq member that Omit<SubSlot, 'lastSeq'> leaves out, so the defined object is a SubSlot.
-			const slot = Object.defineProperty(sub, 'lastSeq', legacyCursor) as SubSlot;
+			};
 			if (!this.router.addSub(connId, slot)) {
 				results.push({
 					subId,
@@ -890,9 +905,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		) {
 			return false;
 		}
-		if (!this.#connGrants.get(conn)?.bySub.delete(subId)) {
-			this.#consumeSharedGrant(conn, sub.scopeKey, epoch, at);
-		}
+		this.#connGrants.get(conn)?.delete(subId);
 		sub.epoch = epoch;
 		sub.sentSeq = at;
 		sub.state = 'catching_up';
@@ -984,16 +997,30 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 	}
 
-	prepareMutation(
+	mutationSession(tx: TxLogStorageAdapter): MutationSession {
+		return {
+			log: tx,
+			prepareMutation: (principal, req, actionSpec, now) =>
+				this.#prepareMutation(tx, principal, req, actionSpec, now, true),
+			appendCommit: (input, beforeAppend) => this.#appendCommit(tx, input, beforeAppend, true),
+			finishMutation: (key, result) => {
+				tx.finishReceipt(key, result);
+			}
+		};
+	}
+
+	#prepareMutation(
+		log: Pick<SyncLog, 'head' | 'getReceipt' | 'beginReceipt' | 'isNamespaceRetired'>,
 		principal: PrincipalContext,
 		req: ActionReqFrame,
 		actionSpec: MutationAction,
-		now = Date.now()
+		now = Date.now(),
+		inTransaction = false
 	): MutationPreparation {
 		if (principal.clientNamespace !== undefined && req.clientNamespace !== principal.clientNamespace) {
 			return { kind: 'reject', error: namespaceMismatch() };
 		}
-		if (this.log.isNamespaceRetired(principal.tenantId, req.clientNamespace)) {
+		if (log.isNamespaceRetired(principal.tenantId, req.clientNamespace)) {
 			return { kind: 'reject', error: syncError('Conflict', 'Retry horizon expired') };
 		}
 		if (!Number.isSafeInteger(req.attempt) || req.attempt < 1) {
@@ -1005,14 +1032,15 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			clientNamespace: req.clientNamespace,
 			mutationId: req.mutationId
 		};
-		const existing = this.log.getReceipt(key, now);
-		if (!existing && this.log.head(principal.tenantId) >= MAX_SAFE_LOG_SEQ) {
+		const existing = log.getReceipt(key, now);
+		if (!existing && log.head(principal.tenantId) >= MAX_SAFE_LOG_SEQ) {
 			return { kind: 'reject', error: syncError('Unavailable', 'Log sequence limit reached') };
 		}
 		if (
 			!existing &&
 			req.attempt > 1 &&
 			actionSpec.retry !== 'safe' &&
+			!inTransaction &&
 			(this.log._tier === 'memory' || !('withTransaction' in this.log && this.log.withTransaction))
 		) {
 			return {
@@ -1020,14 +1048,14 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 				error: syncError('OutcomeUnknown', 'Unsafe action retry has no receipt')
 			};
 		}
-		const pendingKey = JSON.stringify([principal.tenantId, principal.actorId]);
-		const pending = this.#acceptedWrites.get(pendingKey);
-		if (!existing && (pending?.size ?? 0) >= this.limits.maxPendingWritesPerPrincipal) {
+		const pendingKey = inTransaction ? undefined : JSON.stringify([principal.tenantId, principal.actorId]);
+		const pending = pendingKey === undefined ? undefined : this.#acceptedWrites.get(pendingKey);
+		if (!inTransaction && !existing && (pending?.size ?? 0) >= this.limits.maxPendingWritesPerPrincipal) {
 			return { kind: 'reject', error: syncError('RateLimited', 'Too many pending mutations') };
 		}
 		const params = stableJson(req.params);
 		const input = stableJson(req.input);
-		const receipt = this.log.beginReceipt(key, {
+		const receipt = log.beginReceipt(key, {
 			contractVersion: this.contract.version,
 			action: req.action,
 			paramsHash: fnv1aHash(params),
@@ -1045,13 +1073,24 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			}
 			return { kind: record.status === 'committed' ? 'replay_committed' : 'replay_failed', record };
 		}
-		const id = JSON.stringify([key.clientNamespace, key.mutationId]);
-		if (pending) {
-			pending.add(id);
-		} else {
-			this.#acceptedWrites.set(pendingKey, new Set([id]));
+		if (pendingKey !== undefined) {
+			const id = JSON.stringify([key.clientNamespace, key.mutationId]);
+			if (pending) {
+				pending.add(id);
+			} else {
+				this.#acceptedWrites.set(pendingKey, new Set([id]));
+			}
 		}
 		return { kind: 'execute', key };
+	}
+
+	prepareMutation(
+		principal: PrincipalContext,
+		req: ActionReqFrame,
+		actionSpec: MutationAction,
+		now = Date.now()
+	): MutationPreparation {
+		return this.#prepareMutation(this.log, principal, req, actionSpec, now, false);
 	}
 
 	finishMutation(key: MutationReceiptKey, result: Parameters<SyncLog['finishReceipt']>[1]): void {
@@ -1152,14 +1191,7 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		}
 		const grantCut = (): string | undefined =>
 			feed !== undefined && 'replay' in feed && feed.replay === false
-				? this.#grantSnapshot(
-						tenantId,
-						scopeKey,
-						replay.epoch,
-						replay.head,
-						options?.grant,
-						options?.principalId
-					)
+				? this.#grantSnapshot(tenantId, scopeKey, replay.epoch, replay.head, options?.grant)
 				: undefined;
 		if (!replay.entries.length) {
 			for (const row of snapshot.items) {
@@ -1269,7 +1301,12 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 		};
 	}
 
-	appendCommit(input: PublishCommitInput, beforeAppend?: () => void) {
+	#appendCommit(
+		log: Pick<SyncLog, 'head' | 'append'>,
+		input: PublishCommitInput,
+		beforeAppend?: () => void,
+		prepareRevisions = false
+	) {
 		const { events = [], ...delta } = input;
 		checkTenant(delta.tenantId);
 		const tenantPrefix = `${delta.tenantId}\0`;
@@ -1280,7 +1317,11 @@ export class ServerKernel<Feeds extends Record<string, AnyFeed> = Record<string,
 			throw syncError('Protocol', 'Commit source scope is outside its tenant or feed');
 		}
 		beforeAppend?.();
-		return { entry: this.log.append(delta), events };
+		return { entry: log.append(prepareRevisions ? prepareTxAppend(log, delta) : delta), events };
+	}
+
+	appendCommit(input: PublishCommitInput, beforeAppend?: () => void) {
+		return this.#appendCommit(this.log, input, beforeAppend, false);
 	}
 
 	publishCommit(input: PublishCommitInput): { readonly seq: number; readonly epoch: string } {

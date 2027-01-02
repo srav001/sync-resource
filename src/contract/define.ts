@@ -1,6 +1,6 @@
 import { fnv1aHash, isString, stableJson, syncError } from '../shared/index.ts';
 import type { SortKey, SortRange } from '../shared/index.ts';
-import type { IsMissing, StringKeys, Val, WireSchema } from './codec.ts';
+import type { IsMissing, Val, WireSchema } from './codec.ts';
 
 export const ACTOR_FEED_NAME = '$actor' as const;
 
@@ -90,7 +90,6 @@ interface FeedDefinition<Name extends string, ParamsS> {
 
 interface CollectionOptions<ItemS, QueryS> {
 	readonly key: (item: Val<ItemS>) => string;
-	readonly newKey?: StringKeys<Val<ItemS>>;
 	readonly sort?: (item: Val<ItemS>) => SortKey;
 	readonly match?: (query: Val<QueryS>, item: Val<ItemS>) => boolean | 'server-filtered';
 	readonly replay?: false | ReplayConfig;
@@ -294,7 +293,6 @@ function feedDescriptor(feed: AnyFeed) {
 		case 'collection':
 			return [
 				...base,
-				feed.newKey ?? null,
 				feed.query !== undefined,
 				feed.meta !== undefined,
 				attachmentDescriptors(feed.attached),

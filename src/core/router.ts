@@ -37,7 +37,6 @@ export interface SubSlot {
 	policyGen: number;
 	pendingThrough?: number;
 	coveredThrough?: number;
-	readonly lastSeq: number;
 }
 
 export interface ConnectionSlot {
@@ -218,47 +217,9 @@ function indexRemove<V>(index: Map<string, Set<V>>, key: string, value: V): void
 	}
 }
 
-function principalView(
-	index: ReadonlyMap<string, ConnectionSlot | Set<ConnectionSlot>>
-): ReadonlyMap<string, ReadonlySet<ConnectionSlot>> {
-	const asSet = (entry: ConnectionSlot | Set<ConnectionSlot>) => (entry instanceof Set ? entry : new Set([entry]));
-	return {
-		get size() {
-			return index.size;
-		},
-		get(key) {
-			const entry = index.get(key);
-			return entry && asSet(entry);
-		},
-		has: (key) => index.has(key),
-		keys: () => index.keys(),
-		*values() {
-			for (const value of index.values()) {
-				yield asSet(value);
-			}
-			return undefined;
-		},
-		*entries() {
-			for (const [key, value] of index) {
-				yield [key, asSet(value)];
-			}
-			return undefined;
-		},
-		[Symbol.iterator]() {
-			return this.entries();
-		},
-		forEach(callback, thisArg) {
-			for (const [key, value] of this) {
-				callback.call(thisArg, value, key, this);
-			}
-		}
-	};
-}
-
 export class ConnectionRouter {
 	readonly connections = new Map<string, ConnectionSlot>();
 	readonly #principals = new Map<string, ConnectionSlot | Set<ConnectionSlot>>();
-	readonly principalConns = principalView(this.#principals);
 	readonly scopeIndex = new Map<string, Set<SubSlot>>();
 	readonly winningTerms = new Map<string, { readonly term: number; readonly conn?: ConnectionSlot }>();
 	readonly #inactiveTerms = new Set<string>();
@@ -282,6 +243,17 @@ export class ConnectionRouter {
 
 	activeTenants(): IterableIterator<string> {
 		return this.#tenantProgress.keys();
+	}
+
+	forEachPrincipalConn(principalId: string, visit: (conn: ConnectionSlot) => void): void {
+		const entry = this.#principals.get(principalId);
+		if (entry instanceof Set) {
+			for (const conn of entry) {
+				visit(conn);
+			}
+		} else if (entry !== undefined) {
+			visit(entry);
+		}
 	}
 
 	registerConnection(conn: ConnectionSlot): boolean {
@@ -912,7 +884,7 @@ export class ConnectionRouter {
 								this.resetSub(sub, 'overflow');
 								continue;
 							}
-							if (header.length + 1 + token.length > maxHeader) {
+							if (header && header.length + 1 + token.length > maxHeader) {
 								flush();
 							}
 							if (this.#eligible(sub, body)) {
